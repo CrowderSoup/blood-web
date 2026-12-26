@@ -101,7 +101,7 @@ if (existsSync("js/blood-dom.min.js")) reportSize("blood-dom.min.js", "js/blood-
 {
   const doc = makeDoc();
   const root = new FakeNode("div");
-  const app = await mountWasm(readFileSync("target/counter.wasm"), root, { state: "10", doc });
+  const app = await mountWasm(readFileSync("target/counter.wasm"), root, { state: "10", doc, initialOutCap: 8 });
   assert(root.textContent === "-10+", `counter mount got ${root.textContent}`);
   const [dec, , inc] = root.children[0].children;
   root.dispatch("click", inc);

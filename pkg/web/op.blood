@@ -314,5 +314,5 @@ pub fn base64_encode(data: [u8]) -> str {
         }
         i += 3u64
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }

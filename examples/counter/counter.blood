@@ -9,6 +9,7 @@ pub enum Msg {
     Reset
 }
 
+@derive(Copy)
 pub struct State {
     pub count: i64
 }
@@ -45,72 +46,59 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-pub struct Instance {
-    priv state: State
-    priv rec: web.Reconciler<Msg>
-    priv ops: web.OpBuf
-    priv cmds: web.Cmds<Msg>
-}
-
 @export("bw_open")
 pub fn bw_open(init_bytes: [u8]) -> u64 {
-    let raw = std.text.from_utf8_slice(init_bytes) catch { std.Malformed { .. } => "" }
+    let raw = std.text.from_utf8_lossy(init_bytes)
     let initial: i64 = std.num.parse_i64(raw.trim()) ?? 0i64
-    let inst = Instance {
-        state: State { count: initial },
-        rec: web.Reconciler.new<Msg>(),
-        ops: web.OpBuf.new(),
-        cmds: web.Cmds.new<Msg>(),
-    }
-    std.hot.box_new(move inst)
+    std.hot.box_new(web.IslandHost.new<State, Msg>(State { count: initial }))
 }
 
 @export("bw_close")
 pub fn bw_close(handle: u64) -> u32 {
-    if std.hot.try_box_drop<Instance>(handle) { 1u32 } else { 0u32 }
+    if std.hot.try_box_drop<web.IslandHost<State, Msg>>(handle) { 1u32 } else { 0u32 }
 }
 
 @export("bw_mount")
 pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let v = web.View.new<Msg>()
-    draw(inst.state, mut v)
-    inst.ops.clear()
-    inst.rec.mount(move v, mut inst.ops)
-    let n = inst.ops.write_into(mut out)
-    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    draw(h.state, mut v)
+    let n = h.mount(move v, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
     n
 }
 
 @export("bw_resume")
 pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
-    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
     let v = web.View.new<Msg>()
-    draw(inst.state, mut v)
-    inst.ops.clear()
-    inst.rec.resume(move v, mut inst.ops)
-    let n = inst.ops.write_into(mut out)
-    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    draw(h.state, mut v)
+    let n = h.resume(move v, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
     n
 }
 
 @export("bw_event")
 pub fn bw_event(handle: u64, slot: u32, _payload: [u8], mut out: [u8]) -> u32 {
-    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
-    let idx = slot.to_u64()
-    if idx >= inst.rec.current.bindings.len() {
-        let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    let .Some((msg, _kind)) = h.binding_at(slot) else {
+        let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
         return 0u32
     }
-    let msg = inst.rec.current.bindings[idx].msg
-    inst.cmds.clear()
-    on(mut inst.state, move msg, mut inst.cmds)
+    h.cmds.clear()
+    on(mut h.state, move msg, mut h.cmds)
     let next = web.View.new<Msg>()
-    draw(inst.state, mut next)
-    inst.ops.clear()
-    inst.rec.update(move next, mut inst.ops)
-    let n = inst.ops.write_into(mut out)
-    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    draw(h.state, mut next)
+    let n = h.commit(move next, mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
+    n
+}
+
+@export("bw_flush")
+pub fn bw_flush(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<web.IslandHost<State, Msg>>(handle) else { return 0u32 }
+    let n = h.flush(mut out)
+    let _ = std.hot.try_box_put<web.IslandHost<State, Msg>>(handle, move h)
     n
 }
 
@@ -123,6 +111,7 @@ pub fn root(flag: u32) -> u32 {
         let _ = bw_mount(h, mut scratch)
         let _ = bw_resume(h, mut scratch)
         let _ = bw_event(h, 0u32, empty, mut scratch)
+        let _ = bw_flush(h, mut scratch)
         let _ = bw_close(h)
     }
     0x4257_4f50u32

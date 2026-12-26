@@ -17,7 +17,7 @@ pub fn stream_chunk<Msg>(hole_id: str, v: View<Msg>) -> str {
     out.push_str("</template><script>window.__bw_swap&&__bw_swap(\"")
     out.push_str(escape_script_json(hole_id))
     out.push_str("\")</script>\n")
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Formats a `BWOP` v1 batch as a Server-Sent Events `bw-op` frame (base64 payload, monotonic `seq`).

@@ -6,7 +6,7 @@ namespace web
 pub fn View.render_html<Msg>(v: View<Msg>, mode: HtmlMode) -> str {
     let out = std.bytes.Bytes.new()
     render_children(v, ROOT_ID, "", mode, mut out)
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Emits a full `BWOP` v1 mount batch (for pure SPA mode).

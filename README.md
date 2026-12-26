@@ -11,10 +11,10 @@ Built with `blood 0.0.18` (`--cdylib --target wasm32-unknown-unknown --opt z`), 
 
 | Artifact | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` (full Tier 1 + Tier 2 + SSE runtime) | 9,687 B | 3,678 B (3.6 KiB) | **3,275 B (3.2 KiB)** |
-| `counter.wasm` (full keyed `Reconciler` + `std.hot`) | 59,341 B | 24,540 B (24.0 KiB) | **20,911 B (20.4 KiB)** |
+| `blood-dom.min.js` (full Tier 1 + Tier 2 + SSE runtime) | 9,742 B | 3,713 B (3.6 KiB) | **3,307 B (3.2 KiB)** |
+| `counter.wasm` (full keyed `Reconciler` + `IslandHost` + `std.hot`) | 61,699 B | 25,385 B (24.8 KiB) | **21,573 B (21.1 KiB)** |
 | `counter.wasm` (initial flat-diff Spike #1, `3ddf5a7`) | 38,593 B | 16,267 B (15.9 KiB) | **13,843 B (13.5 KiB)** |
-| `todo.wasm` (keyed list, `View.scope`, `form_parse`, events) | 83,397 B | 32,699 B (31.9 KiB) | **27,398 B (26.8 KiB)** |
+| `todo.wasm` (keyed list, `View.scope`, `form_parse`, events) | 85,804 B | 33,544 B (32.8 KiB) | **28,052 B (27.4 KiB)** |
 
 Example multi-page build (`examples/landing` → `target/landing-dist`):
 
@@ -33,6 +33,7 @@ Example multi-page build (`examples/landing` → `target/landing-dist`):
   - `view.blood` — `Tier`, `Cell<T, E>`, `CellScope`, `Event`, `Cmds<Msg>` (+ `Cmds.scope`), `IslandSpec`, `View<Msg>` (+ `View.scope`, `View.island`, `View.hole`, `View.cell`, `key`, `rev`)
   - `html.blood` — HTML5 + SVG + attribute helpers, Tier 0 native browser helpers (`popover`, `command`), Tier 1 `ClientOp`s (`client_copy`, `client_tab`, `client_platform_tabs`, `client_theme_toggle`, `client_toggle_class`, `client_toggle_hidden`, `client_dialog_open`/`close`, `client_share`, `client_scroll_to`)
   - `diff.blood` — `render_html` (`.Static` / `.Resumable`), `mount_ops`, `resume_ops`, keyed `Reconciler<Msg>` with `rev` subtree memoization
+  - `island.blood` — `IslandHost<State, Msg>` (`std.Storable` WASM host wrapper with retry-safe `flush`)
   - `doc.blood` — full HTML5 `Document` & SEO `Head` (OG, Twitter, JSON-LD, font preloads, favicons, import maps, View Transitions, no-FOUC theme init, automatic Tier 0/1/2 script emission)
   - `route.blood` — `Router` (static > `:param` > `*wildcard`, `base_path`), `join_base`, percent encode/decode, `form_parse`/`form_encode`, default-deny `check_csrf`
   - `stream.blood` — out-of-order streaming SSR (`stream_chunk`), `LiveSession<State, Msg>`, SSE frames (`sse_bwop`, `sse_resync`, `sse_keepalive`), BLAKE3 `content_hash`/`etag`, `mime_type`, `cloudflare_headers`

@@ -135,7 +135,7 @@ priv fn match_pattern(pat: Vec<str>, path: Vec<str>, mut params: FormData) -> i6
                 if j > i { rest.push_byte('/') }
                 rest.push_str(percent_decode(path[j], false))
             }
-            let val = rest.to_str() catch { std.Malformed { .. } => "" }
+            let val = std.text.from_utf8_lossy(rest.view_of())
             params.push(name, val)
             return score + 1i64
         }
@@ -180,7 +180,7 @@ pub fn percent_decode(s: str, plus_space: bool) -> str {
             i += 1u64
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Percent-encodes a URL component (RFC 3986 unreserved bytes left intact).
@@ -199,7 +199,7 @@ pub fn percent_encode(s: str) -> str {
             out.push_byte(hex.byte((b & 15u8).to_u64()))
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn hex_val(b: u8) -> i32 {
@@ -241,7 +241,7 @@ pub fn form_encode(f: FormData) -> str {
         out.push_byte('=')
         out.push_str(percent_encode(f.items[i].val))
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Default-deny CSRF check for mutating HTTP/RPC endpoints.

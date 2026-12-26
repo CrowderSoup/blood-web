@@ -72,7 +72,7 @@ pub fn BuildReport.format_table(r: BuildReport) -> str {
     } else {
         out.push_str("none (0B)\n")
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 pub struct Site {
@@ -192,7 +192,7 @@ pub fn Site.build(mut s: Site) -> BuildReport needs { std.sys.Fs } fails { std.s
         let a = s.assets[i]
         let dst = "${s.out_dir}/${a.out_rel}"
         ensure_parent(dst)?
-        std.sys.Fs.write(dst, a.bytes.clone())?
+        std.sys.Fs.write(dst, a.bytes)?
     }
 
     // 4. Write pages (injecting hashed runtime URL only on Tier 1/2 pages).
@@ -223,7 +223,7 @@ pub fn Site.build(mut s: Site) -> BuildReport needs { std.sys.Fs } fails { std.s
         let r = s.raws[i]
         let dst = "${s.out_dir}/${r.out_rel}"
         ensure_parent(dst)?
-        std.sys.Fs.write(dst, r.bytes.clone())?
+        std.sys.Fs.write(dst, r.bytes)?
     }
 
     // 6. Optional sitemap.xml, robots.txt, _headers, build-manifest.json.
@@ -330,7 +330,7 @@ priv fn render_sitemap(s: Site) -> str {
         out.push_str("</loc></url>\n")
     }
     out.push_str("</urlset>\n")
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn render_robots(s: Site) -> str {
@@ -379,7 +379,7 @@ priv fn render_manifest(s: Site, reports: Vec<PageReport>, runtime_url: str) -> 
         out.push_byte('\n')
     }
     out.push_str("  ]\n}\n")
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn pad_right(s: str, width: u64) -> str {
@@ -387,5 +387,5 @@ priv fn pad_right(s: str, width: u64) -> str {
     out.push_str(s)
     let i = s.len()
     while i < width { out.push_byte(' '); i += 1u64 }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }

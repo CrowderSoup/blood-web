@@ -12,7 +12,7 @@ pub fn SafeHtml.raw_trusted(move s: str) -> SafeHtml { SafeHtml { text: s } }
 pub fn SafeHtml.escaped(s: str) -> SafeHtml {
     let out = std.bytes.Bytes.with_capacity(s.len())
     push_escaped(mut out, s)
-    let text = out.to_str() catch { std.Malformed { .. } => "" }
+    let text = std.text.from_utf8_lossy(out.view_of())
     SafeHtml { text }
 }
 
@@ -82,7 +82,7 @@ pub fn is_safe_url(raw: str) -> bool {
         if b <= 32u8 || b == 127u8 { continue }
         if b == '/' || b == '?' || b == '#' { return true }
         if b == ':' {
-            let sc = scheme.to_str() catch { std.Malformed { .. } => "" }
+            let sc = std.text.from_utf8_lossy(scheme.view_of())
             return sc == "https" || sc == "http" || sc == "mailto" || sc == "tel"
         }
         scheme.push_byte(to_lower_ascii(b))
@@ -166,7 +166,7 @@ pub fn escape_script_json(raw: str) -> str {
             out.push_byte(b); i += 1u64
         }
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 /// Encodes the first `max_bytes` of `data` as lowercase hexadecimal.
@@ -179,5 +179,5 @@ pub fn hex_prefix(data: [u8], max_bytes: u64) -> str {
         out.push_byte(digits.byte(((b >> 4u8) & 15u8).to_u64()))
         out.push_byte(digits.byte((b & 15u8).to_u64()))
     }
-    out.to_str() catch { std.Malformed { .. } => "" }
+    std.text.from_utf8_lossy(out.view_of())
 }

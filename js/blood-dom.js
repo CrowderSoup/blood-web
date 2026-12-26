@@ -186,7 +186,7 @@ async function loadModule(srcOrBytes) {
   return moduleCache.get(srcOrBytes);
 }
 
-export async function mountWasm(srcOrBytes, root, { state = "", resume = false, doc } = {}) {
+export async function mountWasm(srcOrBytes, root, { state = "", resume = false, doc, initialOutCap = 4096 } = {}) {
   const mod = await loadModule(srcOrBytes);
   const imports = WebAssembly.Module.imports(mod);
   if (imports.length !== 0) throw new Error(`blood-dom: expected 0 imports, got ${imports.length}`);
@@ -194,7 +194,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", resume = false, 
   const ex = inst.exports;
   if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
 
-  let outCap = 4096;
+  let outCap = initialOutCap;
   let outPtr = ex.blood_alloc(outCap, 16) >>> 0;
   let inCap = 256;
   let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
@@ -210,19 +210,20 @@ export async function mountWasm(srcOrBytes, root, { state = "", resume = false, 
     return raw.byteLength;
   };
 
+  let handle;
   const callOut = (fn) => {
     let need = fn(outPtr, outCap) >>> 0;
     if (need > outCap) {
       ex.blood_free(outPtr, outCap);
       outCap = Math.max(need, outCap * 2);
       outPtr = ex.blood_alloc(outCap, 16) >>> 0;
-      need = fn(outPtr, outCap) >>> 0;
+      need = (ex.bw_flush ? ex.bw_flush(handle, outPtr, outCap) : fn(outPtr, outCap)) >>> 0;
     }
     return new Uint8Array(ex.memory.buffer, outPtr, need);
   };
 
   const sLen = writeIn(String(state ?? ""));
-  const handle = ex.bw_open(inPtr, sLen);
+  handle = ex.bw_open(inPtr, sLen);
   let lastOps = 0;
   let lastBytes = 0;
 
