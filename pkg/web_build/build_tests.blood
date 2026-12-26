@@ -1,0 +1,73 @@
+namespace web_build_tests
+
+test "tier 0 site emits zero JS files and clean sitemap" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-dom.min.js", "export const x=1;")?
+        std.sys.Fs.make_dir_all("public/sub")?
+        std.sys.write_text("public/sub/hello.txt", "hi")?
+
+        let site = web_build.Site.new("dist")
+        site.origin = "https://anoma.ly"
+        site.base_path = "/hex"
+        site.public_dir = "public"
+        let css_url = site.add_asset_bytes("styles.css", std.bytes.of_str("body{margin:0}"))
+        assert css_url.starts_with("/hex/assets/styles.")
+        assert css_url.ends_with(".css")
+
+        let v = web.View.new<web.NoMsg>()
+        v.h1 { v => v.text("Hex") }
+        let h = web.Head.new("Hex")
+        h.stylesheet(css_url)
+        site.add_page("/", web.Document.from_view(move h, v))
+
+        let v4 = web.View.new<web.NoMsg>()
+        v4.h1 { v => v.text("Not found") }
+        let d4 = web.Document.from_view(web.Head.new("404"), v4)
+        d4.in_sitemap = false
+        site.add_page("/404.html", move d4)
+
+        let rep = site.build()?
+        assert !rep.runtime_emitted
+        assert rep.runtime_bytes == 0u64
+        assert rep.public_files_copied == 1u64
+        assert std.sys.Fs.exists("dist/sub/hello.txt")?
+        assert std.sys.Fs.exists("dist/_headers")?
+
+        let idx = std.sys.Fs.read_text("dist/index.html")?
+        assert !idx.contains("<script")
+        assert idx.contains(css_url)
+
+        let sm = std.sys.Fs.read_text("dist/sitemap.xml")?
+        assert sm.contains("<loc>https://anoma.ly/hex/</loc>")
+        assert !sm.contains("404")
+    }
+}
+
+test "mixed tier 0 and tier 1 site injects runtime only on tier 1 page" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("js")?
+        std.sys.write_text("js/blood-dom.min.js", "export const rt=1;")?
+
+        let site = web_build.Site.new("dist")
+        let home = web.View.new<web.NoMsg>()
+        home.button { v =>
+            v.client_copy("curl https://anoma.ly/install", "Copied")
+            v.text("Copy")
+        }
+        site.add_page("/", web.Document.from_view(web.Head.new("Home"), home))
+
+        let priv_v = web.View.new<web.NoMsg>()
+        priv_v.p { v => v.text("No tracking.") }
+        site.add_page("/privacy", web.Document.from_view(web.Head.new("Privacy"), priv_v))
+
+        let rep = site.build()?
+        assert rep.runtime_emitted
+        assert rep.runtime_url.starts_with("/assets/blood-dom.")
+
+        let home_html = std.sys.Fs.read_text("dist/index.html")?
+        assert home_html.contains(rep.runtime_url)
+        let priv_html = std.sys.Fs.read_text("dist/privacy/index.html")?
+        assert !priv_html.contains("<script")
+    }
+}

@@ -1,10 +1,16 @@
 Workspace {
     members: [
         "pkg/web",
+        "pkg/web_build",
         "examples/counter",
+        "examples/todo",
+        "examples/landing",
     ]
     default: [
         "pkg/web",
+        "pkg/web_build",
         "examples/counter",
+        "examples/todo",
+        "examples/landing",
     ]
 }

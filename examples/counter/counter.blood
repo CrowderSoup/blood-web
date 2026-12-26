@@ -10,14 +10,14 @@ pub enum Msg {
 }
 
 pub struct State {
-    pub count: i32
+    pub count: i64
 }
 
 pub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
     match msg {
-        .Dec => s.count -= 1i32,
-        .Inc => s.count += 1i32,
-        .Reset => s.count = 0i32,
+        .Dec => s.count -= 1i64,
+        .Inc => s.count += 1i64,
+        .Reset => s.count = 0i64,
     }
 }
 
@@ -25,14 +25,20 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     v.div { v =>
         v.class("counter")
         v.button { v =>
+            v.type_attr("button")
+            v.class("counter__btn")
+            v.aria_label("Decrement")
             v.on_click(.Dec)
             v.text("-")
         }
         v.span { v =>
-            v.class("count")
+            v.class("counter__val")
             v.text("${s.count}")
         }
         v.button { v =>
+            v.type_attr("button")
+            v.class("counter__btn")
+            v.aria_label("Increment")
             v.on_click(.Inc)
             v.text("+")
         }
@@ -41,18 +47,18 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
 
 pub struct Instance {
     priv state: State
-    priv prev: web.View<Msg>
-    priv next: web.View<Msg>
+    priv rec: web.Reconciler<Msg>
     priv ops: web.OpBuf
     priv cmds: web.Cmds<Msg>
 }
 
 @export("bw_open")
-pub fn bw_open(initial: i32) -> u64 {
+pub fn bw_open(init_bytes: [u8]) -> u64 {
+    let raw = std.text.from_utf8_slice(init_bytes) catch { std.Malformed { .. } => "" }
+    let initial: i64 = std.num.parse_i64(raw.trim()) ?? 0i64
     let inst = Instance {
         state: State { count: initial },
-        prev: web.View.new<Msg>(),
-        next: web.View.new<Msg>(),
+        rec: web.Reconciler.new<Msg>(),
         ops: web.OpBuf.new(),
         cmds: web.Cmds.new<Msg>(),
     }
@@ -67,10 +73,10 @@ pub fn bw_close(handle: u64) -> u32 {
 @export("bw_mount")
 pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
     let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
-    inst.prev.clear()
+    let v = web.View.new<Msg>()
+    draw(inst.state, mut v)
     inst.ops.clear()
-    draw(inst.state, mut inst.prev)
-    inst.prev.mount_ops(mut inst.ops)
+    inst.rec.mount(move v, mut inst.ops)
     let n = inst.ops.write_into(mut out)
     let _ = std.hot.try_box_put<Instance>(handle, move inst)
     n
@@ -79,32 +85,30 @@ pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
 @export("bw_resume")
 pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
     let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
-    inst.prev.clear()
+    let v = web.View.new<Msg>()
+    draw(inst.state, mut v)
     inst.ops.clear()
-    draw(inst.state, mut inst.prev)
-    inst.prev.resume_ops(mut inst.ops)
+    inst.rec.resume(move v, mut inst.ops)
     let n = inst.ops.write_into(mut out)
     let _ = std.hot.try_box_put<Instance>(handle, move inst)
     n
 }
 
 @export("bw_event")
-pub fn bw_event(handle: u64, slot: u32, mut out: [u8]) -> u32 {
+pub fn bw_event(handle: u64, slot: u32, _payload: [u8], mut out: [u8]) -> u32 {
     let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
     let idx = slot.to_u64()
-    if idx >= inst.prev.bindings.len() {
+    if idx >= inst.rec.current.bindings.len() {
         let _ = std.hot.try_box_put<Instance>(handle, move inst)
         return 0u32
     }
-    let msg = inst.prev.bindings[idx].msg
+    let msg = inst.rec.current.bindings[idx].msg
     inst.cmds.clear()
     on(mut inst.state, move msg, mut inst.cmds)
-    inst.next.clear()
-    draw(inst.state, mut inst.next)
+    let next = web.View.new<Msg>()
+    draw(inst.state, mut next)
     inst.ops.clear()
-    web.diff(inst.prev, inst.next, mut inst.ops)
-    let old = std.mem.replace(mut inst.prev, std.mem.replace(mut inst.next, web.View.new<Msg>()))
-    inst.next = move old
+    inst.rec.update(move next, mut inst.ops)
     let n = inst.ops.write_into(mut out)
     let _ = std.hot.try_box_put<Instance>(handle, move inst)
     n
@@ -113,11 +117,12 @@ pub fn bw_event(handle: u64, slot: u32, mut out: [u8]) -> u32 {
 @export("bw_root")
 pub fn root(flag: u32) -> u32 {
     if flag == 0x4257_4f50u32 {
+        let empty: [u8; 1] = ['0']
         let scratch: [u8; 64] = [0u8; 64]
-        let h = bw_open(0i32)
+        let h = bw_open(empty)
         let _ = bw_mount(h, mut scratch)
         let _ = bw_resume(h, mut scratch)
-        let _ = bw_event(h, 0u32, mut scratch)
+        let _ = bw_event(h, 0u32, empty, mut scratch)
         let _ = bw_close(h)
     }
     0x4257_4f50u32

@@ -1,0 +1,11 @@
+/// Spike #2: One Todo app running across SSG, SSR + no-JS form POST, streaming Cell,
+/// Live SSE, and freestanding zero-import `wasm32-unknown-unknown` SPA/island.
+Package {
+    name: "todo"
+    src: "."
+    entry: "todo.root"
+    deps: [Dep { name: "web", caps: [] }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_*"] }
+}

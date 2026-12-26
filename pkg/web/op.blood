@@ -8,7 +8,7 @@
 ///   8..12  ops_len u32
 ///   12..16 str_len u32
 ///   16..   ops bytes (1-byte opcode + unsigned LEB128 operands)
-///   ...    UTF-8 string arena (decoded once per batch on the JS side)
+///   ...    UTF-8 string arena
 namespace web
 
 pub const WIRE_VERSION: u16 = 1u16
@@ -24,13 +24,21 @@ pub const OP_INSERT_BEFORE: u8 = 7u8
 pub const OP_REMOVE: u8 = 8u8
 pub const OP_BIND_EVENT: u8 = 9u8
 pub const OP_UNBIND_EVENT: u8 = 10u8
+pub const OP_SET_PROP_BOOL: u8 = 11u8
 pub const OP_CLEAR_ROOT: u8 = 12u8
 pub const OP_ADOPT: u8 = 13u8
+pub const OP_CREATE_SVG: u8 = 14u8
+pub const OP_SET_PROP_STR: u8 = 15u8
+pub const OP_SET_HTML_TRUSTED: u8 = 16u8
+pub const OP_SET_BOOL_ATTR: u8 = 17u8
 
 pub const EVENT_CLICK: u8 = 1u8
 pub const EVENT_INPUT: u8 = 2u8
 pub const EVENT_SUBMIT: u8 = 3u8
 pub const EVENT_CHANGE: u8 = 4u8
+pub const EVENT_KEYDOWN: u8 = 5u8
+pub const EVENT_FOCUS: u8 = 6u8
+pub const EVENT_BLUR: u8 = 7u8
 
 /// Reusable batch encoder for `BWOP` v1 frames.
 pub struct OpBuf {
@@ -83,6 +91,13 @@ pub fn OpBuf.create_el(mut b: OpBuf, id: u32, tag: str) {
     b.count += 1u32
 }
 
+pub fn OpBuf.create_svg(mut b: OpBuf, id: u32, tag: str) {
+    b.ops.push_byte(OP_CREATE_SVG)
+    b.push_var(id)
+    b.push_str_ref(tag)
+    b.count += 1u32
+}
+
 pub fn OpBuf.create_text(mut b: OpBuf, id: u32, text: str) {
     b.ops.push_byte(OP_CREATE_TEXT)
     b.push_var(id)
@@ -97,6 +112,13 @@ pub fn OpBuf.set_text(mut b: OpBuf, id: u32, text: str) {
     b.count += 1u32
 }
 
+pub fn OpBuf.set_html_trusted(mut b: OpBuf, id: u32, html: str) {
+    b.ops.push_byte(OP_SET_HTML_TRUSTED)
+    b.push_var(id)
+    b.push_str_ref(html)
+    b.count += 1u32
+}
+
 pub fn OpBuf.set_attr(mut b: OpBuf, id: u32, name: str, val: str) {
     b.ops.push_byte(OP_SET_ATTR)
     b.push_var(id)
@@ -105,10 +127,33 @@ pub fn OpBuf.set_attr(mut b: OpBuf, id: u32, name: str, val: str) {
     b.count += 1u32
 }
 
+pub fn OpBuf.set_bool_attr(mut b: OpBuf, id: u32, name: str) {
+    b.ops.push_byte(OP_SET_BOOL_ATTR)
+    b.push_var(id)
+    b.push_str_ref(name)
+    b.count += 1u32
+}
+
 pub fn OpBuf.remove_attr(mut b: OpBuf, id: u32, name: str) {
     b.ops.push_byte(OP_REMOVE_ATTR)
     b.push_var(id)
     b.push_str_ref(name)
+    b.count += 1u32
+}
+
+pub fn OpBuf.set_prop_bool(mut b: OpBuf, id: u32, name: str, val: bool) {
+    b.ops.push_byte(OP_SET_PROP_BOOL)
+    b.push_var(id)
+    b.push_str_ref(name)
+    b.ops.push_byte(if val { 1u8 } else { 0u8 })
+    b.count += 1u32
+}
+
+pub fn OpBuf.set_prop_str(mut b: OpBuf, id: u32, name: str, val: str) {
+    b.ops.push_byte(OP_SET_PROP_STR)
+    b.push_var(id)
+    b.push_str_ref(name)
+    b.push_str_ref(val)
     b.count += 1u32
 }
 
@@ -160,7 +205,7 @@ pub fn OpBuf.adopt(mut b: OpBuf, id: u32) {
 }
 
 /// Writes the framed `BWOP` v1 bytes into `out`.
-/// Returns the total byte length needed (if `> out.len()`, nothing is written so the caller can grow and retry).
+/// Returns total byte length needed; if `> out.len()`, writes nothing so caller can grow and retry.
 pub fn OpBuf.write_into(b: OpBuf, mut out: [u8]) -> u32 {
     let ops_len = b.ops.len()
     let str_len = b.strs.len()
@@ -184,9 +229,57 @@ pub fn OpBuf.write_into(b: OpBuf, mut out: [u8]) -> u32 {
     total.to_u32()
 }
 
+/// Returns an owned `Vec<u8>` containing the framed `BWOP` v1 batch.
+pub fn OpBuf.to_vec(b: OpBuf) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.encoded_len())
+    out.push_byte(0x42u8)
+    out.push_byte(0x57u8)
+    out.push_byte(0x4fu8)
+    out.push_byte(0x50u8)
+    out.push_u16_le(WIRE_VERSION)
+    out.push_u16_le(0u16)
+    out.push_u32_le(b.ops.len().to_u32())
+    out.push_u32_le(b.strs.len().to_u32())
+    out.push_bytes(b.ops.view_of())
+    out.push_bytes(b.strs.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
 pub fn OpBuf.first_opcode(b: OpBuf) -> u8 {
     if b.ops.is_empty() { return 0u8 }
     b.ops.view_of()[0]
+}
+
+/// Counts occurrences of `want` in the encoded ops buffer (for deterministic tests).
+pub fn OpBuf.count_opcode(b: OpBuf, want: u8) -> u32 {
+    let ov = b.ops.view_of()
+    let n = ov.len()
+    let p: u64 = 0u64
+    let hits: u32 = 0u32
+    while p < n {
+        let op = ov[p]
+        p += 1u64
+        if op == want { hits += 1u32 }
+        let nvars: u64 = match op {
+            1u8 | 2u8 | 3u8 | 5u8 | 14u8 | 16u8 | 17u8 => 3u64,
+            4u8 | 15u8 => 5u64,
+            6u8 => 2u64,
+            7u8 => 3u64,
+            8u8 | 13u8 => 1u64,
+            9u8 => { p = skip_var(ov, p) + 1u64; 1u64 }
+            10u8 => { p = skip_var(ov, p) + 1u64; 0u64 }
+            11u8 => { p = skip_var(ov, skip_var(ov, skip_var(ov, p))) + 1u64; 0u64 }
+            _ => 0u64,
+        }
+        for _ in 0..nvars { p = skip_var(ov, p) }
+    }
+    hits
+}
+
+priv fn skip_var(ov: [u8], start: u64) -> u64 {
+    let p: u64 = start
+    while p < ov.len() && (ov[p] & 128u8) != 0u8 { p += 1u64 }
+    if p < ov.len() { p + 1u64 } else { p }
 }
 
 priv fn put_u32_le(mut out: [u8], at: u64, v: u32) {
@@ -194,4 +287,32 @@ priv fn put_u32_le(mut out: [u8], at: u64, v: u32) {
     out[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
     out[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
     out[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+/// Standard RFC 4648 base64 encoding (used for `BWOP` frames over SSE and inline state).
+pub fn base64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let tri = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(alpha.byte(((tri >> 18u32) & 63u32).to_u64()))
+        out.push_byte(alpha.byte(((tri >> 12u32) & 63u32).to_u64()))
+        if i + 1u64 < n {
+            out.push_byte(alpha.byte(((tri >> 6u32) & 63u32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if i + 2u64 < n {
+            out.push_byte(alpha.byte((tri & 63u32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    out.to_str() catch { std.Malformed { .. } => "" }
 }

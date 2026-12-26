@@ -1,0 +1,46 @@
+namespace todo_tests
+
+test "one todo app: service load, SSG, no-JS form POST, streaming Cell, and Live SSE" {
+    // 1. Load via `service Todos` + `provide { todo.TodosSeed }`.
+    let state = provide { todo.TodosSeed } { todo.State.load() }
+    assert state.items.len() == 3u64
+
+    // 2. SSG / static HTML (zero data-b markers, zero script tags).
+    let v = web.View.new<todo.Msg>()
+    todo.draw(state, mut v)
+    let doc_html = web.Document.from_view(web.Head.new("Todos"), v).render()
+    assert doc_html.contains("Port a landing page")
+    assert doc_html.contains("1 left")
+    assert !doc_html.contains("data-b=")
+
+    // 3. No-JS form POST uses the exact same `on` reducer.
+    let after_post = todo.handle_form_post(mut state, "title=Write+migration+guide")
+    assert after_post.contains("Write migration guide")
+    assert after_post.contains("2 left")
+
+    // 4. Streaming Cell fills a pending hole out of order.
+    let shell = web.View.new<todo.Msg>()
+    let pending: web.Cell<u64, str> = .Pending
+    shell.cell("todos", pending, { v => v.text("Loading...") }, { _n, _v => () }, { _e, _v => () })
+    assert shell.has_holes
+    let fill = web.View.new<todo.Msg>()
+    todo.draw(state, mut fill)
+    let chunk = web.stream_chunk("todos", fill)
+    assert chunk.contains("data-bw-fill=\"todos\"")
+    assert chunk.contains("Write migration guide")
+
+    // 5. Live SSE session: removing middle item emits 1 OP_REMOVE and 0 OP_CREATE_EL.
+    let sess = web.LiveSession.new<todo.State, todo.Msg>(move state)
+    let lv0 = web.View.new<todo.Msg>()
+    todo.draw(sess.state, mut lv0)
+    let init_html = sess.init_view(move lv0)
+    assert init_html.contains("data-b=\"1\"")
+    let cmds = web.Cmds.new<todo.Msg>()
+    todo.on(mut sess.state, .Remove(2u64), web.Event.empty(), mut cmds)
+    let lv1 = web.View.new<todo.Msg>()
+    todo.draw(sess.state, mut lv1)
+    let frame = sess.commit(move lv1)
+    assert frame.starts_with("id: 1\nevent: bw-op\ndata: QldPUA")
+    assert sess.ops.count_opcode(web.OP_REMOVE) == 1u32
+    assert sess.ops.count_opcode(web.OP_CREATE_EL) == 0u32
+}

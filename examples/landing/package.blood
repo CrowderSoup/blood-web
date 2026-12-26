@@ -1,0 +1,12 @@
+/// Example Hex-style multi-page Anomaly landing page built with `pkg/web` and `pkg/web_build`.
+Package {
+    name: "landing"
+    src: "."
+    entry: "landing.main"
+    deps: [
+        Dep { name: "web", caps: [] }
+        Dep { name: "web_build", caps: [.Fs, .Stdio] }
+    ]
+    caps: [.Fs, .Stdio]
+    test_caps: []
+}

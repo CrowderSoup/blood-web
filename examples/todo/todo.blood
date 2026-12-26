@@ -1,0 +1,314 @@
+/// One Todo app, four boots (SSG, SSR + no-JS form POST, Live SSE, WASM SPA/island).
+/// Demonstrates keyed list diffing, `on_input`/`on_submit` payloads, `View.scope` child
+/// component composition (`FilterBar`), and `service Todos` / `layer` swapping.
+namespace todo
+
+@derive(Copy, Eq, Show)
+pub enum Filter {
+    All
+    Active
+    Done
+}
+
+@derive(Copy, Eq, Show)
+pub enum FilterMsg {
+    Set(Filter)
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub id: u64
+    pub title: str
+    pub done: bool
+}
+
+pub struct State {
+    pub items: Vec<Item>
+    pub draft: str
+    pub filter: Filter
+    pub next_id: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Draft
+    Add
+    Toggle(u64)
+    Remove(u64)
+    ClearDone
+    Filter(FilterMsg)
+}
+
+/// Service boundary: server provides a DB layer, tests provide `TodosSeed`, client runs locally or over RPC.
+pub service Todos {
+    fn list() -> Vec<Item>
+}
+
+pub layer TodosSeed: Todos {
+    fn list() -> Vec<Item> {
+        [
+            Item { id: 1u64, title: "Measure bare WASM counter", done: true },
+            Item { id: 2u64, title: "Ship keyed reconciler", done: true },
+            Item { id: 3u64, title: "Port a landing page", done: false },
+        ]
+    }
+}
+
+pub fn State.seeded() -> State {
+    State {
+        items: [
+            Item { id: 1u64, title: "Measure bare WASM counter", done: true },
+            Item { id: 2u64, title: "Ship keyed reconciler", done: true },
+            Item { id: 3u64, title: "Port a landing page", done: false },
+        ],
+        draft: "",
+        filter: .All,
+        next_id: 4u64,
+    }
+}
+
+pub fn State.load() -> State needs { Todos } {
+    let items = Todos.list()
+    let max_id: u64 = 0u64
+    for i in 0..items.len() {
+        if items[i].id > max_id { max_id = items[i].id }
+    }
+    State { items: move items, draft: "", filter: .All, next_id: max_id + 1u64 }
+}
+
+pub fn on(mut s: State, move msg: Msg, ev: web.Event, mut _cmds: web.Cmds<Msg>) {
+    match msg {
+        .Draft => s.draft = ev.value.clone(),
+        .Add => {
+            let title = if !s.draft.trim().is_empty() {
+                s.draft.trim()
+            } else {
+                let fd = web.form_parse(ev.value)
+                (fd.get("title") ?? "").trim()
+            }
+            if !title.is_empty() {
+                let id = s.next_id
+                s.next_id += 1u64
+                s.items.push(Item { id, title, done: false })
+                s.draft = ""
+            }
+        }
+        .Toggle(id) => {
+            for i in 0..s.items.len() {
+                if s.items[i].id == id {
+                    s.items[i].done = !s.items[i].done
+                    break
+                }
+            }
+        }
+        .Remove(id) => {
+            let kept: Vec<Item> = []
+            for i in 0..s.items.len() {
+                let it = s.items[i]
+                if it.id != id {
+                    kept.push(Item { id: it.id, title: it.title.clone(), done: it.done })
+                }
+            }
+            s.items = move kept
+        }
+        .ClearDone => {
+            let kept: Vec<Item> = []
+            for i in 0..s.items.len() {
+                let it = s.items[i]
+                if !it.done {
+                    kept.push(Item { id: it.id, title: it.title.clone(), done: false })
+                }
+            }
+            s.items = move kept
+        }
+        .Filter(fm) => {
+            match fm { .Set(f) => s.filter = f }
+        }
+    }
+}
+
+/// Reusable child component with its own `FilterMsg`, composed via `View.scope`.
+pub fn draw_filter_bar(active: Filter, mut v: web.View<FilterMsg>) {
+    v.div { v =>
+        v.class("todo__filters")
+        filter_btn(active, .All, "All", mut v)
+        filter_btn(active, .Active, "Active", mut v)
+        filter_btn(active, .Done, "Done", mut v)
+    }
+}
+
+priv fn filter_btn(active: Filter, target: Filter, label: str, mut v: web.View<FilterMsg>) {
+    v.button { v =>
+        v.type_attr("button")
+        v.class(if active == target { "todo__filter is-active" } else { "todo__filter" })
+        v.on_click(.Set(target))
+        v.text(label)
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("todo")
+        v.form { v =>
+            v.class("todo__form")
+            v.attr("method", "post")
+            v.attr("action", "/todos")
+            v.on_submit(.Add)
+            v.input { v =>
+                v.type_attr("text")
+                v.name_attr("title")
+                v.class("todo__input")
+                v.placeholder("Add a task...")
+                v.aria_label("New task")
+                v.value_prop(s.draft)
+                v.on_input(.Draft)
+            }
+            v.button { v =>
+                v.type_attr("submit")
+                v.class("todo__add")
+                v.text("Add")
+            }
+        }
+        v.ul { v =>
+            v.class("todo__list")
+            for i in 0..s.items.len() {
+                let it = s.items[i]
+                let show = match s.filter {
+                    .All => true,
+                    .Active => !it.done,
+                    .Done => it.done,
+                }
+                if !show { continue }
+                v.li { v =>
+                    v.key("t-${it.id}")
+                    v.class(if it.done { "todo__item is-done" } else { "todo__item" })
+                    v.label { v =>
+                        v.class("todo__label")
+                        v.input { v =>
+                            v.type_attr("checkbox")
+                            v.checked_prop(it.done)
+                            v.on_change(.Toggle(it.id))
+                        }
+                        v.span { v => v.text(it.title) }
+                    }
+                    v.button { v =>
+                        v.type_attr("button")
+                        v.class("todo__del")
+                        v.aria_label("Remove task")
+                        v.on_click(.Remove(it.id))
+                        v.text("×")
+                    }
+                }
+            }
+        }
+        v.div { v =>
+            v.class("todo__foot")
+            let left: u64 = 0u64
+            for i in 0..s.items.len() {
+                if !s.items[i].done { left += 1u64 }
+            }
+            v.span { v =>
+                v.class("todo__count")
+                v.text("$left left")
+            }
+            v.scope<Msg, FilterMsg>({ move fm => Msg.Filter(fm) }) { fv =>
+                draw_filter_bar(s.filter, mut fv)
+            }
+        }
+    }
+}
+
+/// Handles a no-JS `POST /todos` (`application/x-www-form-urlencoded`) using the exact same `on` reducer.
+pub fn handle_form_post(mut s: State, body: str) -> str {
+    let cmds = web.Cmds.new<Msg>()
+    on(mut s, .Add, web.Event.text(web.EVENT_SUBMIT, body), mut cmds)
+    let v = web.View.new<Msg>()
+    draw(s, mut v)
+    v.render_html(.Static)
+}
+
+// ── Zero-import WASM island / SPA exports ────────────────────────────────────
+
+pub struct Instance {
+    priv state: State
+    priv rec: web.Reconciler<Msg>
+    priv ops: web.OpBuf
+    priv cmds: web.Cmds<Msg>
+}
+
+@export("bw_open")
+pub fn bw_open(_init: [u8]) -> u64 {
+    let inst = Instance {
+        state: State.seeded(),
+        rec: web.Reconciler.new<Msg>(),
+        ops: web.OpBuf.new(),
+        cmds: web.Cmds.new<Msg>(),
+    }
+    std.hot.box_new(move inst)
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Instance>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    let v = web.View.new<Msg>()
+    draw(inst.state, mut v)
+    inst.ops.clear()
+    inst.rec.mount(move v, mut inst.ops)
+    let n = inst.ops.write_into(mut out)
+    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    n
+}
+
+@export("bw_resume")
+pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    let v = web.View.new<Msg>()
+    draw(inst.state, mut v)
+    inst.ops.clear()
+    inst.rec.resume(move v, mut inst.ops)
+    let n = inst.ops.write_into(mut out)
+    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    n
+}
+
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, payload: [u8], mut out: [u8]) -> u32 {
+    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    let idx = slot.to_u64()
+    if idx >= inst.rec.current.bindings.len() {
+        let _ = std.hot.try_box_put<Instance>(handle, move inst)
+        return 0u32
+    }
+    let b = inst.rec.current.bindings[idx]
+    let msg = b.msg
+    let kind = b.kind
+    let val = std.text.from_utf8_slice(payload) catch { std.Malformed { .. } => "" }
+    inst.cmds.clear()
+    on(mut inst.state, move msg, web.Event.text(kind, val), mut inst.cmds)
+    let next = web.View.new<Msg>()
+    draw(inst.state, mut next)
+    inst.ops.clear()
+    inst.rec.update(move next, mut inst.ops)
+    let n = inst.ops.write_into(mut out)
+    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    n
+}
+
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50u32 {
+        let empty: [u8; 1] = [0u8]
+        let scratch: [u8; 64] = [0u8; 64]
+        let h = bw_open(empty)
+        let _ = bw_mount(h, mut scratch)
+        let _ = bw_resume(h, mut scratch)
+        let _ = bw_event(h, 0u32, empty, mut scratch)
+        let _ = bw_close(h)
+    }
+    0x4257_4f50u32
+}

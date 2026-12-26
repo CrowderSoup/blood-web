@@ -1,34 +1,61 @@
 # blood-web
 
-Exploratory unified web framework for [Blood](https://github.com/anomalyco/blood) — one small kernel from a 0 KB static landing page to a fast client-side SPA.
+Unified web framework for [Blood](https://github.com/anomalyco/blood) — one small kernel from a 0 KB static landing page to a fast client-side SPA.
 
-See [`docs/research.md`](docs/research.md) for the 20-track research synthesis and architecture.
+- **Design synthesis (20 tracks):** [`docs/research.md`](docs/research.md)
+- **Landing-page migration guide:** [`docs/migrating-a-landing-page.md`](docs/migrating-a-landing-page.md)
 
-## Spike #1: WASM island size floor (measured Dec 26, 2026)
+## Measured sizes (Dec 26, 2026)
 
-Built with `blood 0.0.18` (`--cdylib --target wasm32-unknown-unknown --opt z`), **zero host imports**, **no `wasm-opt`**, and **unminified** `blood-dom.js`:
+Built with `blood 0.0.18` (`--cdylib --target wasm32-unknown-unknown --opt z`), **zero host imports**, **zero `unsafe`**, and **no `wasm-opt`**:
 
 | Artifact | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `counter.wasm` | 38,593 B | 16,267 B (15.9 KiB) | 13,843 B (13.5 KiB) |
-| `blood-dom.js` | 5,854 B | 2,083 B (2.0 KiB) | 1,820 B (1.8 KiB) |
-| **Total** | **44,447 B** | **18,350 B (17.9 KiB)** | **15,663 B (15.3 KiB)** |
+| `blood-dom.min.js` (full Tier 1 + Tier 2 + SSE runtime) | 9,687 B | 3,678 B (3.6 KiB) | **3,275 B (3.2 KiB)** |
+| `counter.wasm` (full keyed `Reconciler` + `std.hot`) | 59,341 B | 24,540 B (24.0 KiB) | **20,911 B (20.4 KiB)** |
+| `counter.wasm` (initial flat-diff Spike #1, `3ddf5a7`) | 38,593 B | 16,267 B (15.9 KiB) | **13,843 B (13.5 KiB)** |
+| `todo.wasm` (keyed list, `View.scope`, `form_parse`, events) | 83,397 B | 32,699 B (31.9 KiB) | **27,398 B (26.8 KiB)** |
 
-- Initial mount: 19 `BWOP` ops, 131 bytes.
-- Each `+` / `-` click: **1 op** (`OP_SET_TEXT`), 21–22 bytes (including the 16-byte frame header).
+Example multi-page build (`examples/landing` → `target/landing-dist`):
 
-## Layout
+| Route | Tier | JS | WASM |
+| --- | --- | --- | --- |
+| `/` | `1 (ops)` | `blood-dom.<hash>.js` (3.2 KiB br) | **0 B** |
+| `/demo` | `2 (wasm)` | `blood-dom.<hash>.js` (3.2 KiB br) | 2 lazy islands (`interact` + `visible`) |
+| `/privacy` | `0 (static)` | **0 B** (no `<script>` tag) | **0 B** |
+| `/404.html` | `0 (static)` | **0 B** (no `<script>` tag) | **0 B** |
 
-- `pkg/web/` — pure Blood core (`caps: []`): `View<Msg>`, `Cell`, `Cmds`, `OpBuf` (`BWOP` v1 binary DOM-patch wire format), XSS-safe SSR HTML renderer, `mount_ops`, `resume_ops`, and `diff`.
-- `js/blood-dom.js` — dependency-free `BWOP` v1 DOM-patch microkernel and zero-import WASM host.
-- `js/smoke.mjs` — headless verification + raw/gzip/brotli size report for `counter.wasm` and `blood-dom.js`.
-- `examples/counter/` — Spike #1: freestanding, zero-import `wasm32-unknown-unknown` counter island.
+## Packages & layout
+
+- `pkg/web/` (`caps: []`, pure Blood, native + `wasm32`)
+  - `op.blood` — `BWOP` v1 binary DOM-patch encoder (LEB128 operands, UTF-8 string arena, SVG, props, `ADOPT`, `base64_encode`)
+  - `safe.blood` — sealed `SafeHtml`, `SafeUrl`, `Secret<T>`, HTML escaping, `escape_script_json`, safe attribute/URL checks (allows `:` in `data-*`)
+  - `view.blood` — `Tier`, `Cell<T, E>`, `CellScope`, `Event`, `Cmds<Msg>` (+ `Cmds.scope`), `IslandSpec`, `View<Msg>` (+ `View.scope`, `View.island`, `View.hole`, `View.cell`, `key`, `rev`)
+  - `html.blood` — HTML5 + SVG + attribute helpers, Tier 0 native browser helpers (`popover`, `command`), Tier 1 `ClientOp`s (`client_copy`, `client_tab`, `client_platform_tabs`, `client_theme_toggle`, `client_toggle_class`, `client_toggle_hidden`, `client_dialog_open`/`close`, `client_share`, `client_scroll_to`)
+  - `diff.blood` — `render_html` (`.Static` / `.Resumable`), `mount_ops`, `resume_ops`, keyed `Reconciler<Msg>` with `rev` subtree memoization
+  - `doc.blood` — full HTML5 `Document` & SEO `Head` (OG, Twitter, JSON-LD, font preloads, favicons, import maps, View Transitions, no-FOUC theme init, automatic Tier 0/1/2 script emission)
+  - `route.blood` — `Router` (static > `:param` > `*wildcard`, `base_path`), `join_base`, percent encode/decode, `form_parse`/`form_encode`, default-deny `check_csrf`
+  - `stream.blood` — out-of-order streaming SSR (`stream_chunk`), `LiveSession<State, Msg>`, SSE frames (`sse_bwop`, `sse_resync`, `sse_keepalive`), BLAKE3 `content_hash`/`etag`, `mime_type`, `cloudflare_headers`
+- `pkg/web_build/` (`caps: [.Fs, .Stdio]`) — pure Blood SSG (`Site`): BLAKE3 content-hashed assets, recursive `public/` copy, conditional `blood-dom.<hash>.js` emission, `sitemap.xml`, `robots.txt`, `_headers`, `build-manifest.json`, and per-route `BuildReport` (tested in-memory with `std.sys.MemFs`).
+- `js/` — `blood-dom.js` (and `blood-dom.min.js`), `test.mjs` (headless E2E + size report), `serve.mjs` (local preview server).
+- `examples/` — `counter/` (Spike #1), `todo/` (Spike #2: one app across `service` load, SSG, no-JS form POST, streaming `Cell`, Live SSE, and WASM), `landing/` (Hex-style multi-page site).
 
 ## Build & test
 
 ```sh
-blood test pkg/web/web_tests.blood
+# Blood unit & integration tests (12 tests)
+blood test pkg/web/web_tests.blood pkg/web_build/build_tests.blood examples/todo/todo_tests.blood
+
+# Build zero-import WASM islands
 mkdir -p target
 blood build counter.root -o target/counter.wasm --cdylib --target wasm32-unknown-unknown --opt z
-bun js/smoke.mjs target/counter.wasm
+blood build todo.root -o target/todo.wasm --cdylib --target wasm32-unknown-unknown --opt z
+
+# Build example landing site -> target/landing-dist/
+blood build landing.main -o target/landing-build
+./target/landing-build
+
+# Run JS/WASM E2E checks + size report (and optionally preview)
+bun js/test.mjs
+bun js/serve.mjs target/landing-dist 4173
 ```
