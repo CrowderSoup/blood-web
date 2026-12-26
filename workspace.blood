@@ -1,0 +1,10 @@
+Workspace {
+    members: [
+        "pkg/web",
+        "examples/counter",
+    ]
+    default: [
+        "pkg/web",
+        "examples/counter",
+    ]
+}

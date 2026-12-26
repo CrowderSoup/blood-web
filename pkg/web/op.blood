@@ -1,0 +1,197 @@
+/// `BWOP` v1 — compact binary DOM-patch stream shared by WASM (SPA/islands),
+/// Web Workers, server-driven Live mode (SSE/WS), and the headless test oracle.
+///
+/// Frame layout (little-endian):
+///   0..4   magic   "BWOP" (0x42, 0x57, 0x4f, 0x50)
+///   4..6   version u16 (1)
+///   6..8   flags   u16 (0)
+///   8..12  ops_len u32
+///   12..16 str_len u32
+///   16..   ops bytes (1-byte opcode + unsigned LEB128 operands)
+///   ...    UTF-8 string arena (decoded once per batch on the JS side)
+namespace web
+
+pub const WIRE_VERSION: u16 = 1u16
+pub const ROOT_ID: u32 = 0u32
+
+pub const OP_CREATE_EL: u8 = 1u8
+pub const OP_CREATE_TEXT: u8 = 2u8
+pub const OP_SET_TEXT: u8 = 3u8
+pub const OP_SET_ATTR: u8 = 4u8
+pub const OP_REMOVE_ATTR: u8 = 5u8
+pub const OP_APPEND: u8 = 6u8
+pub const OP_INSERT_BEFORE: u8 = 7u8
+pub const OP_REMOVE: u8 = 8u8
+pub const OP_BIND_EVENT: u8 = 9u8
+pub const OP_UNBIND_EVENT: u8 = 10u8
+pub const OP_CLEAR_ROOT: u8 = 12u8
+pub const OP_ADOPT: u8 = 13u8
+
+pub const EVENT_CLICK: u8 = 1u8
+pub const EVENT_INPUT: u8 = 2u8
+pub const EVENT_SUBMIT: u8 = 3u8
+pub const EVENT_CHANGE: u8 = 4u8
+
+/// Reusable batch encoder for `BWOP` v1 frames.
+pub struct OpBuf {
+    priv ops: std.bytes.Bytes
+    priv strs: std.bytes.Bytes
+    pub count: u32
+}
+
+pub fn OpBuf.new() -> OpBuf {
+    OpBuf {
+        ops: std.bytes.Bytes.new(),
+        strs: std.bytes.Bytes.new(),
+        count: 0u32,
+    }
+}
+
+pub fn OpBuf.clear(mut b: OpBuf) {
+    b.ops.clear()
+    b.strs.clear()
+    b.count = 0u32
+}
+
+pub fn OpBuf.is_empty(b: OpBuf) -> bool { b.count == 0u32 }
+
+pub fn OpBuf.encoded_len(b: OpBuf) -> u64 {
+    16u64 + b.ops.len() + b.strs.len()
+}
+
+priv fn OpBuf.push_var(mut b: OpBuf, val: u32) {
+    let v: u32 = val
+    while v >= 128u32 {
+        b.ops.push_byte(((v & 127u32) | 128u32).to_u8())
+        v = v >> 7u32
+    }
+    b.ops.push_byte(v.to_u8())
+}
+
+priv fn OpBuf.push_str_ref(mut b: OpBuf, s: str) {
+    let off = b.strs.len().to_u32()
+    let len = s.len().to_u32()
+    b.strs.push_str(s)
+    b.push_var(off)
+    b.push_var(len)
+}
+
+pub fn OpBuf.create_el(mut b: OpBuf, id: u32, tag: str) {
+    b.ops.push_byte(OP_CREATE_EL)
+    b.push_var(id)
+    b.push_str_ref(tag)
+    b.count += 1u32
+}
+
+pub fn OpBuf.create_text(mut b: OpBuf, id: u32, text: str) {
+    b.ops.push_byte(OP_CREATE_TEXT)
+    b.push_var(id)
+    b.push_str_ref(text)
+    b.count += 1u32
+}
+
+pub fn OpBuf.set_text(mut b: OpBuf, id: u32, text: str) {
+    b.ops.push_byte(OP_SET_TEXT)
+    b.push_var(id)
+    b.push_str_ref(text)
+    b.count += 1u32
+}
+
+pub fn OpBuf.set_attr(mut b: OpBuf, id: u32, name: str, val: str) {
+    b.ops.push_byte(OP_SET_ATTR)
+    b.push_var(id)
+    b.push_str_ref(name)
+    b.push_str_ref(val)
+    b.count += 1u32
+}
+
+pub fn OpBuf.remove_attr(mut b: OpBuf, id: u32, name: str) {
+    b.ops.push_byte(OP_REMOVE_ATTR)
+    b.push_var(id)
+    b.push_str_ref(name)
+    b.count += 1u32
+}
+
+pub fn OpBuf.append(mut b: OpBuf, parent: u32, child: u32) {
+    b.ops.push_byte(OP_APPEND)
+    b.push_var(parent)
+    b.push_var(child)
+    b.count += 1u32
+}
+
+pub fn OpBuf.insert_before(mut b: OpBuf, parent: u32, child: u32, before: u32) {
+    b.ops.push_byte(OP_INSERT_BEFORE)
+    b.push_var(parent)
+    b.push_var(child)
+    b.push_var(before)
+    b.count += 1u32
+}
+
+pub fn OpBuf.remove(mut b: OpBuf, id: u32) {
+    b.ops.push_byte(OP_REMOVE)
+    b.push_var(id)
+    b.count += 1u32
+}
+
+pub fn OpBuf.bind_event(mut b: OpBuf, id: u32, kind: u8, slot: u32) {
+    b.ops.push_byte(OP_BIND_EVENT)
+    b.push_var(id)
+    b.ops.push_byte(kind)
+    b.push_var(slot)
+    b.count += 1u32
+}
+
+pub fn OpBuf.unbind_event(mut b: OpBuf, id: u32, kind: u8) {
+    b.ops.push_byte(OP_UNBIND_EVENT)
+    b.push_var(id)
+    b.ops.push_byte(kind)
+    b.count += 1u32
+}
+
+pub fn OpBuf.clear_root(mut b: OpBuf) {
+    b.ops.push_byte(OP_CLEAR_ROOT)
+    b.count += 1u32
+}
+
+pub fn OpBuf.adopt(mut b: OpBuf, id: u32) {
+    b.ops.push_byte(OP_ADOPT)
+    b.push_var(id)
+    b.count += 1u32
+}
+
+/// Writes the framed `BWOP` v1 bytes into `out`.
+/// Returns the total byte length needed (if `> out.len()`, nothing is written so the caller can grow and retry).
+pub fn OpBuf.write_into(b: OpBuf, mut out: [u8]) -> u32 {
+    let ops_len = b.ops.len()
+    let str_len = b.strs.len()
+    let total = 16u64 + ops_len + str_len
+    if out.len() < total { return total.to_u32() }
+    out[0] = 0x42u8
+    out[1] = 0x57u8
+    out[2] = 0x4fu8
+    out[3] = 0x50u8
+    out[4] = (WIRE_VERSION & 255u16).to_u8()
+    out[5] = (WIRE_VERSION >> 8u16).to_u8()
+    out[6] = 0u8
+    out[7] = 0u8
+    put_u32_le(mut out, 8u64, ops_len.to_u32())
+    put_u32_le(mut out, 12u64, str_len.to_u32())
+    let ov = b.ops.view_of()
+    for i in 0..ops_len { out[16u64 + i] = ov[i] }
+    let sv = b.strs.view_of()
+    let base = 16u64 + ops_len
+    for i in 0..str_len { out[base + i] = sv[i] }
+    total.to_u32()
+}
+
+pub fn OpBuf.first_opcode(b: OpBuf) -> u8 {
+    if b.ops.is_empty() { return 0u8 }
+    b.ops.view_of()[0]
+}
+
+priv fn put_u32_le(mut out: [u8], at: u64, v: u32) {
+    out[at] = (v & 255u32).to_u8()
+    out[at + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    out[at + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    out[at + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}

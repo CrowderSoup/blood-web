@@ -1,0 +1,124 @@
+/// Freestanding zero-import `wasm32-unknown-unknown` counter island (Spike #1).
+/// Uses the exact same `draw` and `on` for SSR, resumable island, and pure SPA.
+namespace counter
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Dec
+    Inc
+    Reset
+}
+
+pub struct State {
+    pub count: i32
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cmds: web.Cmds<Msg>) {
+    match msg {
+        .Dec => s.count -= 1i32,
+        .Inc => s.count += 1i32,
+        .Reset => s.count = 0i32,
+    }
+}
+
+pub fn draw(s: State, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("counter")
+        v.button { v =>
+            v.on_click(.Dec)
+            v.text("-")
+        }
+        v.span { v =>
+            v.class("count")
+            v.text("${s.count}")
+        }
+        v.button { v =>
+            v.on_click(.Inc)
+            v.text("+")
+        }
+    }
+}
+
+pub struct Instance {
+    priv state: State
+    priv prev: web.View<Msg>
+    priv next: web.View<Msg>
+    priv ops: web.OpBuf
+    priv cmds: web.Cmds<Msg>
+}
+
+@export("bw_open")
+pub fn bw_open(initial: i32) -> u64 {
+    let inst = Instance {
+        state: State { count: initial },
+        prev: web.View.new<Msg>(),
+        next: web.View.new<Msg>(),
+        ops: web.OpBuf.new(),
+        cmds: web.Cmds.new<Msg>(),
+    }
+    std.hot.box_new(move inst)
+}
+
+@export("bw_close")
+pub fn bw_close(handle: u64) -> u32 {
+    if std.hot.try_box_drop<Instance>(handle) { 1u32 } else { 0u32 }
+}
+
+@export("bw_mount")
+pub fn bw_mount(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    inst.prev.clear()
+    inst.ops.clear()
+    draw(inst.state, mut inst.prev)
+    inst.prev.mount_ops(mut inst.ops)
+    let n = inst.ops.write_into(mut out)
+    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    n
+}
+
+@export("bw_resume")
+pub fn bw_resume(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    inst.prev.clear()
+    inst.ops.clear()
+    draw(inst.state, mut inst.prev)
+    inst.prev.resume_ops(mut inst.ops)
+    let n = inst.ops.write_into(mut out)
+    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    n
+}
+
+@export("bw_event")
+pub fn bw_event(handle: u64, slot: u32, mut out: [u8]) -> u32 {
+    let .Some(inst) = std.hot.try_box_take<Instance>(handle) else { return 0u32 }
+    let idx = slot.to_u64()
+    if idx >= inst.prev.bindings.len() {
+        let _ = std.hot.try_box_put<Instance>(handle, move inst)
+        return 0u32
+    }
+    let msg = inst.prev.bindings[idx].msg
+    inst.cmds.clear()
+    on(mut inst.state, move msg, mut inst.cmds)
+    inst.next.clear()
+    draw(inst.state, mut inst.next)
+    inst.ops.clear()
+    web.diff(inst.prev, inst.next, mut inst.ops)
+    let old = std.mem.replace(mut inst.prev, std.mem.replace(mut inst.next, web.View.new<Msg>()))
+    inst.next = move old
+    let n = inst.ops.write_into(mut out)
+    let _ = std.hot.try_box_put<Instance>(handle, move inst)
+    n
+}
+
+@export("bw_root")
+pub fn root(flag: u32) -> u32 {
+    if flag == 0x4257_4f50u32 {
+        let scratch: [u8; 64] = [0u8; 64]
+        let h = bw_open(0i32)
+        let _ = bw_mount(h, mut scratch)
+        let _ = bw_resume(h, mut scratch)
+        let _ = bw_event(h, 0u32, mut scratch)
+        let _ = bw_close(h)
+    }
+    0x4257_4f50u32
+}

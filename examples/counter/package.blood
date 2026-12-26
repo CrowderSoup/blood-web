@@ -1,0 +1,10 @@
+/// Spike #1: freestanding, zero-import wasm32 counter island built on `pkg/web`.
+Package {
+    name: "counter"
+    src: "."
+    entry: "counter.root"
+    deps: [Dep { name: "web", caps: [] }]
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bw_*"] }
+}

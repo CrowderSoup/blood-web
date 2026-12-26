@@ -1,0 +1,358 @@
+/// Core `pkg/web` primitives: `Cell`, `Cmds`, `View<Msg>`, SSR HTML rendering,
+/// and `BWOP` v1 emission (`mount_ops`, `resume_ops`, `diff`).
+namespace web
+
+/// Scope governing when a `Cell` resolves and who owns its updates.
+@derive(Copy, Eq, Show)
+pub enum CellScope {
+    Build
+    Load
+    Live
+}
+
+/// The single unit of async data, streaming holes, and live updates.
+@derive(Eq, Show)
+pub enum Cell<T, E> {
+    Pending
+    Ready(T)
+    Failed(E)
+}
+
+/// Outbound effects returned from `on(mut state, move msg, mut cmds)`.
+pub struct Cmds<Msg> {
+    pub queued: Vec<Msg>
+}
+
+pub fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds { queued: [] } }
+pub fn Cmds.send<Msg>(mut v: Cmds<Msg>, move msg: Msg) { v.queued.push(move msg) }
+pub fn Cmds.clear<Msg>(mut v: Cmds<Msg>) { v.queued.clear() }
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    Element
+    Text
+}
+
+pub struct Attr {
+    pub node: u32
+    pub name: str
+    pub val: str
+}
+
+pub struct Binding<Msg> {
+    pub node: u32
+    pub kind: u8
+    pub msg: Msg
+}
+
+pub struct Node {
+    pub id: u32
+    pub parent: u32
+    pub kind: NodeKind
+    /// Tag name for `Element`, raw UTF-8 text for `Text`.
+    pub value: str
+}
+
+/// HTML rendering policy: `Static` omits all hydration markers (0 KB pages);
+/// `Resumable` emits `data-b` node anchors for `resume_ops` adoption.
+@derive(Copy, Eq, Show)
+pub enum HtmlMode {
+    Static
+    Resumable
+}
+
+/// Flat-arena semantic HTML tree built with scoped trailing-closure helpers.
+pub struct View<Msg> {
+    pub nodes: Vec<Node>
+    pub attrs: Vec<Attr>
+    pub bindings: Vec<Binding<Msg>>
+    priv stack: Vec<u32>
+    priv next_id: u32
+}
+
+pub fn View.new<Msg>() -> View<Msg> {
+    View {
+        nodes: [],
+        attrs: [],
+        bindings: [],
+        stack: [],
+        next_id: 1u32,
+    }
+}
+
+pub fn View.clear<Msg>(mut v: View<Msg>) {
+    v.nodes.clear()
+    v.attrs.clear()
+    v.bindings.clear()
+    v.stack.clear()
+    v.next_id = 1u32
+}
+
+priv fn View.current_parent<Msg>(v: View<Msg>) -> u32 {
+    let n = v.stack.len()
+    if n == 0u64 { ROOT_ID } else { v.stack[n - 1u64] }
+}
+
+pub fn View.open<Msg>(mut v: View<Msg>, tag: str) -> u32 {
+    let id = v.next_id
+    v.next_id += 1u32
+    let parent = v.current_parent()
+    v.nodes.push(Node { id, parent, kind: .Element, value: tag.clone() })
+    v.stack.push(id)
+    id
+}
+
+pub fn View.close<Msg>(mut v: View<Msg>) {
+    let _ = v.stack.pop() catch { NotFound { .. } => 0u32 }
+}
+
+pub fn View.el<Msg>(mut v: View<Msg>, tag: str, body: (mut View<Msg>) -> ()) {
+    let _ = v.open(tag)
+    body(mut v)
+    v.close()
+}
+
+pub fn View.div<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("div", body) }
+pub fn View.span<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("span", body) }
+pub fn View.button<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("button", body) }
+pub fn View.p<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("p", body) }
+pub fn View.h1<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("h1", body) }
+pub fn View.main_el<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("main", body) }
+
+/// Sets an attribute on the currently open element.
+/// Silently refuses inline `on*` event attributes and `javascript:` URLs.
+pub fn View.attr<Msg>(mut v: View<Msg>, name: str, val: str) {
+    let node = v.current_parent()
+    if node == ROOT_ID { return }
+    if !is_safe_attr(name, val) { return }
+    v.attrs.push(Attr { node, name: name.clone(), val: val.clone() })
+}
+
+pub fn View.class<Msg>(mut v: View<Msg>, val: str) { v.attr("class", val) }
+
+pub fn View.text<Msg>(mut v: View<Msg>, content: str) {
+    let id = v.next_id
+    v.next_id += 1u32
+    let parent = v.current_parent()
+    v.nodes.push(Node { id, parent, kind: .Text, value: content.clone() })
+}
+
+pub fn View.on<Msg>(mut v: View<Msg>, kind: u8, move msg: Msg) {
+    let node = v.current_parent()
+    if node == ROOT_ID { return }
+    v.bindings.push(Binding { node, kind, msg: move msg })
+}
+
+pub fn View.on_click<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_CLICK, move msg) }
+pub fn View.on_submit<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SUBMIT, move msg) }
+
+pub fn View.has_events<Msg>(v: View<Msg>) -> bool { !v.bindings.is_empty() }
+
+/// Renders this view to an escaped HTML string.
+pub fn View.render_html<Msg>(v: View<Msg>, mode: HtmlMode) -> str {
+    let out = std.bytes.Bytes.new()
+    render_children(v, ROOT_ID, mode, mut out)
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Emits a full `BWOP` v1 mount batch (for pure SPA mode).
+pub fn View.mount_ops<Msg>(v: View<Msg>, mut ops: OpBuf) {
+    ops.clear_root()
+    for i in 0..v.nodes.len() {
+        let n = v.nodes[i]
+        match n.kind {
+            .Element => ops.create_el(n.id, n.value),
+            .Text => ops.create_text(n.id, n.value),
+        }
+    }
+    for i in 0..v.attrs.len() {
+        let a = v.attrs[i]
+        ops.set_attr(a.node, a.name, a.val)
+    }
+    for i in 0..v.bindings.len() {
+        let b = v.bindings[i]
+        ops.bind_event(b.node, b.kind, i.to_u32())
+    }
+    for i in 0..v.nodes.len() {
+        let n = v.nodes[i]
+        ops.append(n.parent, n.id)
+    }
+}
+
+/// Emits a `BWOP` v1 resume batch adopting SSR-rendered `[data-b]` nodes
+/// without recreating DOM elements or re-rendering HTML.
+pub fn View.resume_ops<Msg>(v: View<Msg>, mut ops: OpBuf) {
+    for i in 0..v.nodes.len() {
+        ops.adopt(v.nodes[i].id)
+    }
+    for i in 0..v.bindings.len() {
+        let b = v.bindings[i]
+        ops.bind_event(b.node, b.kind, i.to_u32())
+    }
+}
+
+/// Computes minimal `BWOP` v1 patches from `prev` to `next`.
+/// Fast path: when the node skeleton (count, ids, parents, kinds, tags) matches,
+/// emits only changed text nodes, attributes, and event bindings.
+/// Otherwise falls back to a clean full remount (keyed list diffing comes next).
+pub fn diff<Msg>(prev: View<Msg>, next: View<Msg>, mut ops: OpBuf) {
+    if !same_skeleton(prev, next) {
+        next.mount_ops(mut ops)
+        return
+    }
+    for i in 0..next.nodes.len() {
+        let pn = prev.nodes[i]
+        let nn = next.nodes[i]
+        if nn.kind is .Text && pn.value != nn.value {
+            ops.set_text(nn.id, nn.value)
+        }
+    }
+    // Removed or changed attributes.
+    for i in 0..prev.attrs.len() {
+        let pa = prev.attrs[i]
+        if !has_attr(next, pa.node, pa.name) {
+            ops.remove_attr(pa.node, pa.name)
+        }
+    }
+    for i in 0..next.attrs.len() {
+        let na = next.attrs[i]
+        if !attr_eq(prev, na.node, na.name, na.val) {
+            ops.set_attr(na.node, na.name, na.val)
+        }
+    }
+    // Event binding slot changes.
+    if prev.bindings.len() != next.bindings.len() {
+        for i in 0..prev.bindings.len() {
+            let pb = prev.bindings[i]
+            ops.unbind_event(pb.node, pb.kind)
+        }
+        for i in 0..next.bindings.len() {
+            let nb = next.bindings[i]
+            ops.bind_event(nb.node, nb.kind, i.to_u32())
+        }
+    } else {
+        for i in 0..next.bindings.len() {
+            let pb = prev.bindings[i]
+            let nb = next.bindings[i]
+            if pb.node != nb.node || pb.kind != nb.kind {
+                ops.unbind_event(pb.node, pb.kind)
+                ops.bind_event(nb.node, nb.kind, i.to_u32())
+            }
+        }
+    }
+}
+
+priv fn same_skeleton<Msg>(a: View<Msg>, b: View<Msg>) -> bool {
+    if a.nodes.len() != b.nodes.len() { return false }
+    for i in 0..a.nodes.len() {
+        let an = a.nodes[i]
+        let bn = b.nodes[i]
+        if an.id != bn.id || an.parent != bn.parent || an.kind != bn.kind { return false }
+        if an.kind is .Element && an.value != bn.value { return false }
+    }
+    true
+}
+
+priv fn has_attr<Msg>(v: View<Msg>, node: u32, name: str) -> bool {
+    for i in 0..v.attrs.len() {
+        let a = v.attrs[i]
+        if a.node == node && a.name == name { return true }
+    }
+    false
+}
+
+priv fn attr_eq<Msg>(v: View<Msg>, node: u32, name: str, val: str) -> bool {
+    for i in 0..v.attrs.len() {
+        let a = v.attrs[i]
+        if a.node == node && a.name == name { return a.val == val }
+    }
+    false
+}
+
+priv fn render_children<Msg>(v: View<Msg>, parent: u32, mode: HtmlMode, mut out: std.bytes.Bytes) {
+    for i in 0..v.nodes.len() {
+        let n = v.nodes[i]
+        if n.parent != parent { continue }
+        match n.kind {
+            .Text => {
+                if mode is .Resumable {
+                    out.push_str("<span data-b=\"")
+                    out.push_u64(n.id.to_u64())
+                    out.push_str("\">")
+                    push_escaped(mut out, n.value)
+                    out.push_str("</span>")
+                } else {
+                    push_escaped(mut out, n.value)
+                }
+            }
+            .Element => {
+                out.push_byte('<')
+                out.push_str(n.value)
+                if mode is .Resumable {
+                    out.push_str(" data-b=\"")
+                    out.push_u64(n.id.to_u64())
+                    out.push_byte('"')
+                }
+                for j in 0..v.attrs.len() {
+                    let a = v.attrs[j]
+                    if a.node == n.id {
+                        out.push_byte(' ')
+                        out.push_str(a.name)
+                        out.push_str("=\"")
+                        push_escaped(mut out, a.val)
+                        out.push_byte('"')
+                    }
+                }
+                out.push_byte('>')
+                if !is_void_tag(n.value) {
+                    render_children(v, n.id, mode, mut out)
+                    out.push_str("</")
+                    out.push_str(n.value)
+                    out.push_byte('>')
+                }
+            }
+        }
+    }
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    tag == "br" || tag == "hr" || tag == "img" || tag == "input" || tag == "link" || tag == "meta"
+}
+
+priv fn is_safe_attr(name: str, val: str) -> bool {
+    if name.is_empty() { return false }
+    if name.len() >= 2u64 {
+        let b0 = to_lower_ascii(name.byte(0u64))
+        let b1 = to_lower_ascii(name.byte(1u64))
+        if b0 == 'o' && b1 == 'n' { return false }
+    }
+    if name == "href" || name == "src" || name == "action" {
+        let trimmed = val.trim()
+        if starts_with_ci(trimmed, "javascript:") { return false }
+    }
+    true
+}
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if to_lower_ascii(s.byte(i)) != to_lower_ascii(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+}

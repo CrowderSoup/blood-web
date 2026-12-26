@@ -1,0 +1,67 @@
+namespace web_tests
+
+@derive(Copy, Eq, Show)
+enum Msg { Inc, Dec }
+
+priv fn draw_counter(count: i32, mut v: web.View<Msg>) {
+    v.div { v =>
+        v.class("counter")
+        v.button { v =>
+            v.on_click(.Dec)
+            v.text("-")
+        }
+        v.span { v =>
+            v.text("$count")
+        }
+        v.button { v =>
+            v.on_click(.Inc)
+            v.text("+")
+        }
+    }
+}
+
+test "static SSR omits hydration markers and escapes XSS" {
+    let v = web.View.new<Msg>()
+    v.div { v =>
+        v.attr("onclick", "alert(1)")
+        v.attr("href", "JavaScript:alert(1)")
+        v.class("a\"b")
+        v.text("<script>&'x'</script>")
+    }
+    let html = v.render_html(.Static)
+    assert html == "<div class=\"a&quot;b\">&lt;script&gt;&amp;&#39;x&#39;&lt;/script&gt;</div>"
+    assert !v.has_events()
+}
+
+test "resumable SSR emits data-b anchors" {
+    let v = web.View.new<Msg>()
+    draw_counter(7i32, mut v)
+    let html = v.render_html(.Resumable)
+    assert html.contains("data-b=\"1\"")
+    assert html.contains(">7</span>")
+    assert v.has_events()
+}
+
+test "counter diff emits a single OP_SET_TEXT patch" {
+    let prev = web.View.new<Msg>()
+    let next = web.View.new<Msg>()
+    draw_counter(0i32, mut prev)
+    draw_counter(1i32, mut next)
+    let ops = web.OpBuf.new()
+    web.diff(prev, next, mut ops)
+    assert ops.count == 1u32
+    assert ops.first_opcode() == web.OP_SET_TEXT
+    let buf: [u8; 64] = [0u8; 64]
+    let n = ops.write_into(mut buf)
+    assert n > 16u32 && n < 32u32
+    assert buf[0] == 0x42u8 && buf[1] == 0x57u8 && buf[2] == 0x4fu8 && buf[3] == 0x50u8
+}
+
+test "cell holds pending, ready, and failed states" {
+    let a: web.Cell<i32, str> = .Pending
+    let b: web.Cell<i32, str> = .Ready(42i32)
+    let c: web.Cell<i32, str> = .Failed("boom")
+    assert a is .Pending
+    assert b is .Ready(_)
+    assert c is .Failed(_)
+}
