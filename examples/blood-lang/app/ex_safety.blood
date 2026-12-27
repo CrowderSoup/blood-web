@@ -1,0 +1,358 @@
+/// Bounds safety exhibit: a sliding 8-byte window over a 32-byte ASCII tape.
+namespace bl_app
+
+@derive(Copy)
+pub struct SafetyState {
+    pub tab: u32
+    pub pos: f32
+    pub target: f32
+    pub trapped: bool
+    pub dragging: bool
+    pub drag_moved: bool
+    pub drag_offset: f32
+    pub down_x: f32
+    pub down_idx: u32
+    pub pointer_id: u32
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub muted: bool
+    pub animating: bool
+    pub raf_live: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum SafetyMsg {
+    Tab(u32)
+    Prev
+    Next
+    Down
+    Move
+    Up
+    Key
+}
+
+priv fn safety_clamp(v: f32, lo: f32, hi: f32) -> f32 { std.f32.max(lo, std.f32.min(hi, v)) }
+priv fn safety_cell(w: f32) -> f32 { std.f32.max(120.0, w - 48.0) / 36.0 }
+priv fn safety_floor_u32(v: f32) -> u32 { std.f32.floor(safety_clamp(v, 0.0, 28.0) + 0.0001).to_u32() }
+
+priv fn safety_index(px: f32, w: f32) -> u32 {
+    let cell = safety_cell(w)
+    safety_clamp(std.f32.floor((px - 24.0) / cell), 0.0, 35.0).to_u32()
+}
+
+priv fn safety_sound(id: u32, gain: f32, rate: f32, pan: f32, mut cmds: web.Cmds<SafetyMsg>) {
+    let ab = web.AudioBuf.new(); ab.unlock(); ab.play(id, id, gain, rate, pan, false, 0.0)
+    let bytes = ab.to_vec(); cmds.audio_bytes(bytes.view_of())
+}
+
+priv fn safety_kick(mut s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
+    if s.animating && s.visible && !s.hidden && !s.reduced && !s.dragging && !s.raf_live { cmds.raf(10u32); s.raf_live = true }
+}
+
+priv fn safety_feedback(s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
+    if s.trapped { safety_sound(131u32, 0.55, 1.0, 0.0, mut cmds) }
+    else {
+        let pan = (s.target / 28.0 - 0.5) * 0.5
+        safety_sound(130u32, 0.34, 0.92 + s.target * 0.012, pan, mut cmds)
+    }
+}
+
+priv fn safety_set(mut s: SafetyState, value: f32, mut cmds: web.Cmds<SafetyMsg>) -> bool {
+    let next = safety_clamp(value, 0.0, 28.0)
+    let changed = std.f32.abs(next - s.target) > 0.001 || (next > 24.0) != s.trapped
+    s.target = next; s.trapped = next > 24.0
+    if s.reduced { s.pos = next; s.animating = false } else { s.animating = std.f32.abs(s.pos - next) > 0.002 }
+    safety_feedback(s, mut cmds); safety_paint(s, mut cmds); safety_kick(mut s, mut cmds)
+    changed
+}
+
+priv fn safety_set_silent(mut s: SafetyState, value: f32, mut cmds: web.Cmds<SafetyMsg>) {
+    let next = safety_clamp(value, 0.0, 28.0)
+    s.target = next; s.trapped = next > 24.0
+    if s.reduced { s.pos = next; s.animating = false } else { s.animating = std.f32.abs(s.pos - next) > 0.002 }
+    safety_paint(s, mut cmds); safety_kick(mut s, mut cmds)
+}
+
+priv fn safety_drag_to(mut s: SafetyState, value: f32, mut cmds: web.Cmds<SafetyMsg>) -> bool {
+    let next = safety_clamp(value, 0.0, 28.0)
+    let old_trap = s.trapped; let old_cell = safety_floor_u32(s.pos)
+    s.pos = next; s.target = next; s.trapped = next > 24.0; s.animating = false
+    let new_cell = safety_floor_u32(next)
+    if s.trapped && !old_trap { safety_sound(131u32, 0.55, 1.0, 0.0, mut cmds) }
+    else if new_cell != old_cell && !s.trapped {
+        let pan = (next / 28.0 - 0.5) * 0.5
+        safety_sound(130u32, 0.34, 0.92 + next * 0.012, pan, mut cmds)
+    }
+    safety_paint(s, mut cmds)
+    (s.trapped != old_trap) || (new_cell != old_cell)
+}
+
+pub fn safety_new(init: str) -> SafetyState {
+    let parsed = std.num.parse_u64(init.trim()) ?? 0u64
+    let tab: u32 = if init == "x86" || parsed == 1u64 { 1u32 } else if init == "rust" || parsed == 2u64 { 2u32 } else { 0u32 }
+    let trap = init == "trap" || parsed == 3u64
+    SafetyState {
+        tab: if trap { 0u32 } else { tab }, pos: if trap { 27.0 } else { 0.0 }, target: if trap { 27.0 } else { 0.0 },
+        trapped: trap, dragging: false, drag_moved: false, drag_offset: 0.0, down_x: 0.0, down_idx: 0u32, pointer_id: 0u32,
+        w: 640.0, h: 260.0, dpr: 1.0, visible: true, hidden: false, reduced: false, muted: true, animating: false, raf_live: false,
+    }
+}
+
+pub fn safety_init(mut s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
+    cmds.observe_resize(1u32, "#cv-safety"); cmds.observe_visible(2u32, "")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)"); cmds.subscribe(4u32, "visibility")
+    let ab = web.AudioBuf.new(); ab.set_muted(s.muted)
+    let tick = web.synth_click(1280.0, 0.35); ab.load_pcm_f32(130u32, 48000u32, 1u16, tick.view_of())
+    let alarm = web.synth_tone(180.0, 0.22, 0.5, 8.0); ab.load_pcm_f32(131u32, 48000u32, 1u16, alarm.view_of())
+    let bytes = ab.to_vec(); cmds.audio_bytes(bytes.view_of())
+    safety_paint(s, mut cmds); safety_kick(mut s, mut cmds)
+}
+
+pub fn safety_on(mut s: SafetyState, move msg: SafetyMsg, ev: web.Event, mut cmds: web.Cmds<SafetyMsg>) -> bool {
+    match msg {
+        .Tab(i) => { s.tab = if i > 2u32 { 2u32 } else { i }; true }
+        .Prev => { let base = std.f32.floor(s.target + 0.5); safety_set(mut s, base - 1.0, mut cmds) }
+        .Next => { let base = std.f32.floor(s.target + 0.5); safety_set(mut s, base + 1.0, mut cmds) }
+        .Down => {
+            let p = web.PointerEvent.parse(ev.value); let px = p.x.to_f32()
+            s.dragging = true; s.drag_moved = false; s.pointer_id = p.pointer_id; s.down_x = px
+            s.down_idx = safety_index(px, s.w)
+            s.drag_offset = s.pos - ((px - 24.0) / safety_cell(s.w) - 4.0)
+            s.target = s.pos; s.trapped = s.pos > 24.0; s.animating = false
+            cmds.focus_sel("#cv-safety"); cmds.pointer_capture_sel("#cv-safety", p.pointer_id, true)
+            false
+        }
+        .Move => {
+            if !s.dragging { false } else {
+                let p = web.PointerEvent.parse(ev.value)
+                if p.pointer_id != s.pointer_id { false } else {
+                    let px = p.x.to_f32()
+                    if std.f32.abs(px - s.down_x) > 1.5 { s.drag_moved = true }
+                    let raw = (px - 24.0) / safety_cell(s.w) - 4.0 + s.drag_offset
+                    safety_drag_to(mut s, raw, mut cmds)
+                }
+            }
+        }
+        .Up => {
+            if !s.dragging { false } else {
+                s.dragging = false; cmds.pointer_capture_sel("#cv-safety", s.pointer_id, false)
+                if ev.kind == web.EVENT_POINTER_CANCEL || ev.kind == web.EVENT_LOST_POINTER_CAPTURE {
+                    let snap = safety_clamp(s.pos, 0.0, 28.0)
+                    safety_set_silent(mut s, snap, mut cmds); true
+                } else if !s.drag_moved {
+                    let next: f32 = if s.down_idx > 4u32 { s.down_idx.to_f32() - 4.0 } else { 0.0 }
+                    safety_set(mut s, next, mut cmds)
+                } else {
+                    safety_set(mut s, std.f32.floor(safety_clamp(s.pos, 0.0, 28.0) + 0.5), mut cmds)
+                }
+            }
+        }
+        .Key => {
+            let ke = web.KeyEvent.parse(ev.value); let key = ke.key
+            let step: f32 = if (ke.mods & web.MOD_SHIFT) != 0u32 { 4.0 } else { 1.0 }
+            let base = std.f32.floor(s.target + 0.5)
+            if key == "ArrowRight" || key == "ArrowUp" || key == "+" {
+                cmds.prevent_default(); safety_set(mut s, base + step, mut cmds)
+            } else if key == "ArrowLeft" || key == "ArrowDown" || key == "-" {
+                cmds.prevent_default(); safety_set(mut s, base - step, mut cmds)
+            } else if key == "Home" {
+                cmds.prevent_default(); safety_set(mut s, 0.0, mut cmds)
+            } else if key == "End" {
+                cmds.prevent_default(); safety_set(mut s, 24.0, mut cmds)
+            } else { false }
+        }
+    }
+}
+
+pub fn safety_notify(mut s: SafetyState, kind: u32, _req_id: u32, payload: str, mut cmds: web.Cmds<SafetyMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let re = web.ResizeEvent.parse(payload)
+        s.w = std.f32.max(100.0, re.width.to_f32()); s.h = std.f32.max(80.0, re.height.to_f32())
+        s.dpr = safety_clamp(re.dpr.to_f32(), 1.0, 2.0)
+        safety_paint(s, mut cmds); return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let ve = web.VisibleEvent.parse(payload); s.visible = ve.visible
+        if s.visible { safety_paint(s, mut cmds); safety_kick(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload == "0"
+        if !s.hidden { safety_paint(s, mut cmds); safety_kick(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload == "1"
+        if s.reduced { s.pos = s.target; s.animating = false }
+        safety_paint(s, mut cmds)
+        if !s.reduced { safety_kick(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            let ab = web.AudioBuf.new(); ab.set_muted(s.muted)
+            let bytes = ab.to_vec(); cmds.audio_bytes(bytes.view_of())
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_live = false
+        if s.reduced { s.pos = s.target; s.animating = false }
+        else if s.visible && !s.hidden && !s.dragging {
+            let fe = web.FrameEvent.parse(payload)
+            let dt = safety_clamp(fe.dt_ms.to_f32(), 0.0, 50.0) / 1000.0
+            let diff = s.target - s.pos
+            if std.f32.abs(diff) > 0.001 {
+                s.pos += diff * (1.0 - std.f32.exp(-16.0 * dt))
+                if std.f32.abs(s.target - s.pos) < 0.01 { s.pos = s.target }
+            }
+            s.animating = std.f32.abs(s.target - s.pos) > 0.004
+        }
+        safety_paint(s, mut cmds)
+        if s.visible && !s.hidden && !s.reduced && !s.dragging && s.animating { cmds.raf(10u32); s.raf_live = true }
+        return false
+    }
+    false
+}
+
+priv fn safety_code(tab: u32) -> str {
+    if tab == 1u32 {
+        "loop:\n    mov       rdx, rcx\n    add       rcx, 8\n    cmp       rcx, rbx\n    ja        tail\n    vpcmpeqb  ymm1, ymm0, [rdi+rdx]\n    vpmovmskb edx, ymm1\n    test      edx, edx\n    je        loop"
+    } else if tab == 2u32 {
+        "unsafe fn has_byte(data: &[u8], b: u8) -> bool {\n    for block in data.chunks_exact(32) {\n        let hit = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };\n        if !hit.is_empty() { return true }\n    }\n    false\n}"
+    } else {
+        "pub fn has_byte(data: str, needle: u8) -> bool {\n    let i: u64 = 0u64\n    while i + 8u64 <= data.len() {\n        if data.byte(i) == needle { return true }\n        i += 1u64\n    }\n    false\n}"
+    }
+}
+
+priv fn safety_tab_btn(active: bool, idx: u32, label: str, mut v: web.View<SafetyMsg>) {
+    v.button { v => v.type_attr("button"); v.class(if active { "ex__tab is-active" } else { "ex__tab" }); v.on_click(.Tab(idx)); v.text(label) }
+}
+
+priv fn safety_line(mut c: web.Canvas2d, x1: f32, y1: f32, x2: f32, y2: f32) {
+    c.begin_path(); c.move_to(x1, y1); c.line_to(x2, y2); c.stroke()
+}
+
+priv fn safety_paint(s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
+    let c = web.Canvas2d.new(); let w = s.w; let h = s.h
+    c.size(w, h, s.dpr); c.fill_rgba(19u8, 16u8, 16u8, 1.0); c.fill_rect(0.0, 0.0, w, h)
+    c.fill_rgba(11u8, 9u8, 9u8, 0.5); c.fill_rect(0.0, 0.0, w, 2.0)
+    let margin = 24.0; let cell = safety_cell(w); let tape = "blood: zero unsafe, fast checks!"
+    let tape_y = h * 0.5 - 22.0; let tape_h = 44.0
+    let wall_x = margin + 32.0 * cell; let wall_r = margin + 36.0 * cell
+    let trap = s.trapped || s.pos > 24.0
+    c.begin_path(); c.round_rect(margin, tape_y, 32.0 * cell, tape_h, 10.0)
+    c.fill_rgba(29u8, 24u8, 24u8, 1.0); c.fill()
+    c.line_width(1.0); c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.stroke()
+    if trap { c.fill_rgba(224u8, 30u8, 50u8, 0.22) } else { c.fill_rgba(43u8, 36u8, 36u8, 0.45) }
+    c.fill_rect(wall_x, tape_y - 8.0, wall_r - wall_x, tape_h + 16.0)
+    c.save(); c.begin_path(); c.rect(wall_x, tape_y - 8.0, wall_r - wall_x, tape_h + 16.0); c.clip()
+    c.line_width(1.2)
+    if trap { c.stroke_rgba(255u8, 66u8, 84u8, 0.45) } else { c.stroke_rgba(156u8, 147u8, 141u8, 0.2) }
+    let hx: f32 = wall_x - tape_h
+    while hx < wall_r + tape_h { safety_line(mut c, hx, tape_y + tape_h + 8.0, hx + tape_h + 16.0, tape_y - 8.0); hx += 9.0 }
+    c.restore()
+    let xw = margin + s.pos * cell; let ww = 8.0 * cell
+    c.save()
+    if trap { c.shadow(16.0, 0.0, 0.0, "rgba(224,30,50,0.7)") } else { c.shadow(12.0, 0.0, 0.0, "rgba(255,66,84,0.35)") }
+    c.begin_path(); c.round_rect(xw, tape_y - 8.0, ww, tape_h + 16.0, 10.0)
+    if trap { c.fill_rgba(224u8, 30u8, 50u8, 0.26) } else { c.fill_rgba(224u8, 30u8, 50u8, 0.14) }
+    c.fill(); c.restore()
+    c.font("600 15px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_align(1u8); c.text_baseline(2u8)
+    for i in 0..32u64 {
+        let cx = margin + (i.to_f32() + 0.5) * cell
+        let ch = tape[i..(i + 1u64)].clone()
+        if ch == " " {
+            c.fill_rgba(156u8, 147u8, 141u8, 0.55)
+            c.begin_path(); c.arc(cx, tape_y + tape_h * 0.5, 1.6, 0.0, std.f32.PI * 2.0, false); c.fill()
+        } else {
+            c.fill_rgba(243u8, 239u8, 230u8, 0.96); c.fill_text(ch, cx, tape_y + tape_h * 0.5)
+        }
+    }
+    c.line_width(1.0); c.stroke_rgba(43u8, 36u8, 36u8, 0.9)
+    for i in 1..32u64 {
+        let dx = margin + i.to_f32() * cell
+        safety_line(mut c, dx, tape_y + 5.0, dx, tape_y + tape_h - 5.0)
+    }
+    c.line_width(2.0)
+    if trap { c.stroke_rgba(255u8, 66u8, 84u8, 0.95) } else { c.stroke_rgba(156u8, 147u8, 141u8, 0.85) }
+    safety_line(mut c, wall_x, tape_y - 12.0, wall_x, tape_y + tape_h + 12.0)
+    c.begin_path(); c.round_rect(xw, tape_y - 8.0, ww, tape_h + 16.0, 10.0)
+    c.line_width(if trap { 2.4 } else { 1.8 })
+    if trap { c.stroke_rgba(255u8, 66u8, 84u8, 0.95) } else { c.stroke_rgba(224u8, 30u8, 50u8, 0.9) }
+    c.stroke()
+    c.font("500 10px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_align(1u8); c.text_baseline(0u8)
+    c.fill_rgba(156u8, 147u8, 141u8, 0.8)
+    c.fill_text("0", margin, tape_y + tape_h + 26.0); c.fill_text("8", margin + 8.0 * cell, tape_y + tape_h + 26.0)
+    c.fill_text("16", margin + 16.0 * cell, tape_y + tape_h + 26.0)
+    c.fill_text("24", margin + 24.0 * cell, tape_y + tape_h + 26.0); c.fill_text("32", wall_x, tape_y + tape_h + 26.0)
+    c.text_align(0u8); c.text_baseline(0u8)
+    if trap {
+        c.font("700 13px ui-monospace, SFMono-Regular, Menlo, monospace")
+        c.fill_rgba(255u8, 66u8, 84u8, 0.98); c.fill_text("TRAP: out of bounds", margin, 30.0)
+    } else {
+        c.font("500 11px ui-monospace, SFMono-Regular, Menlo, monospace")
+        c.fill_rgba(156u8, 147u8, 141u8, 0.85); c.fill_text("8-byte window · 32-byte tape", margin, 30.0)
+    }
+    let bytes = c.to_vec(); cmds.canvas2d_bytes("#cv-safety", bytes.view_of())
+}
+
+pub fn safety_draw(s: SafetyState, mut v: web.View<SafetyMsg>) {
+    let start = safety_floor_u32(s.target); let lo = start + 1u32; let hi = start + 8u32
+    v.div { v =>
+        v.class("ex")
+        v.div { v =>
+            v.class("ex__bar")
+            v.div { v =>
+                v.class("ex__tabs")
+                safety_tab_btn(s.tab == 0u32, 0u32, "Blood", mut v)
+                safety_tab_btn(s.tab == 1u32, 1u32, "x86-64", mut v)
+                safety_tab_btn(s.tab == 2u32, 2u32, "Rust", mut v)
+            }
+            v.div { v =>
+                v.class("ex__row")
+                v.button { v =>
+                    v.type_attr("button"); v.class("ex__btn"); v.aria_label("Move window left")
+                    v.on_click(.Prev); v.text("-")
+                }
+                v.button { v =>
+                    v.type_attr("button"); v.class("ex__btn"); v.aria_label("Move window right")
+                    v.on_click(.Next); v.text("+")
+                }
+            }
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v =>
+                v.id("cv-safety"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260")
+                v.tabindex("0"); v.attr("role", "slider"); v.attr("touch-action", "none")
+                v.aria_label("8-byte window over a 32-byte tape. Drag or click to slide; past byte 32 triggers a bounds trap.")
+                v.attr("aria-valuemin", "0"); v.attr("aria-valuemax", "28"); v.attr("aria-valuenow", "$start")
+                if s.trapped { v.attr("aria-valuetext", "TRAP: out of bounds") }
+                else { v.attr("aria-valuetext", "bytes $lo to $hi of 32") }
+                v.on_pointer_down(.Down); v.on_pointer_move(.Move); v.on_pointer_up(.Up)
+                v.on_pointer_cancel(.Up); v.on_lost_pointer_capture(.Up); v.on_keydown(.Key)
+            }
+        }
+        v.pre { v =>
+            v.class("ex__code")
+            v.code { v => v.text(safety_code(s.tab)) }
+        }
+        v.div { v =>
+            v.class("ex__row")
+            if s.trapped {
+                v.span { v => v.class("ex__meta"); v.text("window start $start · byte 32 is the end of the tape") }
+                v.span { v => v.class("ex__badge ex__badge--err"); v.text("TRAP: out of bounds") }
+            } else {
+                v.span { v => v.class("ex__meta"); v.text("bytes $lo to $hi of 32 · zero unsafe") }
+                v.span { v => v.class("ex__badge ex__badge--ok"); v.text("in bounds") }
+            }
+        }
+    }
+}

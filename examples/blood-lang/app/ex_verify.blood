@@ -1,0 +1,272 @@
+/// Verify exhibit: an airlock model checker with Buggy/Fixed tabs, replay controls, and 28 gas particles.
+namespace bl_app
+
+@derive(Copy)
+pub struct VerifyState {
+    pub mode: u32
+    pub step: u32
+    pub playing: bool
+    pub acc: f32
+    pub time: f32
+    pub muted: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub animating: bool
+    pub raf_on: bool
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum VerifyMsg {
+    Mode(u32)
+    TogglePlay
+    Step
+    Reset
+    Scrub
+}
+
+pub fn verify_new(init: str) -> VerifyState {
+    let key = init.trim()
+    let mode = if key == "fixed" || key == "1" { 1u32 } else { 0u32 }
+    VerifyState {
+        mode: mode, step: 6u32, playing: false, acc: 0.0, time: 0.0, muted: true,
+        visible: true, hidden: false, reduced: false, animating: true, raf_on: false,
+        w: 640.0, h: 260.0, dpr: 1.0,
+    }
+}
+
+pub fn verify_init(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    cmds.observe_resize(1u32, "#cv-verify"); cmds.observe_visible(2u32, ""); cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(4u32, "visibility"); verify_audio_init(s, mut cmds); verify_paint(mut s, mut cmds)
+    if s.animating { cmds.raf(10u32); s.raf_on = true }
+}
+
+pub fn verify_on(mut s: VerifyState, move msg: VerifyMsg, ev: web.Event, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    let changed = false
+    match msg {
+        .Mode(m) => {
+            let next = if m > 1u32 { 1u32 } else { m }
+            if s.mode != next { s.mode = next; s.step = 0u32; s.playing = false; s.acc = 0.0; verify_paint(mut s, mut cmds); changed = true }
+        }
+        .TogglePlay => {
+            if s.playing { s.playing = false } else {
+                if s.step >= 6u32 { s.step = 0u32; s.acc = 0.0 }
+                s.playing = true
+            }
+            verify_wake(mut s, mut cmds); verify_paint(mut s, mut cmds); changed = true
+        }
+        .Step => {
+            s.playing = false; let prev = s.step
+            if s.step < 6u32 { s.step += 1u32; s.acc = 0.0 }
+            verify_sound(s, prev, mut cmds); verify_paint(mut s, mut cmds); changed = true
+        }
+        .Reset => { s.step = 0u32; s.playing = false; s.acc = 0.0; verify_paint(mut s, mut cmds); changed = true }
+        .Scrub => {
+            let raw = std.num.parse_u64(ev.value.trim()) ?? 0u64; let next = if raw > 6u64 { 6u32 } else { raw.to_u32() }; let prev = s.step
+            s.step = next; s.playing = false; s.acc = 0.0
+            if next != prev { verify_sound(s, prev, mut cmds) }
+            verify_paint(mut s, mut cmds); changed = true
+        }
+    }
+    changed
+}
+
+pub fn verify_notify(mut s: VerifyState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<VerifyMsg>) -> bool {
+    let _ = req_id
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload); s.w = std.f32.max(100.0, r.width.to_f32()); s.h = std.f32.max(80.0, r.height.to_f32()); s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        verify_paint(mut s, mut cmds); return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let v = web.VisibleEvent.parse(payload); s.visible = v.visible; if s.visible { verify_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload.trim() == "1"; if s.reduced { verify_paint(mut s, mut cmds) } else { verify_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"; if !s.hidden { verify_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" { let next = bm.data == "1"; s.muted = next; let a = web.AudioBuf.new(); a.unlock(); a.set_muted(next); let ab = a.to_vec(); cmds.audio_bytes(ab) }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false; let fe = web.FrameEvent.parse(payload); let dt_ms = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())); let dt = dt_ms / 1000.0
+        let dirty = false
+        if !s.reduced { s.time += dt; if s.time > 3600.0 { s.time -= 3600.0 } }
+        if s.playing && !s.reduced {
+            s.acc += dt_ms
+            if s.acc >= 1050.0 {
+                s.acc = 0.0
+                if s.step < 6u32 {
+                    let prev = s.step; s.step += 1u32; verify_sound(s, prev, mut cmds); dirty = true
+                    if s.step >= 6u32 { s.playing = false }
+                } else { s.playing = false; dirty = true }
+            }
+        }
+        verify_paint(mut s, mut cmds); verify_wake(mut s, mut cmds); return dirty
+    }
+    false
+}
+
+pub fn verify_draw(s: VerifyState, mut v: web.View<VerifyMsg>) {
+    v.div { v =>
+        v.class("ex")
+        v.div { v =>
+            v.class("ex__bar")
+            v.div { v => v.class("ex__tabs"); v.role("tablist"); v.aria_label("Airlock controller"); verify_tab("Buggy", 0u32, s.mode == 0u32, mut v); verify_tab("Fixed", 1u32, s.mode == 1u32, mut v) }
+            verify_act(if s.playing { "Pause" } else { "Play" }, true, .TogglePlay, mut v); verify_act("Step", false, .Step, mut v); verify_act("Reset", false, .Reset, mut v)
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v => v.id("cv-verify"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260"); v.aria_label("Airlock cross-section") }
+        }
+        v.div { v =>
+            v.class("ex__grid")
+            v.pre { v => v.class("ex__code"); v.text(verify_code(s)) }
+            v.div { v =>
+                v.div { v =>
+                    v.class("ex__row")
+                    v.span { v => v.class(verify_badge_class(s)); v.text(verify_status(s)) }
+                    v.span { v => v.text("step ${s.step} / 6") }
+                }
+                v.div { v =>
+                    v.class("ex__row")
+                    v.label { v => v.attr("for", "verify-scrub"); v.text("timeline") }
+                    v.input { v => v.id("verify-scrub"); v.type_attr("range"); v.attr("min", "0"); v.attr("max", "6"); v.attr("step", "1"); v.value_prop("${s.step}"); v.on_input(.Scrub); v.aria_label("Replay step") }
+                }
+                v.p { v => v.class("ex__meta"); v.text(verify_caption(s)) }
+            }
+        }
+    }
+}
+
+priv fn verify_wake(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on { cmds.raf(10u32); s.raf_on = true }
+}
+priv fn verify_audio_init(s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    let a = web.AudioBuf.new(); a.set_muted(s.muted); a.set_master_gain(0.85); a.unlock()
+    let hiss = web.synth_noise_burst(0.22, 0.55, 17u32); a.load_pcm_f32(40u32, 48000u32, 1u16, hiss)
+    let alarm = web.synth_tone(220.0, 0.16, 0.45, 3.0); a.load_pcm_f32(41u32, 48000u32, 1u16, alarm)
+    let ab = a.to_vec(); cmds.audio_bytes(ab)
+}
+priv fn verify_sound(s: VerifyState, prev: u32, mut cmds: web.Cmds<VerifyMsg>) {
+    if s.muted { return }
+    if s.mode == 0u32 && s.step >= 4u32 && prev < 4u32 {
+        let a = web.AudioBuf.new(); a.unlock(); a.play(40u32, 40u32, 0.50, 1.0, 0.0, false, 0.0); a.play(41u32, 41u32, 0.40, 1.0, 0.0, false, 0.05); let ab = a.to_vec(); cmds.audio_bytes(ab)
+    } else if s.mode == 1u32 && s.step >= 6u32 && prev < 6u32 {
+        let a = web.AudioBuf.new(); a.unlock(); a.play(40u32, 40u32, 0.22, 0.8, 0.0, false, 0.0); let ab = a.to_vec(); cmds.audio_bytes(ab)
+    }
+}
+priv fn verify_tab(label: str, mode: u32, active: bool, mut v: web.View<VerifyMsg>) {
+    v.button { v => v.type_attr("button"); v.class(if active { "ex__tab is-active" } else { "ex__tab" }); v.role("tab"); v.aria("selected", if active { "true" } else { "false" }); v.on_click(.Mode(mode)); v.text(label) }
+}
+priv fn verify_act(label: str, accent: bool, msg: VerifyMsg, mut v: web.View<VerifyMsg>) {
+    v.button { v => v.type_attr("button"); v.class(if accent { "ex__btn ex__btn--accent" } else { "ex__btn" }); v.on_click(msg); v.text(label) }
+}
+priv fn verify_status(s: VerifyState) -> str {
+    if s.mode == 0u32 && s.step >= 4u32 { "INVARIANT VIOLATED" } else if s.mode == 1u32 { "ALL 42 STATES VERIFIED" } else { "EXPLORING STATES" }
+}
+priv fn verify_badge_class(s: VerifyState) -> str {
+    if s.mode == 0u32 && s.step >= 4u32 { "ex__badge ex__badge--err" } else if s.mode == 1u32 { "ex__badge ex__badge--ok" } else { "ex__badge" }
+}
+priv fn verify_code(s: VerifyState) -> str {
+    let lock = if s.mode == 1u32 { "true" } else { "false" }
+    let verdict = if s.mode == 1u32 { "Proved { states: 42 }" } else { "Violated { witness: 4 steps }" }
+    "// pkg/verify - airlock model\nlet lock = Airlock { interlock: ${lock} }\nlet report = verify.spec<Airlock, State, Action>(lock)\n  .try_explore(.{ name: \"airlock\" })\n// verdict: ${verdict}"
+}
+priv fn verify_caption(s: VerifyState) -> str {
+    if s.mode == 0u32 {
+        if s.step == 0u32 { "start - both doors closed" } else if s.step == 1u32 { "inner door cleared" } else if s.step == 2u32 { "outer door cleared" }
+        else if s.step == 3u32 { "inner door opens" } else if s.step == 4u32 { "both doors open - invariant violated" } else if s.step == 5u32 { "gas rushes to vacuum" } else { "breach persists - cabin exposed to vacuum" }
+    } else {
+        if s.step == 0u32 { "start - both doors closed" } else if s.step == 1u32 { "inner door cleared" } else if s.step == 2u32 { "inner door opens" }
+        else if s.step == 3u32 { "interlock blocks outer door" } else if s.step == 4u32 { "inner door closes - chamber sealed" } else if s.step == 5u32 { "outer door cleared" } else { "outer door opens - cycle safe" }
+    }
+}
+priv fn verify_inner(mode: u32, step: u32) -> u32 {
+    if mode == 0u32 { if step == 0u32 { 0u32 } else if step == 1u32 { 1u32 } else if step == 2u32 { 1u32 } else { 2u32 } }
+    else { if step == 0u32 { 0u32 } else if step == 1u32 { 1u32 } else if step == 2u32 || step == 3u32 { 2u32 } else { 0u32 } }
+}
+priv fn verify_outer(mode: u32, step: u32) -> u32 {
+    if mode == 0u32 { if step <= 1u32 { 0u32 } else if step <= 3u32 { 1u32 } else { 2u32 } }
+    else { if step <= 4u32 { 0u32 } else if step == 5u32 { 1u32 } else { 2u32 } }
+}
+priv fn verify_blocked(mode: u32, step: u32) -> bool { mode == 1u32 && step == 3u32 }
+priv fn verify_rand(i: u64, salt: f32) -> f32 { let r = std.f32.sin(i.to_f32() * 12.9898 + salt) * 43758.5453; r - std.f32.floor(r) }
+priv fn verify_paint(mut s: VerifyState, mut cmds: web.Cmds<VerifyMsg>) {
+    let c = web.Canvas2d.new(); c.size(s.w, s.h, s.dpr); c.linear_grad_fill(0.0, 0.0, 0.0, s.h, "#131010", "#0b0909"); c.fill_rect(0.0, 0.0, s.w, s.h)
+    verify_draw_canvas(s, mut c)
+    let cb = c.to_vec(); cmds.canvas2d_bytes("#cv-verify", cb)
+}
+priv fn verify_draw_canvas(s: VerifyState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h; let top: f32 = h * 0.24; let bottom: f32 = h * 0.80; let mid: f32 = (top + bottom) * 0.5; let ix: f32 = w * 0.31; let ox: f32 = w * 0.66
+    let breach: bool = s.mode == 0u32 && s.step >= 4u32
+    c.fill_rgba(19u8, 16u8, 16u8, 0.9); c.fill_rect(0.0, top, ix, bottom - top)
+    c.fill_rgba(29u8, 24u8, 24u8, 0.9); c.fill_rect(ix, top, ox - ix, bottom - top)
+    c.fill_rgba(11u8, 9u8, 9u8, 0.9); c.fill_rect(ox, top, w - ox, bottom - top)
+    c.fill_rgba(43u8, 36u8, 36u8, 1.0); c.fill_rect(0.0, top - 8.0, w, 8.0); c.fill_rect(0.0, bottom, w, 8.0)
+    c.stroke_rgba(156u8, 147u8, 141u8, 0.35); c.line_width(1.0); c.begin_path(); c.move_to(0.0, top); c.line_to(w, top); c.move_to(0.0, bottom); c.line_to(w, bottom); c.stroke()
+    for i in 0..10u64 {
+        let sx: f32 = ox + 10.0 + verify_rand(i, 2.2) * std.f32.max(10.0, w - ox - 20.0); let sy: f32 = top + 10.0 + verify_rand(i, 6.8) * (bottom - top - 20.0)
+        c.fill_rgba(156u8, 147u8, 141u8, 0.4); c.fill_rect(sx, sy, 1.4, 1.4)
+    }
+    c.font("600 11px ui-monospace, monospace"); c.text_align(1u8); c.text_baseline(0u8); c.fill_rgba(156u8, 147u8, 141u8, 1.0)
+    c.fill_text("CABIN", ix * 0.5, h * 0.11); c.fill_text("CHAMBER", (ix + ox) * 0.5, h * 0.11); c.fill_text("VACUUM", ox + (w - ox) * 0.36, h * 0.11)
+    let ip: u32 = verify_inner(s.mode, s.step); let op: u32 = verify_outer(s.mode, s.step)
+    let ifrac: f32 = if ip == 0u32 { 0.0 } else if ip == 1u32 { 0.20 } else { 1.0 }; let ofrac: f32 = if op == 0u32 { 0.0 } else if op == 1u32 { 0.20 } else { 1.0 }
+    verify_door(mut c, ix, top, bottom, ifrac, breach); verify_door(mut c, ox, top, bottom, ofrac, breach)
+    if verify_blocked(s.mode, s.step) { c.fill_rgba(224u8, 30u8, 50u8, 0.95); c.fill_rect(ox - 9.0, mid - 2.0, 18.0, 4.0) }
+    verify_particles(s, mut c, ix, ox, top, bottom)
+    c.font("700 13px ui-monospace, monospace"); c.text_align(1u8); c.text_baseline(0u8)
+    if breach { c.fill_rgba(255u8, 66u8, 84u8, 1.0) } else if s.mode == 1u32 { c.fill_rgba(88u8, 196u8, 138u8, 1.0) } else { c.fill_rgba(156u8, 147u8, 141u8, 1.0) }
+    c.fill_text(verify_status(s), w * 0.5, h * 0.87)
+    c.font("500 10px ui-monospace, monospace"); c.text_align(2u8); c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("STEP ${s.step} / 6", w - 18.0, h * 0.11); c.text_align(0u8)
+}
+priv fn verify_door(mut c: web.Canvas2d, x: f32, top: f32, bottom: f32, open: f32, hot: bool) {
+    let mid: f32 = (top + bottom) * 0.5; let room: f32 = bottom - top; let gap: f32 = room * 0.64 * open; let te: f32 = mid - gap * 0.5; let bs: f32 = mid + gap * 0.5
+    if te > top + 1.0 {
+        c.fill_rgba(60u8, 50u8, 50u8, 1.0); c.fill_rect(x - 7.0, top, 14.0, te - top); c.stroke_rgba(156u8, 147u8, 141u8, 0.7); c.line_width(1.0); c.stroke_rect(x - 7.0, top, 14.0, te - top)
+        c.fill_rgba(29u8, 24u8, 24u8, 0.9); c.fill_rect(x - 4.0, top + 6.0, 8.0, std.f32.max(0.0, te - top - 12.0))
+    }
+    if bottom > bs + 1.0 {
+        c.fill_rgba(60u8, 50u8, 50u8, 1.0); c.fill_rect(x - 7.0, bs, 14.0, bottom - bs); c.stroke_rgba(156u8, 147u8, 141u8, 0.7); c.line_width(1.0); c.stroke_rect(x - 7.0, bs, 14.0, bottom - bs)
+        c.fill_rgba(29u8, 24u8, 24u8, 0.9); c.fill_rect(x - 4.0, bs + 6.0, 8.0, std.f32.max(0.0, bottom - bs - 12.0))
+    }
+    c.fill_rgba(43u8, 36u8, 36u8, 1.0); c.fill_rect(x - 9.0, top, 18.0, 4.0); c.fill_rect(x - 9.0, bottom - 4.0, 18.0, 4.0)
+    if open > 0.01 {
+        if hot { c.fill_rgba(224u8, 30u8, 50u8, 0.95) } else { c.fill_rgba(156u8, 147u8, 141u8, 0.85) }
+        c.fill_rect(x - 8.0, te - 2.0, 16.0, 2.5); c.fill_rect(x - 8.0, bs, 16.0, 2.5)
+    } else {
+        c.stroke_rgba(156u8, 147u8, 141u8, 0.5); c.line_width(1.0); c.begin_path(); c.move_to(x, top); c.line_to(x, bottom); c.stroke()
+    }
+}
+priv fn verify_particles(s: VerifyState, mut c: web.Canvas2d, ix: f32, ox: f32, top: f32, bottom: f32) {
+    let w: f32 = s.w; let room: f32 = bottom - top; let t: f32 = s.time; let breach: bool = s.mode == 0u32 && s.step >= 4u32
+    let split_step: u32 = if s.mode == 0u32 { 3u32 } else { 2u32 }; let chamber_split: bool = s.step >= split_step
+    for i in 0..28u64 {
+        let u: f32 = verify_rand(i, 1.7); let v: f32 = verify_rand(i, 5.3); let sp: f32 = 0.7 + verify_rand(i, 9.1) * 0.9; let ph: f32 = verify_rand(i, 12.7) * 6.2831855
+        let y: f32 = top + 14.0 + v * (room - 28.0) + std.f32.sin(t * sp * 0.8 + ph) * 5.0
+        let in_chamber: bool = chamber_split && i % 2u64 == 0u64
+        let x0: f32 = if in_chamber { ix + 14.0 } else { 16.0 }; let x1: f32 = if in_chamber { ox - 14.0 } else { ix - 14.0 }; let base: f32 = x0 + u * (x1 - x0)
+        let px: f32 = if breach {
+            let r: f32 = std.f32.min(1.0, std.f32.max(0.0, (s.step.to_f32() - 3.6) * 0.33 + u * 0.30 + t * 0.12 * sp))
+            let start: f32 = if in_chamber { ix + 6.0 } else { ix - 24.0 }; let target: f32 = w - 12.0 - v * 10.0; start + (target - start) * r
+        } else { std.f32.min(x1, std.f32.max(x0, base + std.f32.sin(t * sp + ph * 1.7) * 5.0)) }
+        let size: f32 = 1.8 + verify_rand(i, 3.9) * 1.8; let hot: bool = verify_rand(i, 7.2) < 0.45
+        if breach {
+            if hot { c.fill_rgba(255u8, 66u8, 84u8, 0.9); c.stroke_rgba(255u8, 66u8, 84u8, 0.45) } else { c.fill_rgba(243u8, 239u8, 230u8, 0.9); c.stroke_rgba(243u8, 239u8, 230u8, 0.40) }
+            c.line_width(size * 0.7); c.begin_path(); c.move_to(px - 6.0 - sp * 8.0, y); c.line_to(px, y); c.stroke()
+        } else {
+            if in_chamber { c.fill_rgba(243u8, 239u8, 230u8, 0.9) } else { c.fill_rgba(156u8, 147u8, 141u8, 0.9) }
+        }
+        c.fill_rect(px - size * 0.5, y - size * 0.5, size, size)
+    }
+}

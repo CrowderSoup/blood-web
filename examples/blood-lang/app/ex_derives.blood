@@ -1,0 +1,354 @@
+/// Derives exhibit: four derived-code tabs (JSON / CLI / SoA / HTTP) over an animated BWC2 cosmos.
+namespace bl_app
+
+@derive(Copy)
+pub struct DerivesState {
+    pub tab: u32
+    pub time: f32
+    pub muted: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub animating: bool
+    pub raf_on: bool
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+    pub crater: bool
+    pub moon: u32
+    pub moons: u32
+    pub rings: bool
+    pub sx: [u8; 6]
+    pub sy: [u8; 6]
+    pub sel: u32
+    pub drag: bool
+    pub pid: u32
+    pub chart: u32
+    pub spin: f32
+    pub hdrag: bool
+    pub lx: f32
+    pub moved: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum DerivesMsg {
+    Tab(u32)
+    Crater(bool)
+    Moon(u32)
+    MoonsStep(i32)
+    Rings(bool)
+    Star(u32)
+    PtrDown
+    PtrMove
+    PtrUp
+    Chart(u32)
+}
+
+pub fn derives_new(init: str) -> DerivesState {
+    let key = init.trim()
+    let tab = if key == "cli" || key == "1" { 1u32 } else if key == "soa" || key == "2" { 2u32 } else if key == "http" || key == "3" { 3u32 } else { 0u32 }
+    DerivesState {
+        tab: tab, time: 0.0, muted: true, visible: true, hidden: false, reduced: false, animating: true, raf_on: false,
+        w: 640.0, h: 260.0, dpr: 1.0, crater: true, moon: 0u32, moons: 3u32, rings: true,
+        sx: [21u8, 64u8, 84u8, 190u8, 235u8, 210u8], sy: [109u8, 25u8, 73u8, 22u8, 105u8, 118u8],
+        sel: 2u32, drag: false, pid: 0u32, chart: 0u32, spin: 0.0, hdrag: false, lx: 0.0, moved: false,
+    }
+}
+
+pub fn derives_init(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
+    cmds.observe_resize(1u32, "#cv-derives"); cmds.observe_visible(2u32, ""); cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(4u32, "visibility"); derives_audio_init(s, mut cmds); derives_paint(mut s, mut cmds)
+    if s.animating { cmds.raf(10u32); s.raf_on = true }
+}
+
+pub fn derives_on(mut s: DerivesState, move msg: DerivesMsg, ev: web.Event, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let changed = false
+    match msg {
+        .Tab(i) => { if s.tab != i && i < 4u32 { s.tab = i; s.drag = false; s.hdrag = false; derives_sound(s, 1.0, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+        .Crater(on) => { if s.crater != on { s.crater = on; derives_sound(s, 1.15, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+        .Moon(i) => { let next = if i > 2u32 { 2u32 } else { i }; if s.moon != next { s.moon = next; derives_sound(s, 1.1, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+        .MoonsStep(d) => { let next = s.moons.to_i32() + d; if next >= 0i32 && next <= 8i32 { s.moons = next.to_u32(); derives_sound(s, if d > 0i32 { 1.15 } else { 0.9 }, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+        .Rings(on) => { if s.rings != on { s.rings = on; derives_sound(s, 1.1, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+        .Star(i) => { if i < 6u32 && s.sel != i { s.sel = i; derives_sound(s, 1.25, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+        .PtrDown => {
+            if s.tab == 2u32 {
+                let pe = web.PointerEvent.parse(ev.value); let rw: f32 = if pe.width > 1.0 { pe.width.to_f32() } else { s.w }; let rh: f32 = if pe.height > 1.0 { pe.height.to_f32() } else { s.h }
+                let mx: f32 = pe.x.to_f32(); let my: f32 = pe.y.to_f32(); let best: u32 = 0u32; let best_d: f32 = 1.0e9; let found = false
+                for i in 0..6u64 {
+                    let dx: f32 = mx - derives_sx(s.sx[i], rw); let dy: f32 = my - derives_sy(s.sy[i], rh); let d: f32 = dx * dx + dy * dy
+                    if d < 1600.0 && (!found || d < best_d) { best = i.to_u32(); best_d = d; found = true }
+                }
+                if found { s.sel = best; s.drag = true; s.pid = pe.pointer_id; cmds.prevent_default(); cmds.pointer_capture_sel("#cv-derives", pe.pointer_id, true); derives_sound(s, 1.25, mut cmds); derives_paint(mut s, mut cmds); changed = true }
+            } else if s.tab == 3u32 {
+                let pe = web.PointerEvent.parse(ev.value); s.hdrag = true; s.pid = pe.pointer_id; s.lx = pe.x.to_f32(); s.moved = false
+                cmds.prevent_default(); cmds.pointer_capture_sel("#cv-derives", pe.pointer_id, true)
+            }
+        }
+        .PtrMove => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.tab == 2u32 && s.drag && pe.pointer_id == s.pid {
+                let rw: f32 = if pe.width > 1.0 { pe.width.to_f32() } else { s.w }; let rh: f32 = if pe.height > 1.0 { pe.height.to_f32() } else { s.h }
+                let nx: f32 = ((pe.x.to_f32() / rw) - 0.08) / 0.84 * 255.0; let ny: f32 = (0.92 - (pe.y.to_f32() / rh)) / 0.84 * 137.0
+                let qx: f32 = std.f32.min(255.0, std.f32.max(0.0, std.f32.floor(nx + 0.5))); let qy: f32 = std.f32.min(137.0, std.f32.max(0.0, std.f32.floor(ny + 0.5)))
+                let idx: u64 = s.sel.to_u64(); s.sx[idx] = qx.to_u8(); s.sy[idx] = qy.to_u8(); derives_paint(mut s, mut cmds); changed = true
+            } else if s.tab == 3u32 && s.hdrag && pe.pointer_id == s.pid {
+                let mx: f32 = pe.x.to_f32(); let dx: f32 = mx - s.lx
+                if dx != 0.0 {
+                    s.lx = mx; s.spin += dx * 0.011
+                    if std.f32.abs(dx) > 0.6 { s.moved = true }
+                    let next: u32 = derives_spin_chart(s.spin)
+                    if next != s.chart { s.chart = next; changed = true }
+                    derives_paint(mut s, mut cmds)
+                }
+            }
+        }
+        .PtrUp => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.tab == 2u32 && s.drag {
+                s.drag = false; cmds.pointer_capture_sel("#cv-derives", pe.pointer_id, false); derives_paint(mut s, mut cmds); changed = true
+            } else if s.tab == 3u32 && s.hdrag {
+                s.hdrag = false; cmds.pointer_capture_sel("#cv-derives", pe.pointer_id, false)
+                if !s.moved { s.chart = (s.chart + 1u32) % 3u32 }
+                s.spin = 0.0 - s.chart.to_f32() * (6.2831855 / 3.0); s.moved = false; derives_sound(s, 1.0, mut cmds); derives_paint(mut s, mut cmds); changed = true
+            }
+        }
+        .Chart(i) => { let next = if i > 2u32 { 2u32 } else { i }; if s.chart != next { s.chart = next; s.spin = 0.0 - next.to_f32() * (6.2831855 / 3.0); derives_sound(s, 1.05, mut cmds); derives_paint(mut s, mut cmds); changed = true } }
+    }
+    changed
+}
+
+pub fn derives_notify(mut s: DerivesState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<DerivesMsg>) -> bool {
+    let _ = req_id
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload); s.w = std.f32.max(100.0, r.width.to_f32()); s.h = std.f32.max(80.0, r.height.to_f32()); s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        derives_paint(mut s, mut cmds); return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let v = web.VisibleEvent.parse(payload); s.visible = v.visible; if s.visible { derives_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload.trim() == "1"; if s.reduced { derives_paint(mut s, mut cmds) } else { derives_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"; if !s.hidden { derives_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" { let next = bm.data == "1"; s.muted = next; let a = web.AudioBuf.new(); a.unlock(); a.set_muted(next); let ab = a.to_vec(); cmds.audio_bytes(ab) }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false; let fe = web.FrameEvent.parse(payload); let dt_ms = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32()))
+        if !s.reduced { s.time += dt_ms / 1000.0; if s.time > 3600.0 { s.time -= 3600.0 } }
+        derives_paint(mut s, mut cmds); derives_wake(mut s, mut cmds); return false
+    }
+    false
+}
+
+pub fn derives_draw(s: DerivesState, mut v: web.View<DerivesMsg>) {
+    v.div { v =>
+        v.class("ex")
+        v.div { v =>
+            v.class("ex__bar")
+            v.div { v => v.class("ex__tabs"); v.role("tablist"); v.aria_label("Metaprogramming examples")
+                derives_tab_btn("JSON", 0u32, s.tab == 0u32, mut v); derives_tab_btn("CLI", 1u32, s.tab == 1u32, mut v)
+                derives_tab_btn("SoA", 2u32, s.tab == 2u32, mut v); derives_tab_btn("HTTP", 3u32, s.tab == 3u32, mut v) }
+            v.span { v => v.class("ex__badge"); v.text(derives_kind(s.tab)) }
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v =>
+                v.id("cv-derives"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260"); v.style_attr("touch-action: none;"); v.aria_label("Derives cosmos stage")
+                v.on_pointer_down(.PtrDown); v.on_pointer_move(.PtrMove); v.on_pointer_up(.PtrUp); v.on_pointer_cancel(.PtrUp); v.on_lost_pointer_capture(.PtrUp)
+            }
+        }
+        v.div { v =>
+            v.class("ex__grid")
+            v.pre { v => v.class("ex__code"); v.text(derives_code(s)) }
+            v.div { v =>
+                derives_controls(s, mut v)
+                v.p { v => v.class("ex__meta"); v.text(derives_hint(s.tab)) }
+            }
+        }
+    }
+}
+
+priv fn derives_wake(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
+    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on { cmds.raf(10u32); s.raf_on = true }
+}
+priv fn derives_audio_init(s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
+    let a = web.AudioBuf.new(); a.set_muted(s.muted); a.set_master_gain(0.75); a.unlock(); let pcm = web.synth_click(880.0, 0.35); a.load_pcm_f32(30u32, 48000u32, 1u16, pcm); let ab = a.to_vec(); cmds.audio_bytes(ab)
+}
+priv fn derives_sound(s: DerivesState, rate: f32, mut cmds: web.Cmds<DerivesMsg>) {
+    if s.muted { return }
+    let a = web.AudioBuf.new(); a.unlock(); a.play(30u32, 30u32, 0.45, rate, 0.0, false, 0.0); let ab = a.to_vec(); cmds.audio_bytes(ab)
+}
+priv fn derives_tab_btn(label: str, tab: u32, active: bool, mut v: web.View<DerivesMsg>) {
+    v.button { v => v.type_attr("button"); v.class(if active { "ex__tab is-active" } else { "ex__tab" }); v.role("tab"); v.aria("selected", if active { "true" } else { "false" }); v.on_click(.Tab(tab)); v.text(label) }
+}
+priv fn derives_pick(label: str, active: bool, disabled: bool, msg: DerivesMsg, mut v: web.View<DerivesMsg>) {
+    v.button { v => v.type_attr("button"); v.class(if active { "ex__btn ex__btn--accent" } else { "ex__btn" }); v.aria("pressed", if active { "true" } else { "false" }); v.disabled(disabled); v.on_click(msg); v.text(label) }
+}
+priv fn derives_controls(s: DerivesState, mut v: web.View<DerivesMsg>) {
+    if s.tab == 0u32 {
+        v.div { v => v.class("ex__row"); v.span { v => v.text("crater") }; derives_pick("None", !s.crater, false, .Crater(false), mut v); derives_pick("Herschel", s.crater, false, .Crater(true), mut v) }
+        v.div { v => v.class("ex__row"); v.span { v => v.text("moon") }; derives_pick("Mimas", s.moon == 0u32, false, .Moon(0u32), mut v); derives_pick("Enceladus", s.moon == 1u32, false, .Moon(1u32), mut v); derives_pick("Europa", s.moon == 2u32, false, .Moon(2u32), mut v) }
+    } else if s.tab == 1u32 {
+        v.div { v => v.class("ex__row"); v.span { v => v.text("--moons") }; derives_pick("-", false, s.moons == 0u32, .MoonsStep(-1i32), mut v); v.strong { v => v.text("${s.moons}") }; derives_pick("+", false, s.moons >= 8u32, .MoonsStep(1i32), mut v) }
+        v.div { v => v.class("ex__row"); v.span { v => v.text("--rings") }; derives_pick("false", !s.rings, false, .Rings(false), mut v); derives_pick("true", s.rings, false, .Rings(true), mut v) }
+    } else if s.tab == 2u32 {
+        v.div { v => v.class("ex__row"); for i in 0..6u64 { let n: u64 = i + 1u64; let idx: u32 = i.to_u32(); derives_pick("S${n}", s.sel == idx, false, .Star(idx), mut v) } }
+    } else {
+        v.div { v => v.class("ex__row"); derives_pick("Ursa Major", s.chart == 0u32, false, .Chart(0u32), mut v); derives_pick("Lyra", s.chart == 1u32, false, .Chart(1u32), mut v); derives_pick("Orion", s.chart == 2u32, false, .Chart(2u32), mut v) }
+        v.div { v => v.class("ex__row"); v.span { v => v.text("?rings=") }; derives_pick("false", !s.rings, false, .Rings(false), mut v); derives_pick("true", s.rings, false, .Rings(true), mut v) }
+    }
+}
+priv fn derives_kind(tab: u32) -> str { if tab == 0u32 { "std.Json" } else if tab == 1u32 { "cli.Command" } else if tab == 2u32 { "std.SoA" } else { "http.Api" } }
+priv fn derives_hint(tab: u32) -> str { if tab == 0u32 { "click crater and moon to update the derived JSON" } else if tab == 1u32 { "step the moons or toggle rings to parse the command" } else if tab == 2u32 { "drag a star to update packed x and y columns" } else { "drag the globe to turn it, click to pick a world" } }
+priv fn derives_bool(b: bool) -> str { if b { "true" } else { "false" } }
+priv fn derives_moon_name(moon: u32) -> str { if moon == 0u32 { "Mimas" } else if moon == 1u32 { "Enceladus" } else { "Europa" } }
+priv fn derives_world_name(c: u32) -> str { if c == 0u32 { "Ursa Major" } else if c == 1u32 { "Lyra" } else { "Orion" } }
+priv fn derives_world_enc(c: u32) -> str { if c == 0u32 { "Ursa%20Major" } else if c == 1u32 { "Lyra" } else { "Orion" } }
+priv fn derives_world_stars(c: u32) -> str { if c == 0u32 { "7" } else if c == 1u32 { "6" } else { "10" } }
+priv fn derives_code(s: DerivesState) -> str {
+    if s.tab == 0u32 {
+        let moon = derives_moon_name(s.moon); let crater = if s.crater { "  \"crater\": \"Herschel\",\n" } else { "" }
+        "// @derive(std.Json) -> std.json.encode\n{\n  \"target\": \"Mimas\",\n  \"moon\": \"${moon}\",\n${crater}  \"verified\": true\n}"
+    } else if s.tab == 1u32 {
+        let rings = if s.rings { " --rings" } else { "" }; let rb = derives_bool(s.rings)
+        "// @derive(cli.Command)\norbit --moons ${s.moons}${rings}\n\nOrbit {\n  moons: ${s.moons},\n  rings: ${rb},\n}"
+    } else if s.tab == 2u32 {
+        let i: u64 = s.sel.to_u64(); let cx = s.sx[i]; let cy = s.sy[i]
+        "// @derive(std.SoA)\nxs: [${s.sx[0]}, ${s.sx[1]}, ${s.sx[2]}, ${s.sx[3]}, ${s.sx[4]}, ${s.sx[5]}]\nys: [${s.sy[0]}, ${s.sy[1]}, ${s.sy[2]}, ${s.sy[3]}, ${s.sy[4]}, ${s.sy[5]}]\n\nstars[${s.sel}] = { x: ${cx}, y: ${cy} }"
+    } else {
+        let name = derives_world_name(s.chart); let enc = derives_world_enc(s.chart); let rb = derives_bool(s.rings); let stars = derives_world_stars(s.chart)
+        "// @derive(http.Api)\nGET /worlds/${enc}?rings=${rb}\n\n200 OK\nWorld {\n  name: \"${name}\",\n  rings: ${rb},\n  stars: ${stars},\n}"
+    }
+}
+priv fn derives_spin_chart(spin: f32) -> u32 { let turns = -spin / (6.2831855 / 3.0); let n = std.f32.floor(turns + 0.5); let m = n - 3.0 * std.f32.floor(n / 3.0); m.to_i32().to_u32() }
+priv fn derives_sx(x: u8, w: f32) -> f32 { w * (0.08 + 0.84 * (x.to_f32() / 255.0)) }
+priv fn derives_sy(y: u8, h: f32) -> f32 { h * (0.92 - 0.84 * (y.to_f32() / 137.0)) }
+priv fn derives_rand(i: u64, salt: f32) -> f32 { let r = std.f32.sin(i.to_f32() * 12.9898 + salt) * 43758.5453; r - std.f32.floor(r) }
+priv fn derives_paint(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
+    let c = web.Canvas2d.new(); c.size(s.w, s.h, s.dpr); c.linear_grad_fill(0.0, 0.0, 0.0, s.h, "#131010", "#0b0909"); c.fill_rect(0.0, 0.0, s.w, s.h)
+    derives_draw_stars(s, mut c)
+    if s.tab == 0u32 { derives_draw_json(s, mut c) } else if s.tab == 1u32 { derives_draw_cli(s, mut c) } else if s.tab == 2u32 { derives_draw_soa(s, mut c) } else { derives_draw_http(s, mut c) }
+    let cb = c.to_vec(); cmds.canvas2d_bytes("#cv-derives", cb)
+}
+priv fn derives_draw_stars(s: DerivesState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h; let t: f32 = s.time
+    for i in 0..44u64 {
+        let fi: f32 = i.to_f32(); let rx: f32 = derives_rand(i, 1.3); let ry: f32 = derives_rand(i, 7.7); let rz: f32 = derives_rand(i, 13.1)
+        let tw: f32 = 0.5 + 0.5 * std.f32.sin(t * (0.5 + rz * 1.3) + fi * 1.9); let sz: f32 = 1.0 + rz * 1.7; let a: f32 = 0.12 + 0.45 * tw
+        if i % 7u64 == 0u64 { c.fill_rgba(224u8, 30u8, 50u8, a * 0.8) } else { c.fill_rgba(243u8, 239u8, 230u8, a) }
+        c.fill_rect(rx * w, ry * h, sz, sz)
+    }
+}
+priv fn derives_draw_json(s: DerivesState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h; let t: f32 = s.time; let tau: f32 = 6.2831855; let cx: f32 = w * 0.36; let cy: f32 = h * 0.56; let r: f32 = h * 0.24
+    c.begin_path(); c.arc(cx, cy, r * 1.55, 0.0, tau, false); c.stroke_rgba(156u8, 147u8, 141u8, 0.35); c.line_width(1.0); c.stroke()
+    c.radial_grad_fill(cx - r * 0.35, cy - r * 0.38, r * 0.08, cx, cy, r, "#4a4040", "#151111"); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.fill()
+    c.fill_rgba(11u8, 9u8, 9u8, 0.45)
+    c.begin_path(); c.arc(cx + r * 0.34, cy + r * 0.22, r * 0.12, 0.0, tau, false); c.fill()
+    c.begin_path(); c.arc(cx - r * 0.42, cy + r * 0.40, r * 0.10, 0.0, tau, false); c.fill()
+    c.begin_path(); c.arc(cx + r * 0.55, cy - r * 0.20, r * 0.07, 0.0, tau, false); c.fill()
+    if s.crater {
+        let hx: f32 = cx - r * 0.22; let hy: f32 = cy - r * 0.18
+        c.fill_rgba(11u8, 9u8, 9u8, 0.6); c.begin_path(); c.ellipse(hx, hy, r * 0.30, r * 0.27, -0.35, 0.0, tau, false); c.fill()
+        c.stroke_rgba(224u8, 30u8, 50u8, 0.95); c.line_width(1.8); c.begin_path(); c.ellipse(hx, hy, r * 0.30, r * 0.27, -0.35, 0.0, tau, false); c.stroke()
+        c.begin_path(); c.move_to(hx + r * 0.26, hy - r * 0.24); c.line_to(cx + r * 1.05, cy - r * 1.0); c.stroke_rgba(255u8, 66u8, 84u8, 0.85); c.line_width(1.0); c.stroke()
+        c.font("600 11px ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(0u8); c.fill_rgba(255u8, 66u8, 84u8, 1.0); c.fill_text("Herschel", cx + r * 1.12, cy - r * 1.04)
+    }
+    c.stroke_rgba(243u8, 239u8, 230u8, 0.30); c.line_width(1.5); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.stroke()
+    let ang: f32 = t * 0.85 + s.moon.to_f32() * 2.1; let mx: f32 = cx + std.f32.cos(ang) * r * 1.55; let my: f32 = cy + std.f32.sin(ang) * r * 1.55; let mr: f32 = 6.0 + s.moon.to_f32() * 2.2
+    if s.moon == 0u32 { c.fill_rgba(156u8, 147u8, 141u8, 1.0) } else if s.moon == 1u32 { c.fill_rgba(243u8, 239u8, 230u8, 1.0) } else { c.fill_rgba(255u8, 66u8, 84u8, 1.0) }
+    c.begin_path(); c.arc(mx, my, mr, 0.0, tau, false); c.fill(); c.stroke_rgba(11u8, 9u8, 9u8, 0.9); c.line_width(1.0); c.begin_path(); c.arc(mx, my, mr, 0.0, tau, false); c.stroke()
+    let mname = derives_moon_name(s.moon); c.font("600 10px ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(0u8); c.fill_rgba(243u8, 239u8, 230u8, 0.85); c.fill_text(mname, mx + mr + 8.0, my + 4.0)
+    c.font("600 11px ui-monospace, monospace"); c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("// @derive(std.Json)  target: Mimas", w * 0.04, h * 0.09)
+}
+priv fn derives_draw_cli(s: DerivesState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h; let t: f32 = s.time; let tau: f32 = 6.2831855; let cx: f32 = w * 0.42; let cy: f32 = h * 0.54; let r: f32 = h * 0.24
+    c.begin_path(); c.ellipse(cx, cy, r * 1.62, r * 0.56, 0.0, 0.0, tau, false); c.stroke_rgba(156u8, 147u8, 141u8, 0.28); c.line_width(1.0); c.stroke()
+    if s.rings {
+        c.begin_path(); c.ellipse(cx, cy, r * 1.9, r * 0.52, 0.0, 0.0, tau, false); c.stroke_rgba(156u8, 147u8, 141u8, 0.55); c.line_width(4.0); c.stroke()
+        c.begin_path(); c.ellipse(cx, cy, r * 1.68, r * 0.46, 0.0, 0.0, tau, false); c.stroke_rgba(224u8, 30u8, 50u8, 0.75); c.line_width(1.2); c.stroke()
+    }
+    c.radial_grad_fill(cx - r * 0.3, cy - r * 0.35, r * 0.05, cx, cy, r, "#6b452f", "#1a1210"); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.fill()
+    c.save(); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.clip(); c.fill_rgba(255u8, 66u8, 84u8, 0.14)
+    c.begin_path(); c.ellipse(cx, cy - r * 0.28, r * 1.1, r * 0.16, 0.0, 0.0, tau, false); c.fill()
+    c.begin_path(); c.ellipse(cx, cy + r * 0.22, r * 1.15, r * 0.20, 0.0, 0.0, tau, false); c.fill()
+    c.fill_rgba(243u8, 239u8, 230u8, 0.12); c.begin_path(); c.ellipse(cx, cy + r * 0.58, r * 1.2, r * 0.12, 0.0, 0.0, tau, false); c.fill(); c.restore()
+    c.stroke_rgba(243u8, 239u8, 230u8, 0.28); c.line_width(1.5); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.stroke()
+    if s.rings {
+        c.begin_path(); c.ellipse(cx, cy, r * 1.9, r * 0.52, 0.0, 0.0, 3.1415927, false); c.stroke_rgba(255u8, 66u8, 84u8, 0.55); c.line_width(3.0); c.stroke()
+        c.begin_path(); c.ellipse(cx, cy, r * 1.68, r * 0.46, 0.0, 0.0, 3.1415927, false); c.stroke_rgba(243u8, 239u8, 230u8, 0.55); c.line_width(1.2); c.stroke()
+    }
+    for j in 0..s.moons.to_u64() {
+        let ang: f32 = t * 0.55 + j.to_f32() * 0.7853982; let mx: f32 = cx + std.f32.cos(ang) * r * 1.62; let my: f32 = cy + std.f32.sin(ang) * r * 0.56; let mr: f32 = 4.2 + (j % 3u64).to_f32() * 1.2
+        if j % 3u64 == 0u64 { c.fill_rgba(243u8, 239u8, 230u8, 1.0) } else if j % 3u64 == 1u64 { c.fill_rgba(255u8, 66u8, 84u8, 1.0) } else { c.fill_rgba(156u8, 147u8, 141u8, 1.0) }
+        c.begin_path(); c.arc(mx, my, mr, 0.0, tau, false); c.fill()
+    }
+    let flag: str = if s.rings { " --rings" } else { "" }; c.font("600 11px ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(0u8); c.fill_rgba(156u8, 147u8, 141u8, 1.0)
+    c.fill_text("orbit --moons ${s.moons}${flag}", w * 0.04, h * 0.09)
+}
+priv fn derives_draw_soa(s: DerivesState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h; let t: f32 = s.time; let tau: f32 = 6.2831855
+    c.stroke_rgba(156u8, 147u8, 141u8, 0.12); c.line_width(1.0)
+    for k in 1..4u64 {
+        let x: f32 = w * (0.08 + 0.84 * (k.to_f32() / 4.0)); let y: f32 = h * (0.08 + 0.84 * (k.to_f32() / 4.0))
+        c.begin_path(); c.move_to(x, h * 0.08); c.line_to(x, h * 0.92); c.stroke(); c.begin_path(); c.move_to(w * 0.08, y); c.line_to(w * 0.92, y); c.stroke()
+    }
+    c.begin_path(); for i in 0..6u64 { let x: f32 = derives_sx(s.sx[i], w); let y: f32 = derives_sy(s.sy[i], h); if i == 0u64 { c.move_to(x, y) } else { c.line_to(x, y) } }
+    c.stroke_rgba(243u8, 239u8, 230u8, 0.22); c.line_width(1.0); c.stroke()
+    let si: u64 = s.sel.to_u64(); let gx: f32 = derives_sx(s.sx[si], w); let gy: f32 = derives_sy(s.sy[si], h)
+    c.begin_path(); c.move_to(gx, h * 0.08); c.line_to(gx, h * 0.92); c.move_to(w * 0.08, gy); c.line_to(w * 0.92, gy); c.stroke_rgba(224u8, 30u8, 50u8, 0.35); c.line_width(1.0); c.stroke()
+    for i in 0..6u64 {
+        let x: f32 = derives_sx(s.sx[i], w); let y: f32 = derives_sy(s.sy[i], h); let active: bool = i.to_u32() == s.sel
+        let pulse: f32 = 0.75 + 0.25 * std.f32.sin(t * 2.1 + i.to_f32() * 1.3); let rr: f32 = if active { 6.0 + pulse * 2.0 } else { 3.6 + pulse * 1.2 }
+        if active { c.fill_rgba(255u8, 66u8, 84u8, 0.20); c.begin_path(); c.arc(x, y, rr * 2.4, 0.0, tau, false); c.fill(); c.fill_rgba(255u8, 66u8, 84u8, 1.0) } else { c.fill_rgba(243u8, 239u8, 230u8, 1.0) }
+        c.begin_path(); c.arc(x, y, rr, 0.0, tau, false); c.fill(); c.font("600 10px ui-monospace, monospace"); c.text_align(1u8); c.text_baseline(1u8); c.fill_rgba(243u8, 239u8, 230u8, 0.85)
+        let label: str = "${i + 1u64}"; c.fill_text(label, x, y - rr - 8.0)
+    }
+    let cx = s.sx[si]; let cy = s.sy[si]; c.font("500 11px ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(0u8); c.fill_rgba(156u8, 147u8, 141u8, 1.0)
+    c.fill_text("stars[${s.sel}] = { x: ${cx}, y: ${cy} }", w * 0.04, h * 0.92)
+}
+priv fn derives_draw_http(s: DerivesState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h; let tau: f32 = 6.2831855; let cx: f32 = w * 0.35; let cy: f32 = h * 0.54; let r: f32 = h * 0.30
+    c.radial_grad_fill(cx, cy, r * 0.2, cx, cy, r * 1.35, "rgba(29,24,24,0.9)", "rgba(11,9,9,0.0)"); c.begin_path(); c.arc(cx, cy, r * 1.35, 0.0, tau, false); c.fill()
+    c.radial_grad_fill(cx - r * 0.3, cy - r * 0.35, r * 0.05, cx, cy, r, "#2c3540", "#101418"); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.fill()
+    c.save(); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.clip(); c.stroke_rgba(156u8, 147u8, 141u8, 0.28); c.line_width(1.0)
+    for i in 1..5u64 {
+        let off: f32 = (i.to_f32() - 2.5) * r * 0.32; let half: f32 = r * std.f32.sqrt(1.0 - (off / r) * (off / r))
+        c.begin_path(); c.move_to(cx - half, cy + off); c.line_to(cx + half, cy + off); c.stroke()
+    }
+    for k in 0..5u64 {
+        let ang: f32 = s.spin + k.to_f32() * (3.1415927 / 5.0); let rx: f32 = std.f32.abs(std.f32.cos(ang)) * r
+        c.begin_path(); c.ellipse(cx, cy, rx, r, 0.0, 0.0, tau, false); c.stroke()
+    }
+    for i in 0..44u64 {
+        let lon: f32 = derives_rand(i, 2.1) * tau + s.spin; let lat: f32 = (derives_rand(i, 9.4) - 0.5) * 3.1415927 * 0.78; let front: f32 = std.f32.cos(lon)
+        if front > 0.0 {
+            let sx: f32 = cx + std.f32.sin(lon) * std.f32.cos(lat) * r * 0.92; let sy: f32 = cy + std.f32.sin(lat) * r * 0.92; let a: f32 = 0.20 + 0.55 * front
+            if derives_rand(i, 5.5) < 0.35 { c.fill_rgba(255u8, 66u8, 84u8, a) } else { c.fill_rgba(243u8, 239u8, 230u8, a) }
+            c.fill_rect(sx, sy, 1.8, 1.8)
+        }
+    }
+    let ca: f32 = s.spin + s.chart.to_f32() * (tau / 3.0); let cf: f32 = std.f32.cos(ca)
+    if cf > 0.0 {
+        let gx: f32 = cx + std.f32.sin(ca) * r * 0.58; let gy: f32 = cy + (s.chart.to_f32() - 1.0) * r * 0.12; let spread: f32 = r * (0.20 + 0.18 * cf); let base_id: u64 = s.chart.to_u64() * 17u64
+        let prevx: f32 = 0.0; let prevy: f32 = 0.0
+        for d in 0..6u64 {
+            let u: f32 = derives_rand(d + base_id, 3.3) - 0.5; let v: f32 = derives_rand(d + base_id, 6.6) - 0.5; let px: f32 = gx + u * spread * 2.0; let py: f32 = gy + v * spread * 1.4
+            if d > 0u64 { c.begin_path(); c.move_to(prevx, prevy); c.line_to(px, py); c.stroke_rgba(255u8, 66u8, 84u8, 0.55); c.line_width(1.2); c.stroke() }
+            c.fill_rgba(255u8, 66u8, 84u8, 1.0); c.begin_path(); c.arc(px, py, 2.2 + derives_rand(d + base_id, 8.1) * 1.6, 0.0, tau, false); c.fill(); prevx = px; prevy = py
+        }
+    }
+    c.restore(); c.stroke_rgba(243u8, 239u8, 230u8, 0.35); c.line_width(1.5); c.begin_path(); c.arc(cx, cy, r, 0.0, tau, false); c.stroke()
+    let name = derives_world_name(s.chart); let enc = derives_world_enc(s.chart); let rb = derives_bool(s.rings); let tx: f32 = cx + r + 24.0
+    c.font("600 13px ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(0u8); c.fill_rgba(243u8, 239u8, 230u8, 1.0); c.fill_text(name, tx, cy - 16.0)
+    c.font("500 11px ui-monospace, monospace"); c.fill_rgba(255u8, 66u8, 84u8, 1.0); c.fill_text("/worlds/${enc}?rings=${rb}", tx, cy + 8.0)
+    c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("GET -> 200 OK - drag globe", tx, cy + 30.0)
+}

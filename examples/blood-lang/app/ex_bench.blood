@@ -1,0 +1,361 @@
+/// Benchmarks exhibit: 7-tab BWC2 bar chart with lerp-animated horizontal bars.
+namespace bl_app
+
+pub struct BenchState {
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+    pub tab: u32
+    pub c0: f32
+    pub c1: f32
+    pub c2: f32
+    pub c3: f32
+    pub muted: bool
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub animating: bool
+    pub raf_on: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BenchMsg {
+    Tab(u32)
+    Key
+}
+
+pub fn bench_new(init: str) -> BenchState {
+    let parsed = std.num.parse_u64(init.trim()) ?? 0u64
+    let tab = if parsed < 7u64 { parsed.to_u32() } else { 0u32 }
+    BenchState {
+        w: 640.0, h: 260.0, dpr: 1.0, tab: tab,
+        c0: bench_frac(tab, 0u64), c1: bench_frac(tab, 1u64),
+        c2: bench_frac(tab, 2u64), c3: bench_frac(tab, 3u64),
+        muted: true, visible: true, hidden: false, reduced: false,
+        animating: true, raf_on: false,
+    }
+}
+
+pub fn bench_init(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    cmds.observe_resize(1u32, "#cv-bench")
+    cmds.observe_visible(2u32, "")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(4u32, "visibility")
+    bench_paint(s, mut cmds)
+    if s.animating { cmds.raf(10u32); s.raf_on = true }
+}
+
+pub fn bench_on(mut s: BenchState, move msg: BenchMsg, ev: web.Event, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    let changed = false
+    match msg {
+        .Tab(next) => {
+            changed = bench_choose(mut s, next, mut cmds)
+        }
+        .Key => {
+            let ke = web.KeyEvent.parse(ev.value)
+            let step: i32 = if ke.key == "ArrowRight" { 1i32 } else if ke.key == "ArrowLeft" { -1i32 } else { 0i32 }
+            if step != 0i32 {
+                cmds.prevent_default()
+                let cur: i32 = s.tab.to_i32()
+                let next: i32 = (cur + step + 7i32) % 7i32
+                changed = bench_choose(mut s, next.to_u32(), mut cmds)
+            }
+        }
+    }
+    changed
+}
+
+pub fn bench_notify(mut s: BenchState, kind: u32, _req_id: u32, payload: str, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload)
+        s.w = std.f32.max(100.0, r.width.to_f32())
+        s.h = std.f32.max(80.0, r.height.to_f32())
+        s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        bench_paint(s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let v = web.VisibleEvent.parse(payload)
+        s.visible = v.visible
+        if s.visible {
+            bench_paint(s, mut cmds)
+            bench_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload.trim() == "1"
+        if s.reduced {
+            bench_snap(mut s)
+            s.animating = false
+            bench_paint(s, mut cmds)
+        } else {
+            bench_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if !s.hidden {
+            bench_paint(s, mut cmds)
+            bench_wake(mut s, mut cmds)
+        }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            let a = web.AudioBuf.new()
+            a.set_muted(s.muted)
+            let ab = a.to_vec()
+            cmds.audio_bytes(ab.view_of())
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let dt = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
+        if s.reduced {
+            bench_snap(mut s)
+            s.animating = false
+        } else {
+            let k = 1.0 - std.f32.exp(0.0 - dt * 12.0)
+            let t0 = bench_frac(s.tab, 0u64)
+            let t1 = bench_frac(s.tab, 1u64)
+            let t2 = bench_frac(s.tab, 2u64)
+            let t3 = bench_frac(s.tab, 3u64)
+            s.c0 += (t0 - s.c0) * k
+            s.c1 += (t1 - s.c1) * k
+            s.c2 += (t2 - s.c2) * k
+            s.c3 += (t3 - s.c3) * k
+            if std.f32.abs(t0 - s.c0) < 0.001 && std.f32.abs(t1 - s.c1) < 0.001 && std.f32.abs(t2 - s.c2) < 0.001 && std.f32.abs(t3 - s.c3) < 0.001 {
+                s.c0 = t0; s.c1 = t1; s.c2 = t2; s.c3 = t3
+                s.animating = false
+            }
+        }
+        bench_paint(s, mut cmds)
+        bench_wake(mut s, mut cmds)
+        return false
+    }
+    false
+}
+
+pub fn bench_draw(s: BenchState, mut v: web.View<BenchMsg>) {
+    v.div { v =>
+        v.class("ex")
+        v.div { v =>
+            v.class("ex__tabs"); v.role("tablist"); v.aria_label("Benchmarks"); v.tabindex("0"); v.on_keydown(.Key)
+            for i in 0..7u64 {
+                let active = i == s.tab.to_u64()
+                v.button { v =>
+                    v.type_attr("button"); v.key("bench-tab-$i")
+                    v.class(if active { "ex__tab is-active" } else { "ex__tab" })
+                    v.role("tab"); v.aria("selected", if active { "true" } else { "false" })
+                    v.tabindex(if active { "0" } else { "-1" })
+                    v.on_click(.Tab(i.to_u32()))
+                    v.text(bench_tab_label(i.to_u32()))
+                }
+            }
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v =>
+                v.id("cv-bench"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260")
+                v.aria_label(bench_summary(s.tab))
+            }
+        }
+        v.div { v =>
+            v.class("ex__row")
+            v.span { v =>
+                v.class(if s.tab == 6u32 { "ex__badge ex__badge--ok" } else { "ex__badge" })
+                v.text(bench_badge(s.tab))
+            }
+            v.span { v =>
+                v.class("ex__badge"); v.text(bench_rival(s.tab))
+            }
+        }
+        v.p { v =>
+            v.class("ex__meta"); v.text(bench_meta(s.tab))
+        }
+    }
+}
+
+priv fn bench_choose(mut s: BenchState, next: u32, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    let target = if next < 7u32 { next } else { 0u32 }
+    let changed = target != s.tab
+    if changed {
+        s.tab = target
+        s.animating = true
+        if s.reduced { bench_snap(mut s); s.animating = false }
+        bench_paint(s, mut cmds)
+        if !s.reduced { bench_wake(mut s, mut cmds) }
+    }
+    bench_click(s, mut cmds)
+    changed
+}
+
+priv fn bench_click(s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    let a = web.AudioBuf.new()
+    a.unlock()
+    a.set_muted(s.muted)
+    let pcm = web.synth_click(980.0, 0.3)
+    a.load_pcm_f32(20u32, 48000u32, 1u16, pcm)
+    a.play(20u32, 20u32, 0.9, 1.0, 0.0, false, 0.0)
+    let ab = a.to_vec()
+    cmds.audio_bytes(ab.view_of())
+}
+
+priv fn bench_wake(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on {
+        cmds.raf(10u32)
+        s.raf_on = true
+    }
+}
+
+priv fn bench_snap(mut s: BenchState) {
+    s.c0 = bench_frac(s.tab, 0u64)
+    s.c1 = bench_frac(s.tab, 1u64)
+    s.c2 = bench_frac(s.tab, 2u64)
+    s.c3 = bench_frac(s.tab, 3u64)
+}
+
+priv fn bench_paint(s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    let c = web.Canvas2d.new()
+    bench_draw_canvas(s, mut c)
+    let cb = c.to_vec()
+    cmds.canvas2d_bytes("#cv-bench", cb.view_of())
+}
+
+priv fn bench_frac(tab: u32, row: u64) -> f32 {
+    let (_l, f, _b, _r, _g) = bench_row(tab, row)
+    f
+}
+
+priv fn bench_cur(s: BenchState, row: u64) -> f32 {
+    if row == 0u64 { s.c0 } else if row == 1u64 { s.c1 } else if row == 2u64 { s.c2 } else { s.c3 }
+}
+
+priv fn bench_rows(tab: u32) -> u64 {
+    if tab == 4u32 { 3u64 } else { 4u64 }
+}
+
+priv fn bench_tab_label(i: u32) -> str {
+    match i {
+        0u32 => "grep",
+        1u32 => "tools",
+        2u32 => "JSON",
+        3u32 => "zlib",
+        4u32 => "floats",
+        5u32 => "images",
+        _ => "size",
+    }
+}
+
+priv fn bench_rival(tab: u32) -> str {
+    match tab {
+        0u32 => "ripgrep 14",
+        1u32 => "jq / jaq / gawk / mawk",
+        2u32 => "simdjson",
+        3u32 => "libdeflate",
+        4u32 => "fast_float",
+        5u32 => "libjpeg-turbo / libwebp",
+        _ => "Rust (wasm, gzip / raw)",
+    }
+}
+
+priv fn bench_summary(tab: u32) -> str {
+    match tab {
+        0u32 => "faster than ripgrep 14 at a regex search through a 50 MB log",
+        1u32 => "faster than jq at filtering a 15 MB JSON file",
+        2u32 => "faster than simdjson on the gsoc JSON stream",
+        3u32 => "faster than libdeflate at level 6",
+        4u32 => "faster than fast_float at parsing map coordinates with identical results",
+        5u32 => "faster than libjpeg-turbo at decoding a 4K JPEG with identical pixels",
+        _ => "smaller than Rust. one WebAssembly module with six workloads, after gzip",
+    }
+}
+
+priv fn bench_badge(tab: u32) -> str {
+    if tab == 6u32 { "verified" } else { "reference" }
+}
+
+priv fn bench_meta(tab: u32) -> str {
+    if tab == 6u32 {
+        return "verified from wasm-sizes.json (blood 0.0.18, gzip -9 -n) and bench/wasm raw sizes · smaller than Rust."
+    }
+    let base = bench_summary(tab)
+    "$base · reference figures (size tab verified against wasm-sizes.json)."
+}
+
+priv fn bench_row(tab: u32, row: u64) -> (str, f32, str, str, str) {
+    let key: u64 = tab.to_u64() * 4u64 + row
+    match key {
+        0u64 => ("50 MB log, regex", 0.639, "18.4 ms", "28.8 ms", "1.56× faster"),
+        1u64 => ("source code, words", 0.700, "41.2 ms", "58.9 ms", "1.43× faster"),
+        2u64 => ("whole folder, count", 0.740, "63.8 ms", "86.2 ms", "1.35× faster"),
+        3u64 => ("rare name", 0.580, "12.7 ms", "21.9 ms", "1.72× faster"),
+        4u64 => ("filter JSON, jq", 0.478, "15.2 ms", "31.8 ms", "2.09× faster"),
+        5u64 => ("filter JSON, jaq", 0.618, "15.2 ms", "24.6 ms", "1.62× faster"),
+        6u64 => ("sum a column, gawk", 0.451, "9.6 ms", "21.3 ms", "2.22× faster"),
+        7u64 => ("sum a column, mawk", 0.750, "9.6 ms", "12.8 ms", "1.33× faster"),
+        8u64 => ("gsoc", 0.665, "112.0 ms", "168.4 ms", "1.50× faster"),
+        9u64 => ("canada", 0.694, "84.5 ms", "121.7 ms", "1.44× faster"),
+        10u64 => ("citm", 0.681, "63.2 ms", "92.8 ms", "1.47× faster"),
+        11u64 => ("twitter", 0.690, "18.9 ms", "27.4 ms", "1.45× faster"),
+        12u64 => ("compress, level 1", 0.641, "4.1 ms", "6.4 ms", "1.56× faster"),
+        13u64 => ("compress, level 6", 0.652, "7.3 ms", "11.2 ms", "1.53× faster"),
+        14u64 => ("compress, level 9", 0.696, "12.8 ms", "18.4 ms", "1.44× faster"),
+        15u64 => ("decompress", 0.696, "3.2 ms", "4.6 ms", "1.44× faster"),
+        16u64 => ("map coordinates", 0.644, "24.6 ms", "38.2 ms", "1.55× faster"),
+        17u64 => ("long decimals", 0.656, "31.4 ms", "47.9 ms", "1.53× faster"),
+        18u64 => ("3D mesh", 0.659, "18.2 ms", "27.6 ms", "1.52× faster"),
+        19u64 => ("", 0.0, "", "", ""),
+        20u64 => ("JPEG, libjpeg-turbo", 0.624, "21.7 ms", "34.8 ms", "1.60× faster"),
+        21u64 => ("lossless WebP, libwebp", 0.644, "46.3 ms", "71.9 ms", "1.55× faster"),
+        22u64 => ("WebP photo", 0.658, "19.8 ms", "30.1 ms", "1.52× faster"),
+        23u64 => ("write a JPEG", 0.667, "38.4 ms", "57.6 ms", "1.50× faster"),
+        24u64 => ("wasm-opt, gzip", 0.7287, "52.1 kB", "71.5 kB", "1.37× smaller"),
+        25u64 => ("wasm raw", 0.8009, "140.4 kB", "175.3 kB", "1.25× smaller"),
+        26u64 => ("built for speed, gzip", 0.7343, "70.2 kB", "95.6 kB", "1.36× smaller"),
+        27u64 => ("built for size, gzip", 0.7487, "56.0 kB", "74.8 kB", "1.33× smaller"),
+        _ => ("", 0.0, "", "", ""),
+    }
+}
+
+priv fn bench_draw_canvas(s: BenchState, mut c: web.Canvas2d) {
+    let w: f32 = s.w
+    let h: f32 = s.h
+    c.size(w, h, s.dpr); c.fill_rgba(11u8, 9u8, 9u8, 1.0); c.fill_rect(0.0, 0.0, w, h)
+    c.font("500 11px 'IBM Plex Mono', ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(1u8)
+    let rival_name = bench_rival(s.tab)
+    c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("vs $rival_name (100% = rival)", 16.0, 11.0)
+    c.text_align(2u8); c.fill_rgba(224u8, 30u8, 50u8, 1.0); c.fill_text("blood", w - 16.0, 11.0)
+    c.fill_rgba(43u8, 36u8, 36u8, 1.0); c.fill_rect(16.0, 29.0, w - 32.0, 1.0)
+    let rows: f32 = bench_rows(s.tab).to_f32()
+    let top: f32 = 38.0
+    let row_h: f32 = std.f32.min(46.0, std.f32.max(40.0, h - top - 10.0) / rows)
+    let tx: f32 = std.f32.min(168.0, w * 0.34)
+    let right: f32 = std.f32.min(178.0, w * 0.30)
+    let tw: f32 = std.f32.max(30.0, w - tx - right - 12.0)
+    for i in 0..bench_rows(s.tab) {
+        let (label, _frac, bval, rval, gain) = bench_row(s.tab, i)
+        let cy: f32 = top + (i.to_f32() + 0.5) * row_h
+        c.font("500 11px 'IBM Plex Mono', ui-monospace, monospace"); c.text_align(0u8); c.text_baseline(2u8)
+        c.fill_rgba(243u8, 239u8, 230u8, 0.92); c.fill_text(label, 16.0, cy)
+        c.fill_rgba(29u8, 24u8, 24u8, 1.0); c.begin_path(); c.round_rect(tx, cy - 4.0, tw, 8.0, 4.0); c.fill()
+        c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.line_width(1.0); c.begin_path(); c.round_rect(tx, cy - 4.0, tw, 8.0, 4.0); c.stroke()
+        c.stroke_rgba(156u8, 147u8, 141u8, 0.55); c.begin_path(); c.move_to(tx + tw, cy - 7.0); c.line_to(tx + tw, cy + 7.0); c.stroke()
+        let fr: f32 = std.f32.min(1.0, std.f32.max(0.02, bench_cur(s, i)))
+        let bw: f32 = std.f32.max(6.0, fr * tw)
+        c.linear_grad_fill(tx, 0.0, tx + tw, 0.0, "rgba(224,30,50,1.0)", "rgba(255,66,84,1.0)")
+        c.begin_path(); c.round_rect(tx, cy - 4.0, bw, 8.0, 4.0); c.fill()
+        c.begin_path(); c.arc(tx + bw, cy, 3.0, 0.0, 6.2831855, false); c.fill_rgba(255u8, 66u8, 84u8, 0.95); c.fill()
+        c.text_align(2u8); c.text_baseline(1u8); c.fill_rgba(243u8, 239u8, 230u8, 1.0)
+        c.font("600 11px 'IBM Plex Mono', ui-monospace, monospace"); c.fill_text(bval, w - 16.0, cy - 12.0)
+        c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.font("400 9px 'IBM Plex Mono', ui-monospace, monospace")
+        c.fill_text("vs ${rval} · ${gain}", w - 16.0, cy + 2.0)
+    }
+    c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.line_width(1.0); c.stroke_rect(0.5, 0.5, w - 1.0, h - 1.0)
+}

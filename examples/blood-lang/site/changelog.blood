@@ -1,0 +1,496 @@
+/// Pure-Blood changelog renderer: GFM-subset Markdown, XSS-safe HTML, and Site view.
+namespace bl_site
+
+pub struct Release {
+    pub version: str
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+    pub title: str
+    pub is_breaking: bool
+    pub body_html: str
+}
+
+/// Loads published release notes (`vX.Y.Z.md`) from `dir`, newest first.
+/// Falls back to two built-in releases when `dir` is empty or missing.
+pub fn load_releases(dir: str) -> Vec<Release> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dir.is_empty() { return cl_fallback_releases() }
+    if !std.sys.Fs.exists(dir)? { return cl_fallback_releases() }
+    let entries = std.sys.Fs.list(dir)?
+    let tags: Vec<str> = []
+    for e in entries {
+        if e.kind is std.sys.FileKind.File && cl_is_release_name(e.name) { tags.push(e.name.clone()) }
+    }
+    if tags.is_empty() { return cl_fallback_releases() }
+    cl_sort_tags_desc(mut tags)
+    let out: Vec<Release> = []
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        let raw = std.sys.Fs.read(std.path.join(dir, tag))?
+        out.push(cl_parse_release(tag, std.text.from_utf8_lossy(raw.view_of())))
+    }
+    out
+}
+
+/// Renders GFM-subset Markdown to XSS-safe HTML. All raw HTML is escaped.
+pub fn render_markdown(md: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(md.len() * 2u64 + 64u64)
+    cl_render_blocks(mut out, md)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Draws the changelog header, version jump nav, and release cards into `v`.
+pub fn draw_changelog_body(releases: Vec<Release>, mut v: web.View<web.NoMsg>) {
+    let count = releases.len()
+    cl_draw_header(releases, count, mut v)
+    v.section { v =>
+        v.class("cl-releases"); v.aria_label("Releases")
+        for i in 0..count { cl_draw_release(releases[i], i == 0u64, mut v) }
+    }
+}
+
+priv fn cl_fallback_releases() -> Vec<Release> {
+    let out: Vec<Release> = []
+    out.push(cl_make_release("v0.0.23", 0u64, 0u64, 23u64, "Blood 0.0.23", true,
+        "Pre-alpha release with compiler, toolchain, stdlib, package, and editor updates since `v0.0.22`.\n\n## Highlights\n\n- **Styled CLI output (Scalpel):** interactive terminals style `help`, `version`, `toolchain`, `update`, `build`, `new`, `lint`, `pkg`, `cache`, `map`, `show`, `profile`, and `daemon` status.\n- **Native `blood rewrite --pass`:** idempotent single-file surface passes for cleaner migrations.\n- **Correctness & codegen:** fixes triangular pair loop miscompiles, ARM64 SIMD overflow, and reproducible symbols.\n\n## Breaking changes & upgrade notes\n\n- **Workspace cache:** default stores moved under `BLOOD_CACHE_DIR`; cache that directory in CI.\n- **Minimum checkout pin:** now `0.0.23`."))
+    out.push(cl_make_release("v0.0.22", 0u64, 0u64, 22u64, "Blood 0.0.22", true,
+        "Pre-alpha compiler release with compiler, standard library, package, and installer hardening.\n\n## Highlights\n\n- **Compiler & encapsulation:** `priv` struct field reads are enforced across package boundaries.\n- **Filesystem & storage hardening:** descriptor-pinned bounded reads and hard-link rejection.\n- **Networking & TLS:** ambiguous numeric IPv4 spellings are rejected before DNS matching."))
+    out
+}
+
+priv fn cl_make_release(version: str, major: u64, minor: u64, patch: u64, title: str, is_breaking: bool, md: str) -> Release {
+    Release { version: version.clone(), major, minor, patch, title: title.clone(), is_breaking, body_html: render_markdown(md) }
+}
+
+priv fn cl_parse_release(name: str, raw: str) -> Release {
+    let tag = cl_tag_of(name)
+    let (major, minor, patch) = cl_semver_parts(tag) ?? (0u64, 0u64, 0u64)
+    let lines = std.text.lines(raw)
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n && lines[i].trim().is_empty() { i += 1u64 }
+    let title = cl_default_title(tag)
+    let body_from: u64 = i
+    if i < n && cl_heading_level(lines[i].trim()) == 1u64 {
+        let h1 = lines[i].trim()
+        let heading = h1[2u64..h1.len()].trim()
+        if !heading.is_empty() { title = heading }
+        body_from = i + 1u64
+    }
+    let body = std.bytes.Bytes.new()
+    for k in body_from..n { if k > body_from { body.push_byte('\n') }; body.push_str(lines[k]) }
+    let body_md = std.text.from_utf8_lossy(body.view_of())
+    let breaking = false
+    for k in body_from..n {
+        let t = lines[k].trim()
+        if cl_heading_level(t) > 0u64 && cl_heading_kind(t) == "breaking" { breaking = true; break }
+    }
+    Release { version: tag, major, minor, patch, title, is_breaking: breaking, body_html: render_markdown(body_md) }
+}
+
+priv fn cl_tag_of(name: str) -> str {
+    if name.ends_with(".md") { name[0u64..(name.len() - 3u64)].clone() } else { name.clone() }
+}
+
+priv fn cl_is_release_name(name: str) -> bool {
+    name.ends_with(".md") && cl_semver_parts(name[0u64..(name.len() - 3u64)]).is_some()
+}
+
+priv fn cl_semver_parts(raw_tag: str) -> Option<(u64, u64, u64)> {
+    let tag = if raw_tag.ends_with(".md") { raw_tag[0u64..(raw_tag.len() - 3u64)].clone() } else { raw_tag.clone() }
+    if tag.len() < 6u64 || tag.byte(0u64) != 'v' { return .None }
+    let parts = tag[1u64..tag.len()].clone().split(".")
+    if parts.len() != 3u64 { return .None }
+    let major = match cl_digits_u64(parts[0]) { .Some(v) => v, .None => return .None }
+    let minor = match cl_digits_u64(parts[1]) { .Some(v) => v, .None => return .None }
+    let patch = match cl_digits_u64(parts[2]) { .Some(v) => v, .None => return .None }
+    .Some((major, minor, patch))
+}
+
+priv fn cl_digits_u64(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 18u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !cl_is_digit(b) { return .None }
+        v = v * 10u64 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn cl_default_title(tag: str) -> str {
+    if tag.starts_with("v") && tag.len() > 1u64 { std.text.concat("Blood ", tag[1u64..tag.len()]) } else { std.text.concat("Blood ", tag) }
+}
+
+priv fn cl_semver_less(a: str, b: str) -> bool {
+    let pa = cl_semver_parts(a) ?? (0u64, 0u64, 0u64)
+    let pb = cl_semver_parts(b) ?? (0u64, 0u64, 0u64)
+    if pa.0 != pb.0 { return pa.0 < pb.0 }
+    if pa.1 != pb.1 { return pa.1 < pb.1 }
+    pa.2 < pb.2
+}
+
+priv fn cl_sort_tags_desc(mut tags: Vec<str>) {
+    let i: u64 = 1u64
+    while i < tags.len() {
+        let j: u64 = i
+        while j > 0u64 && cl_semver_less(tags[j - 1u64], tags[j]) { tags.swap(j - 1u64, j); j -= 1u64 }
+        i += 1u64
+    }
+}
+
+priv fn cl_render_blocks(mut out: std.bytes.Bytes, md: str) {
+    let lines = std.text.lines(md)
+    let n = lines.len()
+    let i: u64 = 0u64
+    while i < n {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() { i += 1u64; continue }
+        if trimmed.starts_with("```") {
+            let lang = trimmed[3u64..trimmed.len()].trim()
+            let code = std.bytes.Bytes.new()
+            i += 1u64
+            while i < n && !lines[i].trim().starts_with("```") { if !code.is_empty() { code.push_byte('\n') }; code.push_str(lines[i]); i += 1u64 }
+            if i < n { i += 1u64 }
+            cl_render_code(mut out, std.text.from_utf8_lossy(code.view_of()), lang)
+            continue
+        }
+        let level = cl_heading_level(trimmed)
+        if level > 0u64 { cl_render_heading(mut out, trimmed, level); i += 1u64; continue }
+        if trimmed == "---" { out.push_str("<hr>\n"); i += 1u64; continue }
+        if trimmed.starts_with(">") { i = cl_render_quote(mut out, lines, i); continue }
+        if cl_is_ul(trimmed) { i = cl_render_list(mut out, lines, i, false); continue }
+        if cl_ordered_len(trimmed) > 0u64 { i = cl_render_list(mut out, lines, i, true); continue }
+        let para = std.bytes.Bytes.new()
+        while i < n {
+            let t = lines[i].trim()
+            if t.is_empty() || (!para.is_empty() && cl_is_block_start(t)) { break }
+            if !para.is_empty() { para.push_byte(' ') }
+            para.push_str(t)
+            i += 1u64
+        }
+        out.push_str("<p>"); cl_inline(mut out, std.text.from_utf8_lossy(para.view_of()), true, false); out.push_str("</p>\n")
+    }
+}
+
+priv fn cl_render_quote(mut out: std.bytes.Bytes, lines: Vec<str>, i0: u64) -> u64 {
+    let quote = std.bytes.Bytes.new()
+    let n = lines.len()
+    let i: u64 = i0
+    let qn: u64 = 0u64
+    while i < n && lines[i].trim().starts_with(">") {
+        let q = lines[i].trim()
+        if qn > 0u64 { quote.push_byte('\n') }
+        quote.push_str(if q.len() > 1u64 { std.text.trim_start(q[1u64..q.len()]) } else { "" })
+        qn += 1u64
+        i += 1u64
+    }
+    let inner = std.text.from_utf8_lossy(quote.view_of())
+    let qlines = std.text.lines(inner)
+    let kind = if qlines.len() > 0u64 { cl_alert_kind(qlines[0]) } else { "" }
+    if kind.is_empty() { out.push_str("<blockquote>"); cl_render_blocks(mut out, inner); out.push_str("</blockquote>\n") } else {
+        out.push_str("<aside class=\"cl-callout cl-callout-$kind\"><p class=\"cl-callout-label\">$kind</p>")
+        let rest = std.bytes.Bytes.new()
+        for k in 1u64..qlines.len() { if k > 1u64 { rest.push_byte('\n') }; rest.push_str(qlines[k]) }
+        cl_render_blocks(mut out, std.text.from_utf8_lossy(rest.view_of()))
+        out.push_str("</aside>\n")
+    }
+    i
+}
+
+priv fn cl_render_list(mut out: std.bytes.Bytes, lines: Vec<str>, i0: u64, ordered: bool) -> u64 {
+    if ordered { out.push_str("<ol>") } else { out.push_str("<ul>") }
+    let n = lines.len()
+    let i: u64 = i0
+    while i < n {
+        let t = lines[i].trim()
+        let m = if ordered { cl_ordered_len(t) } else if cl_is_ul(t) { 2u64 } else { 0u64 }
+        if m == 0u64 { break }
+        let item = std.bytes.Bytes.new()
+        item.push_str(t[m..t.len()])
+        i += 1u64
+        while i < n && cl_is_cont(lines[i]) { item.push_byte(' '); item.push_str(lines[i].trim()); i += 1u64 }
+        out.push_str("<li>"); cl_inline(mut out, std.text.from_utf8_lossy(item.view_of()), true, false); out.push_str("</li>")
+    }
+    if ordered { out.push_str("</ol>\n") } else { out.push_str("</ul>\n") }
+    i
+}
+
+priv fn cl_is_ul(t: str) -> bool { t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") }
+
+priv fn cl_ordered_len(t: str) -> u64 {
+    let i: u64 = 0u64
+    while i < t.len() && cl_is_digit(t.byte(i)) { i += 1u64 }
+    if i > 0u64 && i + 1u64 < t.len() && t.byte(i) == '.' && t.byte(i + 1u64) == ' ' { i + 2u64 } else { 0u64 }
+}
+
+priv fn cl_is_cont(line: str) -> bool {
+    line.len() > 0u64 && (line.byte(0u64) == ' ' || line.byte(0u64) == '\t') && !line.trim().is_empty()
+}
+
+priv fn cl_is_block_start(t: str) -> bool {
+    t.starts_with("```") || t == "---" || t.starts_with(">") || cl_is_ul(t) || cl_ordered_len(t) > 0u64 || cl_heading_level(t) > 0u64
+}
+
+priv fn cl_heading_level(t: str) -> u64 {
+    let h: u64 = 0u64
+    while h < 4u64 && h < t.len() && t.byte(h) == '#' { h += 1u64 }
+    if h > 0u64 && h < t.len() && (t.byte(h) == ' ' || t.byte(h) == '\t') { h } else { 0u64 }
+}
+
+priv fn cl_heading_kind(text: str) -> str {
+    let low = text.lower()
+    if !low.contains("breaking") || low.contains("non-breaking") || low.contains("no breaking")
+        || low.contains("not breaking") || low.contains("without breaking") || low.contains("zero breaking") { "" } else { "breaking" }
+}
+
+priv fn cl_render_heading(mut out: std.bytes.Bytes, t: str, level: u64) {
+    let text = t[level..t.len()].trim()
+    let tag = if level <= 2u64 { "h3" } else { "h4" }
+    let kind = cl_heading_kind(text)
+    out.push_byte('<'); out.push_str(tag)
+    if !kind.is_empty() { out.push_str(" data-kind=\"$kind\"") }
+    out.push_byte('>'); cl_inline(mut out, text, true, false); out.push_str("</$tag>\n")
+}
+
+priv fn cl_alert_kind(line: str) -> str {
+    let t = line.trim()
+    if t.len() < 4u64 || !t.starts_with("[!") || !t.ends_with("]") { return "" }
+    let inner = std.text.ascii_lower_str(t[2u64..(t.len() - 1u64)].clone())
+    if inner == "note" || inner == "tip" || inner == "important" || inner == "warning" || inner == "caution" { inner } else { "" }
+}
+
+priv fn cl_inline(mut out: std.bytes.Bytes, text: str, allow_refs: bool, in_link: bool) {
+    let n = text.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if b == '`' {
+            let close = cl_find_byte(text, i + 1u64, '`')
+            if close < n {
+                cl_emit_plain(mut out, text[start..i], allow_refs && !in_link)
+                out.push_str("<code>"); web.push_escaped(mut out, text[(i + 1u64)..close]); out.push_str("</code>")
+                i = close + 1u64; start = i; continue
+            }
+        } else if b == '*' && i + 1u64 < n && text.byte(i + 1u64) == '*' {
+            let close = cl_find_str(text, i + 2u64, "**")
+            if close < n {
+                cl_emit_plain(mut out, text[start..i], allow_refs && !in_link)
+                out.push_str("<strong>"); cl_inline(mut out, text[(i + 2u64)..close], allow_refs, in_link); out.push_str("</strong>")
+                i = close + 2u64; start = i; continue
+            }
+        } else if b == '[' && !in_link {
+            let cb = cl_find_byte(text, i + 1u64, ']')
+            if cb + 1u64 < n && text.byte(cb + 1u64) == '(' {
+                let cp = cl_find_byte(text, cb + 2u64, ')')
+                if cp < n {
+                    cl_emit_plain(mut out, text[start..i], allow_refs && !in_link)
+                    cl_push_link(mut out, text[(i + 1u64)..cb], text[(cb + 2u64)..cp].trim())
+                    i = cp + 1u64; start = i; continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    cl_emit_plain(mut out, text[start..n], allow_refs && !in_link)
+}
+
+priv fn cl_push_link(mut out: std.bytes.Bytes, label: str, url: str) {
+    if !web.is_safe_url(url) { cl_inline(mut out, label, false, true); return }
+    out.push_str("<a href=\""); web.push_escaped(mut out, url); out.push_byte('"')
+    if url.starts_with("http://") || url.starts_with("https://") { out.push_str(" target=\"_blank\" rel=\"noopener\"") }
+    out.push_byte('>'); cl_inline(mut out, label, false, true); out.push_str("</a>")
+}
+
+priv fn cl_emit_plain(mut out: std.bytes.Bytes, s: str, allow_refs: bool) {
+    if !allow_refs { web.push_escaped(mut out, s); return }
+    let n = s.len()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == '#' && cl_ref_bound_ok(s, i) {
+            let j: u64 = i + 1u64
+            while j < n && cl_is_digit(s.byte(j)) { j += 1u64 }
+            if j > i + 1u64 && (j - i) <= 8u64 && s.byte(i + 1u64) != '0' && cl_ref_end_ok(s, j) {
+                web.push_escaped(mut out, s[last..i])
+                let num = s[(i + 1u64)..j]
+                out.push_str("<a class=\"cl-ref\" href=\"https://github.com/anomalyco/blood/issues/$num\" target=\"_blank\" rel=\"noopener\">#$num</a>")
+                last = j; i = j; continue
+            }
+        }
+        i += 1u64
+    }
+    web.push_escaped(mut out, s[last..n])
+}
+
+priv fn cl_ref_bound_ok(s: str, i: u64) -> bool {
+    i == 0u64 || cl_is_space(s.byte(i - 1u64)) || s.byte(i - 1u64) == '(' || s.byte(i - 1u64) == '['
+}
+
+priv fn cl_ref_end_ok(s: str, j: u64) -> bool { j >= s.len() || !cl_ident_cont(s.byte(j)) }
+
+priv fn cl_find_byte(s: str, from: u64, ch: u8) -> u64 {
+    for i in from..s.len() { if s.byte(i) == ch { return i } }
+    s.len()
+}
+
+priv fn cl_find_str(s: str, from: u64, needle: str) -> u64 {
+    let m = needle.len()
+    if m == 0u64 { return from }
+    let i: u64 = from
+    while i + m <= s.len() { if std.text.matches_at(s, i, needle) { return i }; i += 1u64 }
+    s.len()
+}
+
+priv fn cl_render_code(mut out: std.bytes.Bytes, code: str, lang: str) {
+    let l = cl_first_word(lang)
+    out.push_str("<pre class=\"cl-code\"><code")
+    if cl_is_lang_name(l) { out.push_str(" data-lang=\""); web.push_escaped(mut out, l); out.push_byte('"') }
+    out.push_byte('>')
+    if l == "blood" { cl_highlight(mut out, code, false) } else if l == "sh" || l == "bash" || l == "zsh" || l == "shell" { cl_highlight(mut out, code, true) } else { web.push_escaped(mut out, code) }
+    out.push_str("</code></pre>\n")
+}
+
+priv fn cl_first_word(s: str) -> str {
+    let w = std.text.split_whitespace(s.trim())
+    if w.len() > 0u64 { std.text.ascii_lower_str(w[0]) } else { "" }
+}
+
+priv fn cl_is_lang_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !cl_ident_cont(b) && b != '-' && b != '+' { return false } }
+    true
+}
+
+priv fn cl_flush_esc(mut out: std.bytes.Bytes, line: str, start: u64, end: u64) { if end > start { web.push_escaped(mut out, line[start..end]) } }
+
+priv fn cl_emit_tok(mut out: std.bytes.Bytes, line: str, start: u64, end: u64, cls: str) {
+    out.push_str("<span class=\"$cls\">"); web.push_escaped(mut out, line[start..end]); out.push_str("</span>")
+}
+
+priv fn cl_highlight(mut out: std.bytes.Bytes, code: str, shell: bool) {
+    let lines = std.text.lines(code)
+    for li in 0..lines.len() {
+        if li > 0u64 { out.push_byte('\n') }
+        let line = lines[li]
+        let n = line.len()
+        let i: u64 = 0u64
+        let start: u64 = 0u64
+        while i < n {
+            let b = line.byte(i)
+            let is_cmt = (!shell && b == '/' && i + 1u64 < n && line.byte(i + 1u64) == '/')
+                || (shell && b == '#' && (i == 0u64 || cl_is_space(line.byte(i - 1u64))))
+            if is_cmt {
+                cl_flush_esc(mut out, line, start, i); cl_emit_tok(mut out, line, i, n, "tok-cm")
+                start = n; break
+            }
+            if b == '"' || b == '\'' {
+                cl_flush_esc(mut out, line, start, i)
+                let j: u64 = i + 1u64
+                while j < n {
+                    let c = line.byte(j)
+                    if c == '\\' && j + 1u64 < n { j += 2u64; continue }
+                    j += 1u64
+                    if c == b { break }
+                }
+                cl_emit_tok(mut out, line, i, j, "tok-str")
+                i = j; start = i; continue
+            }
+            if cl_ident_start(b) {
+                let j: u64 = i + 1u64
+                while j < n && cl_ident_cont(line.byte(j)) { j += 1u64 }
+                if cl_is_keyword(line[i..j], shell) {
+                    cl_flush_esc(mut out, line, start, i); cl_emit_tok(mut out, line, i, j, "tok-kw")
+                    start = j
+                }
+                i = j; continue
+            }
+            i += 1u64
+        }
+        cl_flush_esc(mut out, line, start, n)
+    }
+}
+
+priv fn cl_is_keyword(w: str, shell: bool) -> bool {
+    let list = if shell { "|blood|cd|echo|export|if|then|fi|for|in|do|done|while|sudo|set|curl|tar|rm|cp|mv|chmod|mkdir|git|sh|bash|install|uname|" } else { "|pub|priv|fn|struct|enum|let|if|else|while|for|in|return|match|fail|try|catch|needs|fails|namespace|const|test|defer|errdefer|break|continue|loop|move|mut|type|impl|trait|true|false|service|provide|requires|ensures|view|where|" }
+    list.contains("|$w|")
+}
+priv fn cl_is_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+priv fn cl_is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn cl_ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+priv fn cl_ident_cont(b: u8) -> bool { cl_ident_start(b) || cl_is_digit(b) }
+
+priv fn cl_draw_header(releases: Vec<Release>, count: u64, mut v: web.View<web.NoMsg>) {
+    let _ = v.open("header"); v.class("cl-hero")
+    let _ = v.open("div"); v.class("cl-masthead")
+    let _ = v.open("div"); v.class("cl-title-row")
+    v.h1 { v => v.text("changelog") }
+    v.p { v =>
+        v.class("cl-meta-line")
+        v.span { v => v.text(if count == 1u64 { "1 release" } else { "$count releases" }) }
+        v.span { v => if count > 0u64 { v.text("latest "); v.a("#${releases[0].version}") { v => v.text(releases[0].version) } } }
+    }
+    v.close()
+    v.p { v =>
+        v.class("cl-intro"); v.text("Compiler releases, breaking changes, and SHA-256 checksums. ")
+        v.span { v =>
+            v.class("cl-intro-sub"); v.text("Every entry is generated directly from the archived release notes in ")
+            v.a("https://github.com/anomalyco/blood/tree/HEAD/releases") { v => v.target_blank(); v.text("releases/") }
+            v.text(".")
+        }
+    }
+    v.p { v =>
+        v.class("cl-warning"); v.strong { v => v.text("early pre-alpha.") }
+        v.text(" no backward compatibility before 1.0. cryptography and TLS are unaudited; do not use them in production.")
+    }
+    cl_draw_update(mut v)
+    v.nav { v =>
+        v.class("cl-jump"); v.aria_label("Jump to version")
+        v.span { v => v.class("cl-jump-label"); v.text("versions") }
+        let _ = v.open("div"); v.class("cl-jump-list")
+        for i in 0..count {
+            v.a("#${releases[i].version}") { v =>
+                if i == 0u64 { v.data("latest", "") }
+                v.text(releases[i].version)
+            }
+        }
+        v.close()
+    }
+    v.close(); v.close()
+}
+
+priv fn cl_draw_update(mut v: web.View<web.NoMsg>) {
+    let _ = v.open("div"); v.class("cl-update")
+    let _ = v.open("div"); v.class("cl-cmd-box")
+    v.span { v => v.class("cl-prompt"); v.aria_hidden(); v.text("$$") }
+    v.code { v => v.class("cl-cmd"); v.text("blood update") }
+    v.button { v =>
+        v.type_attr("button"); v.class("cl-copy"); v.client_copy("blood update", "Copied")
+        v.aria_label("Copy blood update command"); v.text("copy")
+    }
+    v.close()
+    let _ = v.open("div"); v.class("cl-update-links")
+    v.a("https://github.com/anomalyco/blood#readme") { v => v.target_blank(); v.text("install guide") }
+    v.a("https://github.com/anomalyco/blood/releases") { v => v.target_blank(); v.text("all GitHub releases") }
+    v.close(); v.close()
+}
+
+priv fn cl_draw_release(r: Release, is_latest: bool, mut v: web.View<web.NoMsg>) {
+    let version = r.version.clone()
+    let release_url = "https://github.com/anomalyco/blood/releases/tag/${version}"
+    let _ = v.open("article"); v.id(version); v.class("cl-release"); v.aria("labelledby", "h-${version}")
+    let _ = v.open("header"); v.class("cl-rail")
+    let _ = v.open("div"); v.class("cl-rail-inner")
+    let _ = v.open("div"); v.class("cl-ver-row")
+    v.h2 { v => v.id("h-${version}"); v.class("cl-ver"); v.a("#${version}") { v => v.text(version) } }
+    if is_latest { v.span { v => v.class("cl-stamp"); v.text("Latest") } }
+    if r.is_breaking { v.span { v => v.class("cl-flag"); v.text("Breaking") } }
+    v.close()
+    v.p { v => v.class("cl-commit"); v.text(r.title) }
+    v.nav { v => v.class("cl-links"); v.aria_label("${version} links"); v.a(release_url) { v => v.target_blank(); v.text("release") } }
+    v.close(); v.close()
+    let _ = v.open("div"); v.class("cl-body")
+    v.raw_html(web.SafeHtml.raw_trusted(r.body_html.clone()))
+    v.close(); v.close()
+}

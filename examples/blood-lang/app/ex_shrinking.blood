@@ -1,0 +1,315 @@
+/// Property-test shrinking exhibit: pagination rows / 25 shrinks 535 down to 1
+/// through bisection. BWC2 bars + a subtle WebGL2 crimson halftone/scanline overlay.
+namespace bl_app
+
+@derive(Copy, Eq, Show)
+pub enum ShrinkMsg {
+    Tab(u8)
+    TogglePlay
+}
+
+@derive(Copy)
+pub struct ShrinkState {
+    pub w: f32, pub h: f32, pub dpr: f32, pub mode: u8, pub stage: u32,
+    pub local_ms: f32, pub time: f32, pub playing: bool, pub animating: bool,
+    pub loaded: bool, pub gpu_init: bool, pub muted: bool, pub visible: bool,
+    pub hidden: bool, pub reduced: bool, pub raf_on: bool,
+}
+
+pub fn shrink_new(init: str) -> ShrinkState {
+    let _ = init.len()
+    ShrinkState {
+        w: 640.0, h: 260.0, dpr: 1.0, mode: 0u8, stage: 0u32, local_ms: 0.0, time: 0.0,
+        playing: false, animating: false, loaded: false, gpu_init: false,
+        muted: true, visible: true, hidden: false, reduced: false, raf_on: false,
+    }
+}
+
+pub fn shrink_init(mut s: ShrinkState, mut cmds: web.Cmds<ShrinkMsg>) {
+    cmds.observe_resize(1u32, "#cv-shrink"); cmds.observe_visible(2u32, "")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)"); cmds.subscribe(4u32, "visibility")
+    shrink_paint(mut s, mut cmds); shrink_wake(mut s, mut cmds)
+}
+
+pub fn shrink_on(mut s: ShrinkState, move msg: ShrinkMsg, ev: web.Event, mut cmds: web.Cmds<ShrinkMsg>) -> bool {
+    let _ = ev.kind
+    let changed = false
+    match msg {
+        .Tab(m) => {
+            let next: u8 = if m == 1u8 { 1u8 } else { 0u8 }
+            if next != s.mode || s.playing {
+                s.mode = next; s.playing = false; s.animating = false; s.local_ms = 0.0
+                if next == 1u8 { s.stage = 10u32 } else { s.stage = 0u32; s.time = 0.0 }
+                shrink_paint(mut s, mut cmds); changed = true
+            }
+        }
+        .TogglePlay => {
+            if s.playing { s.playing = false; s.animating = false; shrink_paint(mut s, mut cmds) }
+            else { shrink_start(mut s, mut cmds) }
+            changed = true
+        }
+    }
+    changed
+}
+
+pub fn shrink_notify(mut s: ShrinkState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<ShrinkMsg>) -> bool {
+    let _ = req_id
+    if kind == web.HOST_RESIZE.to_u32() {
+        let r = web.ResizeEvent.parse(payload)
+        s.w = std.f32.max(100.0, r.width.to_f32()); s.h = std.f32.max(80.0, r.height.to_f32())
+        s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        shrink_paint(mut s, mut cmds); return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let v = web.VisibleEvent.parse(payload); s.visible = v.visible
+        if s.visible { shrink_paint(mut s, mut cmds) }; shrink_wake(mut s, mut cmds); return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if !s.hidden { shrink_paint(mut s, mut cmds) }; shrink_wake(mut s, mut cmds); return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        let red: bool = payload.trim() == "1"
+        if red == s.reduced { return false }
+        s.reduced = red
+        if red && (s.playing || s.animating) { s.playing = false; s.animating = false; shrink_paint(mut s, mut cmds); return true }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" { let next: bool = bm.data == "1"; if next != s.muted { s.muted = next; return true } }
+        return false
+    }
+    if kind == web.HOST_GPU_CONTEXT_LOST.to_u32() {
+        s.gpu_init = false
+        if payload.trim() == "0" { shrink_paint(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32()))
+        let finished = false
+        if !s.reduced { s.time += dt / 1000.0 }
+        if s.playing && s.animating && !s.reduced {
+            s.local_ms += dt
+            let tb = web.AudioBuf.new(); let guard: u32 = 0u32
+            while s.local_ms >= 440.0 && s.stage < 10u32 && guard < 4u32 {
+                s.local_ms -= 440.0; s.stage += 1u32; guard += 1u32
+                if s.loaded {
+                    let rate: f32 = 0.82 + s.stage.to_f32() * 0.035
+                    tb.play(60u32, 60u32, 0.48, rate, 0.0, false, 0.0)
+                }
+            }
+            if tb.count > 0u32 { let tbb = tb.to_vec(); cmds.audio_bytes(tbb.view_of()) }
+            if s.stage >= 10u32 {
+                s.stage = 10u32; s.local_ms = 0.0; s.playing = false; s.animating = false; finished = true
+            }
+        }
+        shrink_paint(mut s, mut cmds); shrink_wake(mut s, mut cmds); return finished
+    }
+    false
+}
+
+pub fn shrink_draw(s: ShrinkState, mut v: web.View<ShrinkMsg>) {
+    let play_label: str = if s.playing { "Pause" } else { "Replay" }
+    let done: bool = s.stage >= 10u32 && !s.playing
+    v.div { v =>
+        v.class("ex"); v.data("mode", if s.mode == 1u8 { "minimal" } else { "shrinking" }); v.aria_label("Property test shrinking")
+        v.div { v =>
+            v.class("ex__bar")
+            v.div { v =>
+                v.class("ex__tabs"); v.role("tablist"); v.aria_label("Shrink view")
+                v.button { v =>
+                    v.type_attr("button"); v.role("tab"); v.aria("selected", if s.mode == 0u8 { "true" } else { "false" })
+                    v.class(if s.mode == 0u8 { "ex__tab is-active" } else { "ex__tab" }); v.on_click(.Tab(0u8)); v.text("Shrinking")
+                }
+                v.button { v =>
+                    v.type_attr("button"); v.role("tab"); v.aria("selected", if s.mode == 1u8 { "true" } else { "false" })
+                    v.class(if s.mode == 1u8 { "ex__tab is-active" } else { "ex__tab" }); v.on_click(.Tab(1u8)); v.text("Minimal (1)")
+                }
+            }
+            v.button { v => v.type_attr("button"); v.class("ex__btn ex__btn--accent"); v.on_click(.TogglePlay); v.text(play_label) }
+            v.span { v => v.class(if done { "ex__badge ex__badge--ok" } else { "ex__badge" }); v.text(if done { "minimal 1" } else if s.playing { "shrinking" } else { "idle" }) }
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v =>
+                v.id("cv-shrink"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260")
+                v.aria_label("Bisection bars shrinking rows from 535 down to 1")
+            }
+            v.canvas { v =>
+                v.id("cv-shrink-gl"); v.class("ex__canvas ex__canvas--gl"); v.width_attr("640"); v.height_attr("260"); v.aria_hidden()
+            }
+        }
+        v.div { v =>
+            v.class("ex__grid")
+            v.pre { v =>
+                v.class("ex__code")
+                v.code { v => v.text("let pages = rows / 25\nassert pages * 25 >= rows") }
+            }
+            v.div { v =>
+                v.div { v =>
+                    v.class("ex__row"); v.span { v => v.text("rows / 25") }
+                    v.span { v => v.class("ex__badge ex__badge--err"); v.text("pages * 25 < rows") }
+                }
+                v.div { v =>
+                    v.class("ex__row"); v.span { v => v.text("audio") }
+                    v.span { v => v.class("ex__badge"); v.text(if s.muted { "muted" } else { "on" }) }
+                }
+                v.p { v =>
+                    v.class("ex__meta"); v.text("halving shrinks 535 -> 268 -> 134 -> 67 -> 34 -> 17 -> 9 -> 5 -> 3 -> 2 -> 1. replay steps through each smaller case.")
+                }
+            }
+        }
+    }
+}
+
+priv fn shrink_val_at(i: u32) -> u32 {
+    match i {
+        0u32 => 535u32,
+        1u32 => 268u32,
+        2u32 => 134u32,
+        3u32 => 67u32,
+        4u32 => 34u32,
+        5u32 => 17u32,
+        6u32 => 9u32,
+        7u32 => 5u32,
+        8u32 => 3u32,
+        9u32 => 2u32,
+        _ => 1u32,
+    }
+}
+
+priv fn shrink_progress(s: ShrinkState) -> f32 {
+    if s.stage >= 10u32 { return 1.0 }
+    let frac: f32 = std.f32.min(1.0, std.f32.max(0.0, s.local_ms / 440.0))
+    (s.stage.to_f32() + frac) / 10.0
+}
+
+priv fn shrink_ease(t: f32) -> f32 {
+    let x: f32 = std.f32.min(1.0, std.f32.max(0.0, t)); x * x * (3.0 - 2.0 * x)
+}
+
+priv fn shrink_bar_h(v: f32, max_root: f32, max_h: f32) -> f32 {
+    std.f32.max(3.0, (std.f32.sqrt(std.f32.max(0.0, v)) / max_root) * max_h)
+}
+
+priv fn shrink_wake(mut s: ShrinkState, mut cmds: web.Cmds<ShrinkMsg>) {
+    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on { cmds.raf(10u32); s.raf_on = true }
+}
+
+priv fn shrink_start(mut s: ShrinkState, mut cmds: web.Cmds<ShrinkMsg>) {
+    s.mode = 0u8; s.stage = 0u32; s.local_ms = 0.0; s.time = 0.0
+    let a = web.AudioBuf.new(); a.unlock(); a.set_muted(false)
+    if !s.loaded {
+        let pcm = web.synth_tone(520.0, 0.09, 0.34, 24.0)
+        a.load_pcm_f32(60u32, 48000u32, 1u16, pcm.view_of()); s.loaded = true
+    }
+    if s.reduced {
+        s.stage = 10u32; s.playing = false; s.animating = false; a.play(60u32, 60u32, 0.5, 1.05, 0.0, false, 0.0)
+    } else {
+        s.playing = true; s.animating = true; a.play(60u32, 60u32, 0.5, 0.86, 0.0, false, 0.0)
+    }
+    let ab = a.to_vec(); cmds.audio_bytes(ab.view_of()); cmds.broadcast("mute", "0"); s.muted = false
+    shrink_paint(mut s, mut cmds); shrink_wake(mut s, mut cmds)
+}
+
+priv fn shrink_frag() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#version 300 es\nprecision highp float;\n")
+    b.push_str("uniform float u_progress;\nuniform float u_time;\nuniform vec2 u_res;\nin vec2 v_uv;\nout vec4 fragColor;\n")
+    b.push_str("float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }\n")
+    b.push_str("void main(){\n")
+    b.push_str("  vec2 px = v_uv * u_res;\n  float cell = 7.0;\n  vec2 g = px / cell;\n  g.x += 0.5 * mod(floor(g.y), 2.0);\n")
+    b.push_str("  vec2 f = fract(g) - 0.5;\n  float dots = 1.0 - smoothstep(0.24, 0.44, length(f));\n")
+    b.push_str("  float scan = 0.5 + 0.5 * sin(px.y * 2.0944 + u_time * 1.7);\n")
+    b.push_str("  float dx = (v_uv.x - (u_progress * 1.16 - 0.08)) * 5.5;\n  float band = exp(-dx * dx);\n")
+    b.push_str("  float grain = 0.62 + 0.38 * hash(floor(px / cell) + floor(u_time * 9.0));\n")
+    b.push_str("  float edge = smoothstep(0.0, 0.006, min(v_uv.x, 1.0 - v_uv.x)) * smoothstep(0.0, 0.035, min(v_uv.y, 1.0 - v_uv.y));\n")
+    b.push_str("  float alpha = (dots * 0.085 + scan * 0.032) * (0.55 + 0.45 * u_progress);\n")
+    b.push_str("  alpha += band * dots * 0.2 * grain + band * 0.028;\n  alpha *= edge;\n")
+    b.push_str("  vec3 col = mix(vec3(0.878, 0.118, 0.196), vec3(1.0, 0.259, 0.329), clamp(band * 1.3 + dots * 0.2 * u_progress, 0.0, 1.0));\n")
+    b.push_str("  fragColor = vec4(col, clamp(alpha, 0.0, 0.4));\n}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn shrink_paint(mut s: ShrinkState, mut cmds: web.Cmds<ShrinkMsg>) {
+    let c = web.Canvas2d.new(); shrink_draw_canvas(s, mut c)
+    let cb = c.to_vec(); cmds.canvas2d_bytes("#cv-shrink", cb.view_of())
+    let g = web.GpuBuf.new(); shrink_draw_gpu(mut s, mut g)
+    let gb = g.to_vec(); cmds.gpu_bytes("#cv-shrink-gl", gb.view_of())
+}
+
+priv fn shrink_draw_gpu(mut s: ShrinkState, mut g: web.GpuBuf) {
+    let prog: f32 = shrink_progress(s)
+    g.resize(s.w, s.h, s.dpr)
+    if !s.gpu_init { g.create_frag_program(1u32, shrink_frag()); s.gpu_init = true }
+    g.use_program(1u32); g.set_blend(web.GPU_BLEND_ALPHA); g.clear_color(0.0, 0.0, 0.0, 0.0)
+    g.uniform_1f("u_progress", prog); g.uniform_1f("u_time", s.time); g.uniform_2f("u_res", s.w, s.h)
+    g.draw_fullscreen()
+}
+
+priv fn shrink_draw_canvas(s: ShrinkState, mut c: web.Canvas2d) {
+    let w: f32 = s.w; let h: f32 = s.h
+    let stage: u32 = if s.stage > 10u32 { 10u32 } else { s.stage }
+    let val: u32 = shrink_val_at(stage); let pages: u32 = val / 25u32; let prod: u32 = pages * 25u32
+    let prog: f32 = shrink_progress(s); let mt: f32 = if stage >= 10u32 { 1.0 } else { shrink_ease(std.f32.min(1.0, s.local_ms / 260.0)) }
+    let prev_v: u32 = if stage == 0u32 { val } else { shrink_val_at(stage - 1u32) }
+    let cur_h: f32 = prev_v.to_f32() + (val.to_f32() - prev_v.to_f32()) * mt
+    c.size(w, h, s.dpr); c.alpha(1.0); c.line_dash(0.0, 0.0); c.shadow(0.0, 0.0, 0.0, "rgba(0,0,0,0)")
+    c.composite("source-over"); c.line_cap(0u8); c.line_join(0u8)
+    c.fill_rgba(11u8, 9u8, 9u8, 1.0); c.fill_rect(0.0, 0.0, w, h)
+    let px: f32 = 8.0; let pw: f32 = w - 16.0; let ph: f32 = h - 16.0
+    c.begin_path(); c.round_rect(px, 8.0, pw, ph, 8.0); c.fill_rgba(19u8, 16u8, 16u8, 1.0); c.fill()
+    c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.line_width(1.0); c.stroke()
+    c.font("600 9px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_baseline(2u8); c.text_align(0u8)
+    c.fill_rgba(156u8, 147u8, 141u8, 0.88); c.fill_text("PROPERTY SHRINK   rows / 25", px + 20.0, 24.0)
+    c.text_align(2u8); c.fill_text("BISECTION  10 STEPS", px + pw - 20.0, 24.0)
+    let tx: f32 = px + 20.0; let tw: f32 = pw - 40.0; let ty: f32 = 38.0
+    c.fill_rgba(43u8, 36u8, 36u8, 0.9); c.fill_rect(tx, ty, tw, 2.0)
+    if prog > 0.0 { c.fill_rgba(224u8, 30u8, 50u8, 0.95); c.fill_rect(tx, ty, tw * prog, 2.0) }
+    c.fill_rgba(255u8, 66u8, 84u8, 1.0); c.begin_path(); c.arc(tx + tw * prog, ty + 1.0, 3.0, 0.0, 6.2831853, false); c.fill()
+    c.text_align(0u8); c.text_baseline(1u8); c.fill_rgba(156u8, 147u8, 141u8, 0.9); c.fill_text("ROWS", tx, 44.0)
+    let npx: f32 = std.f32.min(42.0, std.f32.max(20.0, ph * 0.18)); let npx_u: u32 = npx.to_u32()
+    let num_spec = "700 ${npx_u}px ui-monospace, SFMono-Regular, Menlo, monospace"
+    c.font(num_spec); c.fill_rgba(243u8, 239u8, 230u8, 0.96); let num_s = "$val"; c.fill_text(num_s, tx, 50.0)
+    if stage == 10u32 {
+        let pill_x: f32 = tx + npx * 2.8 + 12.0; let pill_y: f32 = 50.0 + npx * 0.35
+        c.begin_path(); c.round_rect(pill_x, pill_y, 108.0, 20.0, 10.0)
+        c.fill_rgba(88u8, 196u8, 138u8, 0.12); c.fill(); c.stroke_rgba(88u8, 196u8, 138u8, 0.72); c.line_width(1.0); c.stroke()
+        c.font("600 9px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_align(1u8); c.text_baseline(2u8)
+        c.fill_rgba(88u8, 196u8, 138u8, 0.95); c.fill_text("minimal repro", pill_x + 54.0, pill_y + 10.0)
+        c.text_align(0u8); c.text_baseline(1u8)
+    }
+    let fy: f32 = 50.0 + npx + 6.0
+    c.font("500 12px ui-monospace, SFMono-Regular, Menlo, monospace"); c.fill_rgba(243u8, 239u8, 230u8, 0.84)
+    let f1 = "rows / 25 = $pages"; c.fill_text(f1, tx, fy)
+    c.font("500 10px ui-monospace, SFMono-Regular, Menlo, monospace"); c.fill_rgba(255u8, 66u8, 84u8, 0.92)
+    let f2 = "$pages * 25 = $prod < $val  fails"; c.fill_text(f2, tx, fy + 18.0)
+    let bx0: f32 = tx; let bars_w: f32 = tw; let base_y: f32 = 8.0 + ph - 26.0
+    let bars_top: f32 = std.f32.min(base_y - 16.0, fy + 46.0); let max_h: f32 = std.f32.max(12.0, base_y - bars_top)
+    let gap: f32 = 8.0; let bar_w: f32 = (bars_w - gap * 10.0) / 11.0; let max_root: f32 = std.f32.sqrt(535.0)
+    c.fill_rgba(43u8, 36u8, 36u8, 0.9); c.fill_rect(bx0, base_y, bars_w, 1.0)
+    c.font("600 8.5px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_align(1u8); c.text_baseline(1u8)
+    for i in 0..11u64 {
+        let idx: u32 = i.to_u32(); let seq_v: u32 = shrink_val_at(idx)
+        let target: f32 = shrink_bar_h(if idx == stage { cur_h } else { seq_v.to_f32() }, max_root, max_h)
+        let bx: f32 = bx0 + i.to_f32() * (bar_w + gap)
+        if idx > stage {
+            c.begin_path(); c.round_rect(bx, base_y - target, bar_w, target, 2.5); c.fill_rgba(29u8, 24u8, 24u8, 0.9); c.fill()
+            c.stroke_rgba(43u8, 36u8, 36u8, 0.9); c.line_width(1.0); c.stroke()
+        } else if idx == stage {
+            let pulse: f32 = 0.5 + 0.5 * std.f32.sin(s.local_ms / 90.0)
+            c.begin_path(); c.round_rect(bx - 3.0, base_y - target - 3.0, bar_w + 6.0, target + 3.0, 4.0)
+            c.fill_rgba(224u8, 30u8, 50u8, 0.10 + 0.06 * pulse); c.fill()
+            c.begin_path(); c.round_rect(bx, base_y - target, bar_w, target, 2.5); c.fill_rgba(255u8, 66u8, 84u8, 0.96); c.fill()
+            if target > 5.0 { c.fill_rgba(243u8, 239u8, 230u8, 0.35); c.fill_rect(bx + 4.0, base_y - target + 2.0, bar_w - 8.0, 1.5) }
+        } else {
+            c.begin_path(); c.round_rect(bx, base_y - target, bar_w, target, 2.5); c.fill_rgba(243u8, 239u8, 230u8, 0.78); c.fill()
+        }
+        let lbl = "$seq_v"
+        if idx == stage { c.fill_rgba(255u8, 66u8, 84u8, 0.98) } else if idx < stage { c.fill_rgba(243u8, 239u8, 230u8, 0.72) } else { c.fill_rgba(156u8, 147u8, 141u8, 0.52) }
+        c.fill_text(lbl, bx + bar_w * 0.5, base_y + 8.0)
+    }
+}

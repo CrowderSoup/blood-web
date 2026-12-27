@@ -1,0 +1,282 @@
+/// Borrowing exhibit: views borrow without copying; moving while borrowed is refused.
+namespace bl_app
+
+@derive(Copy)
+pub struct BorrowState {
+    pub tab: u32
+    pub slot: u32
+    pub p: f32
+    pub target: f32
+    pub t: f32
+    pub refuse_t: f32
+    pub refused: bool
+    pub w: f32
+    pub h: f32
+    pub dpr: f32
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+    pub muted: bool
+    pub animating: bool
+    pub raf_live: bool
+}
+
+@derive(Copy, Eq, Show)
+pub enum BorrowMsg {
+    Pick(u32)
+    Step
+    Swap
+}
+
+priv fn borrow_clamp(v: f32, lo: f32, hi: f32) -> f32 { std.f32.max(lo, std.f32.min(hi, v)) }
+
+pub fn borrow_new(init: str) -> BorrowState {
+    let parsed = std.num.parse_u64(init.trim()) ?? 0u64
+    let tab: u32 = if init == "move" || parsed == 1u64 { 1u32 } else { 0u32 }
+    let slot: u32 = if init == "swap" || parsed == 2u64 { 1u32 } else { 0u32 }
+    let target: f32 = if slot == 1u32 { 1.0 } else { 0.0 }
+    BorrowState {
+        tab, slot, p: target, target, t: 0.0,
+        refuse_t: if tab == 1u32 { 0.85 } else { 0.0 }, refused: tab == 1u32,
+        w: 640.0, h: 260.0, dpr: 1.0,
+        visible: true, hidden: false, reduced: false, muted: true,
+        animating: false, raf_live: false,
+    }
+}
+
+priv fn borrow_sound(gain: f32, rate: f32, pan: f32, mut cmds: web.Cmds<BorrowMsg>) {
+    let ab = web.AudioBuf.new()
+    ab.unlock(); ab.play(110u32, 110u32, gain, rate, pan, false, 0.0)
+    let bytes = ab.to_vec(); cmds.audio_bytes(bytes.view_of())
+}
+
+priv fn borrow_kick(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    if s.animating && s.visible && !s.hidden && !s.reduced && !s.raf_live { cmds.raf(10u32); s.raf_live = true }
+}
+
+priv fn borrow_refuse(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    s.refused = true; s.refuse_t = if s.reduced { 0.0 } else { 0.85 }; s.animating = !s.reduced
+    borrow_sound(0.5, 0.62, 0.0, mut cmds)
+    borrow_paint(s, mut cmds)
+    if !s.reduced { borrow_kick(mut s, mut cmds) }
+}
+
+priv fn borrow_toggle(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    s.slot = if s.slot == 0u32 { 1u32 } else { 0u32 }
+    s.target = if s.slot == 0u32 { 0.0 } else { 1.0 }; s.t = 0.0
+    let pan: f32 = if s.slot == 0u32 { -0.25 } else { 0.25 }
+    let rate: f32 = if s.slot == 0u32 { 1.12 } else { 0.92 }
+    borrow_sound(0.4, rate, pan, mut cmds)
+    if s.reduced { s.p = s.target; s.animating = false } else { s.animating = std.f32.abs(s.target - s.p) > 0.002 }
+    borrow_paint(s, mut cmds)
+    if !s.reduced { borrow_kick(mut s, mut cmds) }
+}
+
+pub fn borrow_init(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    cmds.observe_resize(1u32, "#cv-borrow"); cmds.observe_visible(2u32, "")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)"); cmds.subscribe(4u32, "visibility")
+    let ab = web.AudioBuf.new(); ab.set_muted(s.muted)
+    let pcm = web.synth_click(620.0, 0.36); ab.load_pcm_f32(110u32, 48000u32, 1u16, pcm.view_of())
+    let bytes = ab.to_vec(); cmds.audio_bytes(bytes.view_of())
+    borrow_paint(s, mut cmds); borrow_kick(mut s, mut cmds)
+}
+
+pub fn borrow_on(mut s: BorrowState, move msg: BorrowMsg, _ev: web.Event, mut cmds: web.Cmds<BorrowMsg>) -> bool {
+    match msg {
+        .Pick(i) => {
+            if i == 1u32 {
+                s.tab = 1u32; borrow_refuse(mut s, mut cmds)
+            } else {
+                s.tab = 0u32; s.refused = false; s.refuse_t = 0.0
+                s.animating = std.f32.abs(s.target - s.p) > 0.002
+                borrow_sound(0.34, 1.15, 0.0, mut cmds); borrow_paint(s, mut cmds); borrow_kick(mut s, mut cmds)
+            }
+            true
+        }
+        .Step => {
+            if s.tab == 1u32 { borrow_refuse(mut s, mut cmds) } else { borrow_toggle(mut s, mut cmds) }
+            false
+        }
+        .Swap => {
+            if s.tab == 1u32 { borrow_refuse(mut s, mut cmds) } else { borrow_toggle(mut s, mut cmds) }
+            false
+        }
+    }
+}
+
+pub fn borrow_notify(mut s: BorrowState, kind: u32, _req_id: u32, payload: str, mut cmds: web.Cmds<BorrowMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let re = web.ResizeEvent.parse(payload)
+        s.w = std.f32.max(100.0, re.width.to_f32()); s.h = std.f32.max(80.0, re.height.to_f32())
+        s.dpr = borrow_clamp(re.dpr.to_f32(), 1.0, 2.0)
+        borrow_paint(s, mut cmds); return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let ve = web.VisibleEvent.parse(payload); s.visible = ve.visible
+        if s.visible { borrow_paint(s, mut cmds); borrow_kick(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload == "0"
+        if !s.hidden { borrow_paint(s, mut cmds); borrow_kick(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload == "1"
+        if s.reduced { s.p = s.target; s.refuse_t = 0.0; s.animating = false }
+        borrow_paint(s, mut cmds)
+        if !s.reduced { borrow_kick(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            let ab = web.AudioBuf.new(); ab.set_muted(s.muted)
+            let bytes = ab.to_vec(); cmds.audio_bytes(bytes.view_of())
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_live = false
+        if s.reduced { s.p = s.target; s.refuse_t = 0.0; s.animating = false }
+        else if s.visible && !s.hidden {
+            let fe = web.FrameEvent.parse(payload)
+            let dt = borrow_clamp(fe.dt_ms.to_f32(), 0.0, 50.0) / 1000.0
+            s.t += dt
+            if s.refuse_t > 0.0 { s.refuse_t = std.f32.max(0.0, s.refuse_t - dt) }
+            let diff = s.target - s.p
+            if std.f32.abs(diff) > 0.001 {
+                s.p += diff * (1.0 - std.f32.exp(-9.0 * dt))
+                if std.f32.abs(s.target - s.p) < 0.004 { s.p = s.target }
+            }
+            s.animating = std.f32.abs(s.target - s.p) > 0.002 || s.refuse_t > 0.0
+        }
+        borrow_paint(s, mut cmds)
+        if s.visible && !s.hidden && !s.reduced && s.animating { cmds.raf(10u32); s.raf_live = true }
+        return false
+    }
+    false
+}
+
+priv fn borrow_slot(mut c: web.Canvas2d, cx: f32, cy: f32, sw: f32, sh: f32, label: str, active: bool) {
+    c.begin_path(); c.round_rect(cx - sw * 0.5, cy - sh * 0.5, sw, sh, 14.0)
+    c.fill_rgba(29u8, 24u8, 24u8, 1.0); c.fill()
+    c.line_width(if active { 2.0 } else { 1.0 })
+    if active { c.stroke_rgba(224u8, 30u8, 50u8, 0.9) } else { c.stroke_rgba(43u8, 36u8, 36u8, 1.0) }
+    c.stroke()
+    c.font("600 12px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_align(1u8); c.text_baseline(0u8)
+    if active { c.fill_rgba(243u8, 239u8, 230u8, 1.0) } else { c.fill_rgba(156u8, 147u8, 141u8, 1.0) }
+    c.fill_text(label, cx, cy + sh * 0.5 + 22.0)
+}
+
+priv fn borrow_orb(mut c: web.Canvas2d, x: f32, y: f32) {
+    c.save(); c.shadow(18.0, 0.0, 0.0, "rgba(255,66,84,0.6)")
+    c.begin_path(); c.arc(x, y, 26.0, 0.0, std.f32.PI * 2.0, false)
+    c.radial_grad_fill(x - 8.0, y - 9.0, 3.0, x, y, 26.0, "#ff6b78", "#b01528"); c.fill()
+    c.shadow(0.0, 0.0, 0.0, "rgba(0,0,0,0)"); c.stroke_rgba(255u8, 66u8, 84u8, 0.9); c.line_width(1.5); c.stroke(); c.restore()
+    for i in 0..8u64 {
+        let col = (i % 4u64).to_f32(); let row = (i / 4u64).to_f32()
+        c.fill_rgba(243u8, 239u8, 230u8, if i % 2u64 == 0u64 { 0.94 } else { 0.78 })
+        c.fill_rect(x - 17.0 + col * 9.0, y - 7.0 + row * 8.5, 6.5, 6.5)
+    }
+}
+
+priv fn borrow_ring(mut c: web.Canvas2d, x: f32, y: f32, s: BorrowState) {
+    let wobble: f32 = if s.reduced || s.refuse_t <= 0.0 { 0.0 } else { std.f32.sin(s.t * 12.0) }
+    let r1: f32 = 40.0 + wobble * 3.0
+    let a1: f32 = if s.reduced { 0.9 } else { 0.72 + wobble * 0.22 }
+    c.save(); c.shadow(16.0, 0.0, 0.0, "rgba(224,30,50,0.75)")
+    c.begin_path(); c.arc(x, y, r1, 0.0, std.f32.PI * 2.0, false)
+    c.line_width(2.6); c.stroke_rgba(224u8, 30u8, 50u8, a1); c.stroke()
+    c.begin_path(); c.arc(x, y, r1 + 9.0, 0.0, std.f32.PI * 2.0, false)
+    c.line_width(1.2); c.stroke_rgba(255u8, 66u8, 84u8, 0.45); c.stroke(); c.restore()
+    let cx = x + 31.0; let cy = y - 31.0
+    c.line_width(2.0); c.begin_path()
+    c.move_to(cx - 6.0, cy - 6.0); c.line_to(cx + 6.0, cy + 6.0)
+    c.move_to(cx + 6.0, cy - 6.0); c.line_to(cx - 6.0, cy + 6.0)
+    c.stroke_rgba(255u8, 66u8, 84u8, 0.95); c.stroke()
+}
+
+priv fn borrow_paint(s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
+    let c = web.Canvas2d.new(); let w = s.w; let h = s.h
+    c.size(w, h, s.dpr); c.fill_rgba(19u8, 16u8, 16u8, 1.0); c.fill_rect(0.0, 0.0, w, h)
+    c.fill_rgba(11u8, 9u8, 9u8, 0.5); c.fill_rect(0.0, 0.0, w, 2.0)
+    let left_x = w * 0.24; let right_x = w * 0.76
+    let slot_y = h * 0.64; let slot_w = std.f32.min(176.0, w * 0.28); let slot_h = 62.0
+    let view_x = w * 0.5; let view_y = h * 0.17
+    let e = s.p * s.p * (3.0 - 2.0 * s.p); let active_left = s.p < 0.5
+    c.line_dash(7.0, 6.0); c.line_width(1.3); c.stroke_rgba(243u8, 239u8, 230u8, 0.2)
+    c.begin_path(); c.move_to(left_x, slot_y - slot_h * 0.5)
+    c.bezier_to(left_x, slot_y - 96.0, view_x - 94.0, view_y + 26.0, view_x - 13.0, view_y); c.stroke()
+    c.begin_path(); c.move_to(right_x, slot_y - slot_h * 0.5)
+    c.bezier_to(right_x, slot_y - 96.0, view_x + 94.0, view_y + 26.0, view_x + 13.0, view_y); c.stroke()
+    c.line_width(1.8)
+    if s.refused { c.stroke_rgba(255u8, 66u8, 84u8, 0.35) } else { c.stroke_rgba(255u8, 66u8, 84u8, 0.85) }
+    c.begin_path()
+    if active_left {
+        c.move_to(left_x, slot_y - slot_h * 0.5)
+        c.bezier_to(left_x, slot_y - 96.0, view_x - 94.0, view_y + 26.0, view_x - 13.0, view_y)
+    } else {
+        c.move_to(right_x, slot_y - slot_h * 0.5)
+        c.bezier_to(right_x, slot_y - 96.0, view_x + 94.0, view_y + 26.0, view_x + 13.0, view_y)
+    }
+    c.stroke(); c.line_dash(0.0, 0.0)
+    c.begin_path(); c.arc(view_x, view_y, 14.0, 0.0, std.f32.PI * 2.0, false)
+    c.fill_rgba(29u8, 24u8, 24u8, 1.0); c.fill()
+    c.line_width(1.5); c.stroke_rgba(243u8, 239u8, 230u8, 0.7); c.stroke()
+    c.begin_path(); c.arc(view_x, view_y, 4.0, 0.0, std.f32.PI * 2.0, false)
+    c.fill_rgba(255u8, 66u8, 84u8, if s.refused { 0.4 } else { 0.95 }); c.fill()
+    c.font("600 11px ui-monospace, SFMono-Regular, Menlo, monospace"); c.text_align(1u8); c.text_baseline(0u8)
+    c.fill_rgba(156u8, 147u8, 141u8, 0.9); c.fill_text("view", view_x, view_y - 24.0)
+    borrow_slot(mut c, left_x, slot_y, slot_w, slot_h, "slot x", active_left)
+    borrow_slot(mut c, right_x, slot_y, slot_w, slot_h, "slot y", !active_left)
+    let orb_x = left_x + (right_x - left_x) * e
+    let bob: f32 = if s.animating && !s.reduced { std.f32.sin(s.t * 4.0) * 2.0 } else { 0.0 }
+    let orb_y = slot_y - std.f32.sin(std.f32.PI * e) * 26.0 + bob
+    if s.refused { borrow_ring(mut c, orb_x, orb_y, s) }
+    borrow_orb(mut c, orb_x, orb_y)
+    c.text_align(0u8); c.font("500 11px ui-monospace, SFMono-Regular, Menlo, monospace")
+    c.fill_rgba(156u8, 147u8, 141u8, 0.85); c.fill_text("8-byte buffer · no copy", 16.0, h - 16.0)
+    let bytes = c.to_vec(); cmds.canvas2d_bytes("#cv-borrow", bytes.view_of())
+}
+
+pub fn borrow_draw(s: BorrowState, mut v: web.View<BorrowMsg>) {
+    v.div { v =>
+        v.class("ex")
+        v.div { v =>
+            v.class("ex__bar")
+            v.div { v =>
+                v.class("ex__tabs")
+                v.button { v =>
+                    v.type_attr("button"); v.class(if s.tab == 0u32 { "ex__tab is-active" } else { "ex__tab" })
+                    v.on_click(.Pick(0u32)); v.text("Borrow")
+                }
+                v.button { v =>
+                    v.type_attr("button"); v.class(if s.tab == 1u32 { "ex__tab is-active" } else { "ex__tab" })
+                    v.on_click(.Pick(1u32)); v.text("Move too soon")
+                }
+            }
+            v.button { v => v.type_attr("button"); v.class("ex__btn ex__btn--accent"); v.on_click(.Step); v.text("Step") }
+            v.button { v => v.type_attr("button"); v.class("ex__btn"); v.on_click(.Swap); v.text("Swap") }
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v =>
+                v.id("cv-borrow"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260")
+                v.attr("role", "img")
+                v.aria_label("Two slots x and y with an 8-byte buffer orb. Borrowed views follow the orb; moving while borrowed is refused.")
+            }
+        }
+        v.div { v =>
+            v.class("ex__row")
+            if s.tab == 1u32 {
+                v.span { v => v.class("ex__meta"); v.text("error: cannot mutate or move while view borrows it") }
+                v.span { v => v.class("ex__badge ex__badge--err"); v.text("refused") }
+            } else {
+                v.span { v => v.class("ex__meta"); v.text("the view borrows the buffer without copying its 8 bytes.") }
+                v.span { v => v.class("ex__badge ex__badge--ok"); v.text("borrow ok") }
+            }
+        }
+    }
+}

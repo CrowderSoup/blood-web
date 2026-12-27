@@ -5,6 +5,9 @@ Workspace {
         "examples/counter",
         "examples/todo",
         "examples/landing",
+        "examples/blood-lang/worker",
+        "examples/blood-lang/app",
+        "examples/blood-lang/site",
     ]
     default: [
         "pkg/web",
@@ -12,5 +15,8 @@ Workspace {
         "examples/counter",
         "examples/todo",
         "examples/landing",
+        "examples/blood-lang/worker",
+        "examples/blood-lang/app",
+        "examples/blood-lang/site",
     ]
 }

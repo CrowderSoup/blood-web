@@ -1,0 +1,432 @@
+/// Builds the static blood-lang.org site into `target/blood-lang-dist` (or args[0]).
+/// Tier 0 /404.html (0 KB JS), Tier 1 /changelog.html (ops runtime, 0 KB WASM),
+/// Tier 2 / (one lazy shared page.wasm with 13 named entries + capability shims).
+namespace bl_site
+
+priv const SITE_DROP_VIEWBOX: str = "354 297.48 316 450.54"
+priv const SITE_DROP_PATH: str = "M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z"
+
+priv fn site_blood_mark(mut v: web.View<web.NoMsg>) {
+    v.svg(SITE_DROP_VIEWBOX) { v =>
+        v.class("wordmark__mark")
+        v.aria_hidden()
+        v.svg_path(SITE_DROP_PATH)
+    }
+}
+
+priv fn site_header(active: str, mut v: web.View<web.NoMsg>) {
+    v.header { v =>
+        v.class("site-header")
+        v.a("/") { v =>
+            v.class("wordmark")
+            v.aria_label("Blood home")
+            site_blood_mark(mut v)
+            v.span { v => v.class("wordmark__word"); v.text("BLOOD") }
+        }
+        v.nav { v =>
+            v.class("site-nav")
+            v.aria_label("Primary")
+            v.a("#bench") { v => v.text("Benchmarks") }
+            v.a("#meta") { v => v.text("Derives") }
+            v.a("#ui") { v => v.text("UI") }
+            v.a("#effects") { v => v.text("Effects") }
+            v.a("#borrowing") { v => v.text("Borrowing") }
+            v.a("/changelog.html") { v =>
+                if active == "changelog" { v.attr("aria-current", "page") }
+                v.text("Changelog")
+            }
+            v.a("https://github.com/anomalyco/blood") { v =>
+                v.class("site-nav__gh")
+                v.target_blank()
+                v.text("GitHub")
+            }
+        }
+    }
+}
+
+priv fn site_footer(mut v: web.View<web.NoMsg>) {
+    v.footer { v =>
+        v.class("site-footer")
+        v.p { v =>
+            v.class("site-footer__copy")
+            v.text("©2026 Anomaly · Blood is MIT licensed. Early pre-alpha; cryptography and TLS are unaudited.")
+        }
+        v.nav { v =>
+            v.class("site-footer__links")
+            v.aria_label("Footer")
+            v.a("/") { v => v.text("Home") }
+            v.a("/changelog.html") { v => v.text("Changelog") }
+            v.a("https://github.com/anomalyco/blood") { v => v.target_blank(); v.text("GitHub") }
+            v.a("https://discord.gg/blood-lang") { v => v.target_blank(); v.text("Discord") }
+            v.a("https://github.com/anomalyco/blood/blob/HEAD/editors/README.md") { v => v.target_blank(); v.text("Editors") }
+            v.a("/llms.txt") { v => v.text("llms.txt") }
+        }
+    }
+}
+
+priv fn site_install(mut v: web.View<web.NoMsg>) {
+    // Literal "$" in Blood strings is "$$"; these render as $HOME and $PATH.
+    let terminal_cmd = "curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&\n  sh install.sh\nexport PATH=\"$$HOME/.blood/bin:$$PATH\"\nblood new hello && cd hello && blood test && blood run"
+    let agent_cmd = "Set up Blood from https://github.com/anomalyco/blood and read its skill."
+    v.div { v =>
+        v.class("install")
+        v.div { v =>
+            v.class("install__bar")
+            v.div { v =>
+                v.class("install__tabs")
+                v.role("tablist")
+                v.aria_label("Start with a terminal or a coding agent")
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("install__tab")
+                    v.client_tab("start", "terminal", true)
+                    v.text("Terminal")
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("install__tab")
+                    v.client_tab("start", "agent", false)
+                    v.text("Agent")
+                }
+            }
+            v.span { v => v.class("install__hint"); v.text("copy & paste") }
+        }
+        v.div { v =>
+            v.class("install__panel")
+            v.client_tab_panel("start", "terminal", true)
+            v.div { v =>
+                v.class("install__command")
+                v.pre { v =>
+                    v.class("install__code")
+                    v.code { v => v.text(terminal_cmd) }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("install__copy")
+                    v.client_copy(terminal_cmd, "Copied")
+                    v.text("Copy")
+                }
+            }
+        }
+        v.div { v =>
+            v.class("install__panel")
+            v.client_tab_panel("start", "agent", false)
+            v.div { v =>
+                v.class("install__command")
+                v.pre { v =>
+                    v.class("install__code")
+                    v.code { v => v.text(agent_cmd) }
+                }
+                v.button { v =>
+                    v.type_attr("button")
+                    v.class("install__copy")
+                    v.client_copy(agent_cmd, "Copied")
+                    v.text("Copy")
+                }
+            }
+        }
+        v.div { v =>
+            v.class("install__links")
+            v.a("https://github.com/anomalyco/blood") { v => v.target_blank(); v.text("Star on GitHub") }
+            v.a("https://discord.gg/blood-lang") { v => v.target_blank(); v.text("Discord") }
+            v.a("https://github.com/anomalyco/blood/blob/HEAD/editors/README.md") { v => v.target_blank(); v.text("Editors") }
+        }
+    }
+}
+
+priv fn site_hero(page_wasm: str, mut v: web.View<web.NoMsg>) {
+    v.section { v =>
+        v.class("hero")
+        v.div { v =>
+            v.class("hero__copy")
+            v.p { v => v.class("hero__eyebrow"); v.text("blood 0.0.23 · early pre-alpha") }
+            v.h1 { v => v.class("hero__title"); v.text("A stupidly fast language for building anything.") }
+            v.p { v =>
+                v.class("hero__lead")
+                v.text("Memory-safe with typed effects and built-in verification. No garbage collector. Includes a native UI library.")
+            }
+            v.p { v =>
+                v.class("hero__warning")
+                v.strong { v => v.text("early pre-alpha. ") }
+                v.text("cryptography and TLS are unaudited. do not use them in production.")
+            }
+            site_install(mut v)
+        }
+        v.div { v =>
+            v.class("hero__stage")
+            v.island<web.NoMsg, web.NoMsg>(
+                web.IslandSpec {
+                    name: "hero",
+                    src: page_wasm.clone(),
+                    trigger: .Load,
+                    entry: "hero",
+                    resume: false,
+                },
+                { iv =>
+                    iv.div { iv =>
+                        iv.class("ex ex--placeholder")
+                        iv.p { iv => iv.text("Loading live ink field...") }
+                    }
+                },
+            )
+        }
+    }
+}
+
+priv fn site_band(
+    id: str,
+    entry: str,
+    index: str,
+    title: str,
+    lead: str,
+    page_wasm: str,
+    mut v: web.View<web.NoMsg>,
+) {
+    v.section { v =>
+        v.id(id)
+        v.class("band")
+        v.div { v =>
+            v.class("band__rail")
+            v.span { v => v.class("band__index"); v.text(index) }
+            v.h2 { v => v.text(title) }
+            v.p { v => v.class("band__lead"); v.text(lead) }
+        }
+        v.div { v =>
+            v.class("band__body")
+            v.island<web.NoMsg, web.NoMsg>(
+                web.IslandSpec {
+                    name: entry.clone(),
+                    src: page_wasm.clone(),
+                    trigger: .Visible,
+                    entry: entry.clone(),
+                    resume: false,
+                },
+                { iv =>
+                    iv.div { iv =>
+                        iv.class("ex ex--placeholder")
+                        iv.p { iv => iv.text("Loading exhibit...") }
+                    }
+                },
+            )
+        }
+    }
+}
+
+priv fn site_head(title: str, desc: str, canonical: str, css_url: str) -> web.Head {
+    let h = web.Head.new(title)
+    h.description = desc.clone()
+    h.canonical = canonical.clone()
+    h.theme_color = "#0b0909"
+    h.color_scheme = "dark"
+    h.favicon_svg("/favicon.svg")
+    h.alternate("/llms.txt", "text/plain", "llms.txt")
+    h.stylesheet(css_url)
+    h.og = web.OgMeta {
+        kind: "website",
+        site_name: "Blood",
+        title: title.clone(),
+        description: desc.clone(),
+        url: canonical.clone(),
+        image: "https://blood-lang.org/card.png",
+        image_type: "image/png",
+        image_width: "1200",
+        image_height: "630",
+        image_alt: "Blood: a stupidly fast language for building anything",
+    }
+    h.twitter = web.TwitterMeta {
+        card: "summary_large_image",
+        site: "@anomalyco",
+        title: title.clone(),
+        description: desc.clone(),
+        image: "https://blood-lang.org/card.png",
+        image_alt: "Blood: a stupidly fast language for building anything",
+    }
+    h
+}
+
+priv fn site_software_json_ld() -> str {
+    "{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareSourceCode\",\"name\":\"Blood\",\"description\":\"A stupidly fast language for building anything. Memory-safe with typed effects and built-in verification. No garbage collector. Includes a native UI library.\",\"url\":\"https://blood-lang.org/\",\"codeRepository\":\"https://github.com/anomalyco/blood\",\"programmingLanguage\":\"Blood\",\"license\":\"https://opensource.org/licenses/MIT\"}"
+}
+
+priv fn site_website_json_ld() -> str {
+    "{\"@context\":\"https://schema.org\",\"@type\":\"WebSite\",\"name\":\"Blood\",\"url\":\"https://blood-lang.org/\",\"description\":\"A stupidly fast language for building anything.\"}"
+}
+
+priv fn home_page(
+    css_url: str,
+    canvas2d_url: str,
+    gpu_url: str,
+    audio_url: str,
+    page_wasm: str,
+    canonical: str,
+) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page")
+        site_header("home", mut v)
+        site_hero(page_wasm.clone(), mut v)
+        site_band("bench", "bench", "01", "really fast", "faster than ripgrep, jq, simdjson, libdeflate, fast_float and libjpeg-turbo. smaller than Rust on WebAssembly.", page_wasm.clone(), mut v)
+        site_band("meta", "derives", "02", "metaprogramming", "@derive calls a Blood function to generate code at compile time.", page_wasm.clone(), mut v)
+        site_band("verify", "verify", "03", "model checking", "the checker explores the states a model can reach. if a rule breaks, it shows the shortest path there.", page_wasm.clone(), mut v)
+        site_band("ui", "ui", "04", "native ui", "build native apps in Blood. the same code runs on macOS, Linux and in the browser.", page_wasm.clone(), mut v)
+        site_band("shrinking", "shrinking", "05", "property tests", "tests run on random inputs. on failure, the runner looks for a smaller input that still fails.", page_wasm.clone(), mut v)
+        site_band("effects", "effects", "06", "effects", "needs lists the services a function uses. provide chooses which ones it gets, so a test can replace them.", page_wasm.clone(), mut v)
+        site_band("store", "incremental", "07", "incremental compilation", "when only the body changes, Blood reuses type checks for callers. affected tests rerun.", page_wasm.clone(), mut v)
+        site_band("refinements", "refinements", "08", "refinement types", "where limits the values a type accepts. the compiler rejects a literal outside the limit. .check validates input at runtime.", page_wasm.clone(), mut v)
+        site_band("wasm", "finale", "09", "WebAssembly", "Blood compiles to WebAssembly, so it can run in a browser.", page_wasm.clone(), mut v)
+        site_band("borrowing", "borrowing", "10", "no lifetime annotations", "the compiler checks that a borrowed view can't outlive the value it borrows.", page_wasm.clone(), mut v)
+        site_band("concurrency", "concurrency", "11", "concurrency", "run tasks together, or race them and cancel the rest. a scope waits for every task to finish, including cleanup after cancellation.", page_wasm.clone(), mut v)
+        site_band("proof", "safety", "12", "zero unsafe", "safe code can load 32 bytes at once. the length check in the loop lets the compiler remove the extra bounds check in release builds.", page_wasm.clone(), mut v)
+        site_footer(mut v)
+    }
+    let h = site_head(
+        "Blood: a stupidly fast language for building anything",
+        "A stupidly fast language for building anything. Memory-safe with typed effects and built-in verification. No garbage collector. Includes a native UI library.",
+        canonical,
+        css_url,
+    )
+    h.strict_csp = true
+    h.module_script(canvas2d_url)
+    h.module_script(gpu_url)
+    h.module_script(audio_url)
+    h.add_json_ld(site_software_json_ld())
+    h.add_json_ld(site_website_json_ld())
+    web.Document.from_view(move h, v)
+}
+
+priv fn changelog_page(css_url: str, canonical: str, move releases: Vec<Release>) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page page--changelog")
+        site_header("changelog", mut v)
+        draw_changelog_body(releases, mut v)
+        site_footer(mut v)
+    }
+    let h = site_head(
+        "Changelog — Blood",
+        "Release notes, breaking changes, and SHA-256 checksums for the Blood compiler.",
+        canonical,
+        css_url,
+    )
+    h.strict_csp = true
+    web.Document.from_view(move h, v)
+}
+
+priv fn not_found_page(css_url: str) -> web.Document {
+    let v = web.View.new<web.NoMsg>()
+    v.main_el { v =>
+        v.class("page page--nf")
+        site_header("404", mut v)
+        v.section { v =>
+            v.class("nf")
+            v.p { v => v.class("nf__code"); v.text("404") }
+            v.h1 { v => v.class("nf__title"); v.text("That page does not exist.") }
+            v.p { v => v.class("nf__lead"); v.text("The ink ran dry. Head back to the home page.") }
+            v.a("/") { v => v.class("nf__home"); v.text("Back home") }
+        }
+        site_footer(mut v)
+    }
+    let h = site_head("Not found — Blood", "Page not found.", "", css_url)
+    h.strict_csp = true
+    h.robots = "noindex"
+    let d = web.Document.from_view(move h, v)
+    d.in_sitemap = false
+    d
+}
+
+priv fn site_llms_fallback() -> str {
+    "# Blood\n\n> A stupidly fast language for building anything. Blood is memory-safe and has no garbage collector. It is in early pre-alpha, with no backward compatibility before 1.0. Cryptography and TLS are unaudited. Do not use them in production.\n\n## Install\n\nFollow the [README](https://github.com/anomalyco/blood#readme). It lists the supported platforms and prerequisites. Prebuilt compilers are on [GitHub Releases](https://github.com/anomalyco/blood/releases). If there is no archive for your platform, stop and say so.\n\nAsk before running an installer. Then check the toolchain with a new project:\n\n    blood --version\n    blood new hello && cd hello && blood check && blood test && blood build && blood run\n\n## Editors\n\nSetup for VS Code, Zed, Neovim and Sublime Text is in [editors/](https://github.com/anomalyco/blood/blob/HEAD/editors/README.md). blood lsp is the language server.\n\n## Working with an agent\n\nRead skills/blood/SKILL.md in the [repository](https://github.com/anomalyco/blood) before writing Blood. The same directory contains examples and references. blood guide explains the syntax and core rules. blood guide std lists the standard library. After an edit, run blood check and blood test.\n"
+}
+
+priv fn site_llms_text(blood_repo: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !blood_repo.is_empty() {
+        let path = "$blood_repo/site/llms.txt"
+        if std.sys.Fs.exists(path)? {
+            let raw = std.sys.Fs.read(path)?; return std.text.from_utf8_lossy(raw.view_of())
+        }
+    }
+    site_llms_fallback()
+}
+
+priv fn site_server_readme() -> str {
+    "# blood-lang.org server bundle\n\nStatic site output for https://blood-lang.org, built by examples/blood-lang/site.\n\n- server.wasm: compiled Blood Worker (examples/blood-lang/worker), entry symbol bw_http_root.\n- blood-worker.js: Cloudflare Workers fetch adapter (no app-specific JS).\n- ../index.html, ../changelog.html, ../404.html, ../assets/, ../favicon.svg, ../llms.txt.\n\nDeploy with Wrangler or any Cloudflare Workers asset configuration that runs blood-worker.js with server.wasm as a wasm module and serves the parent directory as static assets.\n"
+}
+
+priv fn site_require_file(path: str, hint: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return true
+    }
+    std.sys.Stdio.eprintln("blood-lang site build failed: missing required file '$path'")
+    std.sys.Stdio.eprintln("  hint: $hint")
+    false
+}
+
+priv fn site_run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "target/blood-lang-dist" }
+    let blood_repo = if args.len() > 1u64 { args[1].clone() } else { "" }
+
+    let ok_css = site_require_file("examples/blood-lang/site/styles.css", "run from the repository root")?
+    let ok_dom = site_require_file("js/blood-dom.min.js", "bun build js/blood-dom.js --minify --outfile js/blood-dom.min.js")?
+    let ok_c2d = site_require_file("js/blood-canvas2d.min.js", "bun build js/blood-canvas2d.js --minify --outfile js/blood-canvas2d.min.js")?
+    let ok_gpu = site_require_file("js/blood-gpu.min.js", "bun build js/blood-gpu.js --minify --outfile js/blood-gpu.min.js")?
+    let ok_audio = site_require_file("js/blood-audio.min.js", "bun build js/blood-audio.js --minify --outfile js/blood-audio.min.js")?
+    let ok_worker_js = site_require_file("js/blood-worker.min.js", "bun build js/blood-worker.js --minify --outfile js/blood-worker.min.js")?
+    let ok_page = site_require_file("target/blood-lang-page.wasm", "build examples/blood-lang/app to target/blood-lang-page.wasm (wasm32-unknown-unknown, cdylib)")?
+    let ok_worker = site_require_file("target/blood-lang-worker.wasm", "build examples/blood-lang/worker to target/blood-lang-worker.wasm (wasm32-unknown-unknown, cdylib)")?
+    if !ok_css || !ok_dom || !ok_c2d || !ok_gpu || !ok_audio || !ok_worker_js || !ok_page || !ok_worker {
+        return false
+    }
+
+    let site = web_build.Site.new(out_dir)
+    site.origin = "https://blood-lang.org"
+    site.public_dir = "examples/blood-lang/site/public"
+    site.runtime_file = "js/blood-dom.min.js"
+
+    let css_url = site.add_asset("styles.css", "examples/blood-lang/site/styles.css")?
+    let canvas2d_url = site.add_asset("blood-canvas2d.js", "js/blood-canvas2d.min.js")?
+    let gpu_url = site.add_asset("blood-gpu.js", "js/blood-gpu.min.js")?
+    let audio_url = site.add_asset("blood-audio.js", "js/blood-audio.min.js")?
+    let page_wasm_url = site.add_asset("page.wasm", "target/blood-lang-page.wasm")?
+
+    site.add_raw_file("server/server.wasm", "target/blood-lang-worker.wasm")?
+    site.add_raw_file("server/blood-worker.js", "js/blood-worker.min.js")?
+    site.add_raw("server/README.txt", site_server_readme())
+
+    let releases_dir = if blood_repo.is_empty() { "" } else { "$blood_repo/releases" }
+    let releases = load_releases(releases_dir)?
+
+    site.add_page(
+        "/",
+        home_page(
+            css_url.clone(),
+            canvas2d_url,
+            gpu_url,
+            audio_url,
+            page_wasm_url,
+            site.canonical("/"),
+        ),
+    )
+    site.add_page(
+        "/changelog.html",
+        changelog_page(css_url.clone(), site.canonical("/changelog.html"), move releases),
+    )
+    site.add_page("/404.html", not_found_page(css_url.clone()))
+    site.add_raw("llms.txt", site_llms_text(blood_repo)?)
+
+    let rep = site.build()?
+    std.sys.Stdio.write_out(rep.format_table())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let ok = try { site_run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("blood-lang site build failed: $e")
+                false
+            }
+        }
+        if ok { 0u8 } else { 1u8 }
+    }
+}

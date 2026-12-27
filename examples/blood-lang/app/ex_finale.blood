@@ -1,0 +1,360 @@
+/// Finale exhibit: deterministic 96-droplet ink simulation with BWC2 canvas,
+/// BWAU audio id 100, and an optional additive BWGL fullscreen ripple/glow shader.
+namespace bl_app
+@derive(Copy)
+priv struct FinaleDrop { pub x: f32, pub y: f32, pub vx: f32, pub vy: f32, pub r: f32, pub tone: u8 }
+@derive(Copy)
+priv struct FinaleRipple { pub x: f32, pub y: f32, pub r0: f32, pub r1: f32, pub age: f32, pub ttl: f32, pub strength: f32 }
+pub struct FinaleState {
+    priv drops: Vec<FinaleDrop>, priv ripples: Vec<FinaleRipple>,
+    pub w: f32, pub h: f32, pub dpr: f32,
+    pub visible: bool, pub hidden: bool, pub reduced: bool, pub animating: bool, pub raf_on: bool,
+    pub muted: bool, pub time: f32, pub ripple_cd: f32, pub pointer_x: f32, pub pointer_y: f32,
+    pub dragging: bool, pub drag_id: u32, pub gl_ready: bool, pub gl_lost: bool,
+}
+@derive(Copy, Eq, Show)
+pub enum FinaleMsg { Splash, Clear, PointerDown, PointerMove, PointerUp, PointerCancel, Lost }
+
+pub fn finale_new(init: str) -> FinaleState {
+    let drops = finale_make_drops(true)
+    let _ = init.len()
+    FinaleState {
+        drops: move drops, ripples: [],
+        w: 640.0, h: 260.0, dpr: 1.0,
+        visible: true, hidden: false, reduced: false, animating: true, raf_on: false,
+        muted: true, time: 0.0, ripple_cd: 0.0, pointer_x: 320.0, pointer_y: 130.0,
+        dragging: false, drag_id: 0u32, gl_ready: false, gl_lost: false,
+    }
+}
+
+pub fn finale_init(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
+    cmds.observe_resize(1u32, "#cv-finale")
+    cmds.observe_visible(2u32, "")
+    cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.subscribe(4u32, "visibility")
+    let a = web.AudioBuf.new(); a.set_muted(s.muted)
+    let drop = web.synth_noise_burst(0.24, 0.42, 100u32)
+    a.load_pcm_f32(100u32, 48000u32, 1u16, drop)
+    let ab = a.to_vec(); cmds.audio_bytes(ab.view_of())
+    finale_paint(mut s, mut cmds)
+    if s.animating && s.visible && !s.hidden && !s.reduced { s.raf_on = true; cmds.raf(10u32) }
+}
+pub fn finale_on(mut s: FinaleState, move msg: FinaleMsg, ev: web.Event, mut cmds: web.Cmds<FinaleMsg>) -> bool {
+    match msg {
+        .Splash => finale_center_splash(mut s, mut cmds),
+        .Clear => finale_clear(mut s, mut cmds),
+        .PointerDown => {
+            let pe = web.PointerEvent.parse(ev.value)
+            let (wx, wy) = finale_to_world(s, pe)
+            s.dragging = true; s.drag_id = pe.pointer_id; s.pointer_x = wx; s.pointer_y = wy; s.ripple_cd = 0.085
+            cmds.pointer_capture_sel("#cv-finale", pe.pointer_id, true)
+            finale_pointer_ring(mut s, wx, wy, 0.95, mut cmds)
+        }
+        .PointerMove => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if (!s.dragging || pe.pointer_id == s.drag_id) && s.ripple_cd <= 0.0 {
+                let (wx, wy) = finale_to_world(s, pe)
+                s.pointer_x = wx; s.pointer_y = wy; s.ripple_cd = 0.085
+                finale_pointer_ring(mut s, wx, wy, if s.dragging { 0.78 } else { 0.55 }, mut cmds)
+            }
+        }
+        .PointerUp => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.dragging && pe.pointer_id == s.drag_id { s.dragging = false; cmds.pointer_capture_sel("#cv-finale", pe.pointer_id, false) }
+        }
+        .PointerCancel => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.dragging && pe.pointer_id == s.drag_id { s.dragging = false; cmds.pointer_capture_sel("#cv-finale", pe.pointer_id, false) }
+        }
+        .Lost => {
+            let pe = web.PointerEvent.parse(ev.value)
+            if s.dragging && pe.pointer_id == s.drag_id { s.dragging = false }
+        }
+    }
+    false
+}
+
+pub fn finale_notify(mut s: FinaleState, kind: u32, _req_id: u32, payload: str, mut cmds: web.Cmds<FinaleMsg>) -> bool {
+    if kind == web.HOST_RESIZE.to_u32() {
+        let ev = web.ResizeEvent.parse(payload)
+        let w64: f64 = if ev.width < 100.0 { 100.0 } else if ev.width > 4096.0 { 4096.0 } else { ev.width }
+        let h64: f64 = if ev.height < 80.0 { 80.0 } else if ev.height > 4096.0 { 4096.0 } else { ev.height }
+        let d64: f64 = if ev.dpr < 1.0 { 1.0 } else if ev.dpr > 2.0 { 2.0 } else { ev.dpr }
+        s.w = w64.to_f32(); s.h = h64.to_f32(); s.dpr = d64.to_f32()
+        finale_paint(mut s, mut cmds)
+        return false
+    }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let ev = web.VisibleEvent.parse(payload)
+        s.visible = ev.visible
+        if s.visible { finale_paint(mut s, mut cmds); finale_request_raf(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        s.reduced = payload.trim() == "1"
+        finale_paint(mut s, mut cmds)
+        if !s.reduced { finale_request_raf(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if !s.hidden { finale_paint(mut s, mut cmds); finale_request_raf(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            let a = web.AudioBuf.new(); a.set_muted(s.muted)
+            let ab = a.to_vec(); cmds.audio_bytes(ab.view_of())
+        }
+        return false
+    }
+    if kind == web.HOST_GPU_CONTEXT_LOST.to_u32() {
+        if payload.trim() == "1" { s.gl_lost = true; s.gl_ready = false }
+        else { s.gl_lost = false; s.gl_ready = false; finale_paint(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let d64: f64 = if fe.dt_ms < 0.0 { 0.0 } else if fe.dt_ms > 50.0 { 50.0 } else { fe.dt_ms }
+        let dt_ms: f32 = d64.to_f32()
+        let dt: f32 = if dt_ms <= 0.0 { 0.016666668 } else { dt_ms / 1000.0 }
+        s.time += dt
+        if s.ripple_cd > 0.0 { s.ripple_cd -= dt; if s.ripple_cd < 0.0 { s.ripple_cd = 0.0 } }
+        if !s.reduced { finale_step(mut s, dt) }
+        finale_paint(mut s, mut cmds)
+        if s.animating && s.visible && !s.hidden && !s.reduced { s.raf_on = true; cmds.raf(10u32) }
+        return false
+    }
+    false
+}
+
+pub fn finale_draw(s: FinaleState, mut v: web.View<FinaleMsg>) {
+    let count: u64 = s.drops.len()
+    v.div { v =>
+        v.class("ex")
+        v.div { v =>
+            v.class("ex__bar")
+            v.span { v => v.class("ex__badge"); v.text("$count droplets: ink and ripples") }
+            v.div { v =>
+                v.class("ex__row")
+                v.button { v => v.type_attr("button"); v.class("ex__btn ex__btn--accent"); v.on_click(.Splash); v.text("Splash") }
+                v.button { v => v.type_attr("button"); v.class("ex__btn"); v.on_click(.Clear); v.text("Clear") }
+            }
+        }
+        v.div { v =>
+            v.class("ex__stage")
+            v.canvas { v =>
+                v.id("cv-finale"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260")
+                v.attr("role", "img"); v.aria_label("96 interactive ink droplets with ripples"); v.attr("touch-action", "none")
+                v.on_pointer_down(.PointerDown); v.on_pointer_move(.PointerMove); v.on_pointer_up(.PointerUp)
+                v.on_pointer_cancel(.PointerCancel); v.on_lost_pointer_capture(.Lost)
+            }
+            v.canvas { v => v.id("cv-finale-gl"); v.class("ex__canvas ex__canvas--gl"); v.width_attr("640"); v.height_attr("260"); v.aria_hidden() }
+        }
+        v.div { v => v.class("ex__meta"); v.text("gravity, damping, floor bounce, crimson rings, additive GLSL overlay") }
+    }
+}
+priv fn finale_hash(x: u32) -> u32 {
+    let a: u32 = x ^ (x << 13u32)
+    let b: u32 = a ^ (a >> 17u32)
+    b ^ (b << 5u32)
+}
+priv fn finale_floor_y() -> f32 { 238.0 }
+priv fn finale_make_drops(falling: bool) -> Vec<FinaleDrop> {
+    let out: Vec<FinaleDrop> = Vec.with_capacity<FinaleDrop>(96u64)
+    let state: u32 = 0x9e3779b9u32
+    let floor_y: f32 = finale_floor_y()
+    for i in 0..96u64 {
+        state = finale_hash(state ^ i.to_u32())
+        let r1: f32 = (state & 0xffffu32).to_f32() / 65536.0; let r2: f32 = (state >> 16u32).to_f32() / 65536.0
+        state = finale_hash(state ^ 1u32)
+        let r3: f32 = (state & 0xffffu32).to_f32() / 65536.0; let r4: f32 = (state >> 16u32).to_f32() / 65536.0
+        state = finale_hash(state ^ 2u32)
+        let r5: f32 = (state & 0xffffu32).to_f32() / 65536.0; let r6: f32 = (state >> 16u32).to_f32() / 65536.0
+        let rad: f32 = 2.2 + r5 * 3.6
+        let tone: u8 = if r6 < 0.68 { 0u8 } else if r6 < 0.9 { 1u8 } else { 2u8 }
+        let x: f32 = 24.0 + r1 * 592.0
+        let y: f32 = if falling { 18.0 + r2 * 150.0 } else { floor_y - rad }
+        let vx: f32 = if falling { (r3 - 0.5) * 120.0 } else { 0.0 }
+        let vy: f32 = if falling { 30.0 + r4 * 140.0 } else { 0.0 }
+        out.push(FinaleDrop { x, y, vx, vy, r: rad, tone })
+    }
+    out
+}
+priv fn finale_to_world(s: FinaleState, pe: web.PointerEvent) -> (f32, f32) {
+    let w: f32 = if pe.width > 0.0 { pe.width.to_f32() } else if s.w > 1.0 { s.w } else { 640.0 }
+    let h: f32 = if pe.height > 0.0 { pe.height.to_f32() } else if s.h > 1.0 { s.h } else { 260.0 }
+    let x: f32 = (pe.x.to_f32() / w) * 640.0
+    let y: f32 = (pe.y.to_f32() / h) * 260.0
+    let cx: f32 = if x < 0.0 { 0.0 } else if x > 640.0 { 640.0 } else { x }
+    let cy: f32 = if y < 0.0 { 0.0 } else if y > 260.0 { 260.0 } else { y }
+    (cx, cy)
+}
+priv fn finale_kick(mut s: FinaleState, wx: f32, wy: f32, radius: f32, strength: f32) {
+    let n: u64 = s.drops.len()
+    for i in 0..n {
+        let dx: f32 = s.drops[i].x - wx
+        let dy: f32 = s.drops[i].y - wy
+        let dist: f32 = std.f32.sqrt(dx * dx + dy * dy)
+        if dist < radius {
+            let fall: f32 = 1.0 - dist / radius
+            let d0: f32 = if dist < 4.0 { 4.0 } else { dist }
+            let push: f32 = (fall * strength) / d0
+            s.drops[i].vx = s.drops[i].vx + dx * push
+            s.drops[i].vy = s.drops[i].vy + dy * push - fall * strength * 0.72
+        }
+    }
+}
+priv fn finale_add_ripple(mut s: FinaleState, x: f32, y: f32, max_r: f32, strength: f32) {
+    if s.ripples.len() >= 10u64 { s.ripples.drop_front(1u64) }
+    let r0: f32 = if s.reduced { max_r * 0.35 } else { 5.0 }
+    let age: f32 = if s.reduced { 0.26 } else { 0.0 }
+    s.ripples.push(FinaleRipple { x, y, r0, r1: max_r, age, ttl: 0.95, strength })
+}
+priv fn finale_audio(s: FinaleState, strength: f32, rate: f32, mut cmds: web.Cmds<FinaleMsg>) {
+    let a = web.AudioBuf.new(); a.unlock(); a.set_muted(s.muted)
+    a.play(100u32, 100u32, 0.38 + strength * 0.25, rate, 0.0, false, 0.0)
+    let ab = a.to_vec(); cmds.audio_bytes(ab.view_of())
+}
+priv fn finale_request_raf(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
+    if s.animating && s.visible && !s.hidden && !s.reduced && !s.raf_on { s.raf_on = true; cmds.raf(10u32) }
+}
+priv fn finale_pointer_ring(mut s: FinaleState, wx: f32, wy: f32, strength: f32, mut cmds: web.Cmds<FinaleMsg>) {
+    let push: f32 = if s.dragging { 150.0 } else { 95.0 }
+    finale_kick(mut s, wx, wy, 112.0, push * strength)
+    finale_add_ripple(mut s, wx, wy, 128.0, strength)
+    finale_add_ripple(mut s, wx, wy, 84.0, strength * 0.6)
+    if !s.reduced { s.animating = true }
+    finale_audio(s, strength, 0.9 + strength * 0.2, mut cmds)
+    finale_paint(mut s, mut cmds)
+    finale_request_raf(mut s, mut cmds)
+}
+priv fn finale_center_splash(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
+    finale_kick(mut s, 320.0, 130.0, 760.0, 320.0)
+    finale_add_ripple(mut s, 320.0, 130.0, 170.0, 1.0)
+    finale_add_ripple(mut s, 320.0, 130.0, 120.0, 0.72)
+    finale_add_ripple(mut s, 320.0, 130.0, 78.0, 0.45)
+    if !s.reduced { s.animating = true }
+    finale_audio(s, 1.0, 0.82, mut cmds)
+    finale_paint(mut s, mut cmds)
+    finale_request_raf(mut s, mut cmds)
+}
+priv fn finale_clear(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
+    s.drops = finale_make_drops(false)
+    s.ripples.clear()
+    s.dragging = false; s.ripple_cd = 0.0; s.animating = false
+    finale_paint(mut s, mut cmds)
+}
+priv fn finale_step(mut s: FinaleState, dt: f32) {
+    let active: bool = false
+    let nr: u64 = s.ripples.len()
+    if nr > 0u64 {
+        let kept: Vec<FinaleRipple> = Vec.with_capacity<FinaleRipple>(nr)
+        for i in 0..nr {
+            let rp = s.ripples[i]; let age: f32 = rp.age + dt
+            if age < rp.ttl { active = true; kept.push(FinaleRipple { x: rp.x, y: rp.y, r0: rp.r0, r1: rp.r1, age, ttl: rp.ttl, strength: rp.strength }) }
+        }
+        s.ripples = move kept
+    }
+    let floor_y: f32 = finale_floor_y(); let drag: f32 = std.f32.exp(0.0 - 0.5 * dt); let n: u64 = s.drops.len()
+    for i in 0..n {
+        let d = s.drops[i]; let r: f32 = d.r; let floor_at: f32 = floor_y - r
+        let vx: f32 = d.vx * drag; let vy: f32 = d.vy + 760.0 * dt
+        let x: f32 = d.x + vx * dt; let y: f32 = d.y + vy * dt
+        let hit_l: bool = x < r + 6.0; let hit_r: bool = x > 634.0 - r
+        let x2: f32 = if hit_l { r + 6.0 } else if hit_r { 634.0 - r } else { x }
+        let vx2: f32 = if hit_l && vx < 0.0 { 0.0 - vx * 0.5 } else if hit_r && vx > 0.0 { 0.0 - vx * 0.5 } else { vx }
+        let on_floor: bool = y > floor_at; let y2: f32 = if on_floor { floor_at } else { y }
+        let vy_b: f32 = if on_floor { 0.0 - vy * 0.48 } else { vy }
+        let vy2: f32 = if on_floor && vy > 0.0 { if vy_b > -26.0 { 0.0 } else { vy_b } } else if on_floor { 0.0 } else { vy }
+        let vx3: f32 = if on_floor { vx2 * 0.84 } else { vx2 }
+        let settled: bool = y2 > floor_at - 0.05 && std.f32.abs(vy2) < 4.0 && std.f32.abs(vx3) < 3.0
+        s.drops[i] = FinaleDrop { x: x2, y: if settled { floor_at } else { y2 }, vx: if settled { 0.0 } else { vx3 }, vy: vy2, r, tone: d.tone }
+        if !settled { active = true }
+    }
+    s.animating = active
+}
+priv fn finale_gl_slot(s: FinaleState, slot: u64) -> (f32, f32, f32, f32) {
+    let n: u64 = s.ripples.len()
+    if n == 0u64 || slot >= n { return (0.0, 0.0, 0.0, 0.0) }
+    let rp = s.ripples[n - 1u64 - slot]
+    let u: f32 = rp.age / rp.ttl
+    let uu: f32 = if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
+    let ease: f32 = 1.0 - (1.0 - uu) * (1.0 - uu)
+    let rr: f32 = rp.r0 + (rp.r1 - rp.r0) * ease
+    let a: f32 = (1.0 - uu) * (1.0 - uu) * rp.strength
+    (rp.x / 640.0, 1.0 - rp.y / 260.0, rr / 260.0, a)
+}
+priv fn finale_paint(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
+    let c = web.Canvas2d.new()
+    let w: f32 = if s.w < 100.0 { 100.0 } else { s.w }; let h: f32 = if s.h < 80.0 { 80.0 } else { s.h }
+    c.size(w, h, s.dpr)
+    let tau: f32 = 2.0 * std.f32.PI; let sx: f32 = w / 640.0; let sy: f32 = h / 260.0
+    let sc_raw: f32 = std.f32.min(sx, sy); let sc: f32 = if sc_raw < 0.05 { 0.05 } else { sc_raw }
+    c.fill_rgba(11u8, 9u8, 9u8, 1.0); c.fill_rect(0.0, 0.0, w, h); c.line_cap(1u8); c.line_join(1u8)
+    let fy: f32 = finale_floor_y() * sy
+    c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.line_width(1.0); c.begin_path(); c.move_to(0.0, fy); c.line_to(w, fy); c.stroke()
+    for i in 0..s.ripples.len() {
+        let rp = s.ripples[i]; let u: f32 = rp.age / rp.ttl
+        let uu: f32 = if u < 0.0 { 0.0 } else if u > 1.0 { 1.0 } else { u }
+        let ease: f32 = 1.0 - (1.0 - uu) * (1.0 - uu)
+        let rr: f32 = (rp.r0 + (rp.r1 - rp.r0) * ease) * sc; let a: f32 = (1.0 - uu) * (1.0 - uu) * rp.strength
+        let rx: f32 = rp.x * sx; let ry: f32 = rp.y * sy
+        if a > 0.01 {
+            c.stroke_rgba(224u8, 30u8, 50u8, a * 0.92); c.line_width(2.4 - uu * 1.4); c.begin_path(); c.arc(rx, ry, rr, 0.0, tau, false); c.stroke()
+            c.stroke_rgba(255u8, 66u8, 84u8, a * 0.5); c.line_width(1.0); c.begin_path(); c.arc(rx, ry, rr * 0.7, 0.0, tau, false); c.stroke()
+        }
+    }
+    for i in 0..s.drops.len() {
+        let d = s.drops[i]; let px: f32 = d.x * sx; let py: f32 = d.y * sy; let rr: f32 = d.r * sc
+        if std.f32.abs(d.vx) + std.f32.abs(d.vy) > 60.0 {
+            c.stroke_rgba(224u8, 30u8, 50u8, 0.32); c.line_width(rr * 0.9)
+            c.begin_path(); c.move_to(px - d.vx * sx * 0.02, py - d.vy * sy * 0.02); c.line_to(px, py); c.stroke()
+        }
+        if d.tone <= 1u8 { c.fill_rgba(224u8, 30u8, 50u8, 0.13) } else { c.fill_rgba(243u8, 239u8, 230u8, 0.08) }
+        c.begin_path(); c.arc(px, py, rr * 1.7, 0.0, tau, false); c.fill()
+        if d.tone == 0u8 { c.fill_rgba(224u8, 30u8, 50u8, 0.95) } else if d.tone == 1u8 { c.fill_rgba(255u8, 66u8, 84u8, 0.98) } else { c.fill_rgba(243u8, 239u8, 230u8, 0.9) }
+        c.begin_path(); c.arc(px, py, rr, 0.0, tau, false); c.fill()
+        if rr > 3.0 { c.fill_rgba(243u8, 239u8, 230u8, 0.42); c.begin_path(); c.arc(px - rr * 0.3, py - rr * 0.32, rr * 0.28, 0.0, tau, false); c.fill() }
+    }
+    let cb = c.to_vec(); cmds.canvas2d_bytes("#cv-finale", cb.view_of())
+    if !s.gl_lost {
+        let g = web.GpuBuf.new(); g.resize(w, h, s.dpr)
+        if !s.gl_ready { g.create_frag_program(1u32, finale_glsl()); s.gl_ready = true }
+        g.use_program(1u32); g.set_blend(web.GPU_BLEND_ADD); g.clear_color(0.0, 0.0, 0.0, 0.0)
+        let (a0, a1, a2, a3) = finale_gl_slot(s, 0u64); g.uniform_4f("u_s0", a0, a1, a2, a3)
+        let (b0, b1, b2, b3) = finale_gl_slot(s, 1u64); g.uniform_4f("u_s1", b0, b1, b2, b3)
+        let (c0, c1, c2, c3) = finale_gl_slot(s, 2u64); g.uniform_4f("u_s2", c0, c1, c2, c3)
+        g.uniform_1f("u_time", s.time); g.uniform_2f("u_res", w, h); g.draw_fullscreen()
+        let gb = g.to_vec(); cmds.gpu_bytes("#cv-finale-gl", gb.view_of())
+    }
+}
+
+priv fn finale_glsl() -> str {
+    """
+        #version 300 es
+        precision highp float;
+        uniform vec4 u_s0; uniform vec4 u_s1; uniform vec4 u_s2; uniform float u_time; uniform vec2 u_res;
+        in vec2 v_uv; out vec4 fragColor;
+        vec4 ripple(vec2 p, vec4 s, float aspect) {
+          if (s.w <= 0.001 || s.z <= 0.001) { return vec4(0.0); }
+          vec2 d = vec2((p.x - s.x) * aspect, p.y - s.y);
+          float dist = length(d); float band = max(0.004, s.z * 0.11); float q = (dist - s.z) / band; float ring = exp(-q * q);
+          float inner = 1.0 - smoothstep(0.0, max(0.001, s.z * 0.4), dist);
+          float wave = 0.68 + 0.32 * sin((dist - s.z) * 42.0 - u_time * 5.0);
+          vec3 col = mix(vec3(0.878, 0.118, 0.196), vec3(1.0, 0.259, 0.329), ring);
+          float k = (ring * wave + inner * 0.10) * s.w; return vec4(col * k, k);
+        }
+        void main() {
+          vec2 p = v_uv; float aspect = u_res.x / max(1.0, u_res.y);
+          vec4 c0 = ripple(p, u_s0, aspect); vec4 c1 = ripple(p, u_s1, aspect); vec4 c2 = ripple(p, u_s2, aspect);
+          vec2 vq = (p - 0.5) * vec2(aspect, 1.0); float vig = (1.0 - smoothstep(0.55, 1.1, length(vq))) * 0.025;
+          vec3 col = c0.rgb + c1.rgb + c2.rgb + vec3(0.878, 0.118, 0.196) * vig;
+          float alpha = max(c0.a, max(c1.a, c2.a)) + vig * 1.5;
+          fragColor = vec4(col, clamp(alpha, 0.0, 1.0));
+        }
+        """
+}
