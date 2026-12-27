@@ -4,7 +4,7 @@
 // 3. todo.wasm: 0 imports, SPA mount, input payload, submit add, toggle, keyed delete preserves DOM identity, filter
 // 4. Tier 1 ClientOps: tabs, platform detection, copy, theme toggle, toggle-hidden
 // 5. Built landing site (target/landing-dist): Tier 0/1/2 script invariants, hashed asset links, sitemap/robots/manifest
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { gzipSync, brotliCompressSync, constants } from "node:zlib";
@@ -228,6 +228,31 @@ if (existsSync(dist)) {
   for (const [k, url] of Object.entries(manifest.assets)) {
     const rel = url.replace(/^\/+/, "");
     assert(existsSync(join(dist, rel)), `missing asset ${k} -> ${rel}`);
+  }
+
+  // Regression check (anomalyco/blood-web#3): emitted files must respect umask read bits (not 0600).
+  if (process.platform !== "win32") {
+    const u = process.umask(0o022);
+    process.umask(u);
+    const wantRead = 0o044 & ~u;
+    if (wantRead !== 0) {
+      const checkModes = (dir) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          if (entry.isDirectory()) {
+            checkModes(full);
+          } else if (entry.isFile()) {
+            const st = statSync(full);
+            const mode = st.mode & 0o777;
+            assert(
+              (st.mode & wantRead) === wantRead,
+              `${full} has mode 0${mode.toString(8).padStart(3, "0")} (expected read bits 0${wantRead.toString(8).padStart(3, "0")} under umask 0${u.toString(8).padStart(3, "0")})`,
+            );
+          }
+        }
+      };
+      checkModes(dist);
+    }
   }
   console.log("PASS landing-dist invariants (Tier 0/1/2, hashed assets, sitemap, headers)");
 }

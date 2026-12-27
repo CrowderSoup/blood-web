@@ -37,7 +37,7 @@ Example multi-page build (`examples/landing` → `target/landing-dist`):
   - `doc.blood` — full HTML5 `Document` & SEO `Head` (OG, Twitter, JSON-LD, font preloads, favicons, import maps, View Transitions, no-FOUC theme init, automatic Tier 0/1/2 script emission)
   - `route.blood` — `Router` (static > `:param` > `*wildcard`, `base_path`), `join_base`, percent encode/decode, `form_parse`/`form_encode`, default-deny `check_csrf`
   - `stream.blood` — out-of-order streaming SSR (`stream_chunk`), `LiveSession<State, Msg>`, SSE frames (`sse_bwop`, `sse_resync`, `sse_keepalive`), BLAKE3 `content_hash`/`etag`, `mime_type`, `cloudflare_headers`
-- `pkg/web_build/` (`caps: [.Fs, .Stdio]`) — pure Blood SSG (`Site`): BLAKE3 content-hashed assets, recursive `public/` copy, conditional `blood-dom.<hash>.js` emission, `sitemap.xml`, `robots.txt`, `_headers`, `build-manifest.json`, and per-route `BuildReport` (tested in-memory with `std.sys.MemFs`).
+- `pkg/web_build/` (`caps: [.Fs, .Stdio]`) — pure Blood SSG (`Site`, plus `Site.for_subpath` for subfolders of an existing site): emits static build artifacts only (no deploy config) — BLAKE3 content-hashed assets, recursive `public/` copy, conditional `blood-dom.<hash>.js` emission, `sitemap.xml`, `robots.txt`, `_headers`, `build-manifest.json` (or `manifest_path` outside `out_dir`), and per-route `BuildReport` (tested in-memory with `std.sys.MemFs`).
 - `js/` — `blood-dom.js` (and `blood-dom.min.js`), `test.mjs` (headless E2E + size report), `serve.mjs` (local preview server).
 - `examples/` — `counter/` (Spike #1), `todo/` (Spike #2: one app across `service` load, SSG, no-JS form POST, streaming `Cell`, Live SSE, and WASM), `landing/` (Hex-style multi-page site).
 
@@ -54,7 +54,7 @@ mkdir -p target
 blood build counter.root -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 blood build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
 
-# Build example landing site -> target/landing-dist/
+# Build example landing site -> target/landing-dist/ (or pass an optional output dir)
 blood build landing.main -o target/landing-build
 ./target/landing-build
 

@@ -7,6 +7,7 @@ Package {
         Dep { name: "web", caps: [] }
         Dep { name: "web_build", caps: [.Fs, .Stdio] }
     ]
-    caps: [.Fs, .Stdio]
+    // .Env is needed for std.os.args() (optional output directory argument).
+    caps: [.Fs, .Stdio, .Env]
     test_caps: []
 }

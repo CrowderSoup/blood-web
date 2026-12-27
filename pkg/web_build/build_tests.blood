@@ -305,13 +305,90 @@ test "Site.build writes to real host paths with spaces and keeps manifest paths 
         let raw_path = std.path.join_in(flavor, std.path.join_in(flavor, out_base, ".well-known"), "info.txt")
         assert std.sys.Fs.read_text(raw_path)? == "ok"
 
-        let man_text = std.sys.Fs.read_text(std.path.join_in(flavor, out_base, "build-manifest.json"))?
+        let man_path = std.path.join_in(flavor, out_base, "build-manifest.json")
+        let man_text = std.sys.Fs.read_text(man_path)?
         let man_bytes = std.bytes.of_str(man_text)
         let cur = std.json.Cursor.new(man_bytes)
         let assets_cur = cur.field("assets")?
         let mapped = assets_cur.field("css\\styles.css")?.as_str()?
         assert mapped == css_url
         assert man_text.contains("\"file\":\"docs/start/index.html\"")
+        assert rep.warnings.is_empty()
 
+        // On POSIX (e.g. umask 022 -> 0644, umask 002 -> 0664), generated and copied files must
+        // not be created as 0600 (384) and must keep 0644 (420) read/write bits.
+        if flavor is .Posix {
+            let css_rel = css_url[1u64..css_url.len()].clone()
+            let css_path = std.path.join_in(flavor, out_base, css_rel)
+            let checked: [str; 8] = [
+                page_path,
+                copied_path,
+                raw_path,
+                css_path,
+                std.path.join_in(flavor, out_base, "sitemap.xml"),
+                std.path.join_in(flavor, out_base, "robots.txt"),
+                std.path.join_in(flavor, out_base, "_headers"),
+                man_path,
+            ]
+            for i in 0..checked.len() {
+                let st = std.sys.Fs.stat(checked[i])?
+                let perm = st.mode & 511u16
+                assert perm != 384u16
+                assert (perm & 420u16) == 420u16
+            }
+        }
+    }
+}
+
+test "Site.for_subpath, manifest_path, and base_path warnings" {
+    provide { std.sys.MemFs } {
+        // 1. Site.for_subpath skips root-only files and emits no warnings.
+        let sub = web_build.Site.for_subpath("public/news", "/news")
+        let v1 = web.View.new<web.NoMsg>()
+        v1.h1 { v => v.text("News") }
+        sub.add_page("/", web.Document.from_view(web.Head.new("News"), v1))
+        let rep1 = sub.build()?
+        assert rep1.warnings.is_empty()
+        assert std.sys.Fs.exists("public/news/index.html")?
+        assert !std.sys.Fs.exists("public/news/robots.txt")?
+        assert !std.sys.Fs.exists("public/news/_headers")?
+        assert !std.sys.Fs.exists("public/news/build-manifest.json")?
+        assert !rep1.format_table().contains("warn:")
+
+        // 2. Explicit manifest_path writes outside out_dir without warning.
+        let sub2 = web_build.Site.for_subpath("public/blog", "/blog")
+        sub2.emit_manifest = true
+        sub2.manifest_path = "target/meta/blog-manifest.json"
+        let v2 = web.View.new<web.NoMsg>()
+        v2.p { v => v.text("Post") }
+        sub2.add_page("/", web.Document.from_view(web.Head.new("Blog"), v2))
+        let rep2 = sub2.build()?
+        assert rep2.warnings.is_empty()
+        assert !std.sys.Fs.exists("public/blog/build-manifest.json")?
+        let man = std.sys.Fs.read_text("target/meta/blog-manifest.json")?
+        assert man.contains("\"base_path\": \"/blog\"")
+
+        // 3. Site.new with non-root base_path warns about root-only files written inside out_dir.
+        let s3 = web_build.Site.new("dist-sub")
+        s3.base_path = "/hex"
+        let v3 = web.View.new<web.NoMsg>()
+        s3.add_page("/", web.Document.from_view(web.Head.new("Hex"), v3))
+        let rep3 = s3.build()?
+        assert rep3.warnings.len() == 1u64
+        let w = rep3.warnings[0u64]
+        assert w.contains("robots.txt")
+        assert w.contains("_headers")
+        assert w.contains("build-manifest.json")
+        assert w.contains("Site.for_subpath")
+        assert w.contains("manifest_path")
+        assert rep3.format_table().contains("  warn: ")
+
+        // 4. base_path = "/" does not warn.
+        let s4 = web_build.Site.new("dist-root")
+        s4.base_path = "/"
+        let v4 = web.View.new<web.NoMsg>()
+        s4.add_page("/", web.Document.from_view(web.Head.new("Root"), v4))
+        let rep4 = s4.build()?
+        assert rep4.warnings.is_empty()
     }
 }

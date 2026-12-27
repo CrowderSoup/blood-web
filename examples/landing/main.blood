@@ -1,4 +1,4 @@
-/// Builds the example `blood-web` landing page into `target/landing-dist/`.
+/// Builds the example `blood-web` landing page into `target/landing-dist/` (or the first CLI arg).
 /// Demonstrates all three tiers in one static build:
 ///   /         -> Tier 1 (platform tabs, copy button, theme toggle; 0 KB WASM)
 ///   /demo     -> Tier 2 (lazy counter.wasm on interact + todo.wasm on visible)
@@ -274,8 +274,28 @@ priv fn not_found_page(css_url: str) -> web.Document {
     d
 }
 
-priv fn run_build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let site = web_build.Site.new("target/landing-dist")
+priv fn require_file(path: str, hint: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        return true
+    }
+    std.sys.Stdio.eprintln("landing build failed: missing required file '$path'")
+    std.sys.Stdio.eprintln("  hint: $hint")
+    false
+}
+
+priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0].clone() } else { "target/landing-dist" }
+
+    let has_css = require_file("examples/landing/styles.css", "run from the repository root")?
+    let has_js = require_file("js/blood-dom.min.js", "bun build js/blood-dom.js --minify --outfile js/blood-dom.min.js")?
+    let has_counter = require_file("target/counter.wasm", "blood build counter.root -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z")?
+    let has_todo = require_file("target/todo.wasm", "blood build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z")?
+    if !has_css || !has_js || !has_counter || !has_todo {
+        return false
+    }
+
+    let site = web_build.Site.new(out_dir)
     site.origin = "https://anoma.ly"
     site.public_dir = "examples/landing/public"
     site.runtime_file = "js/blood-dom.min.js"
@@ -294,14 +314,14 @@ priv fn run_build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.Io
 
     let rep = site.build()?
     std.sys.Stdio.write_out(rep.format_table())?
-    ()
+    true
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let ok = try { run_build()?; true } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("landing build failed: io error")
+        let ok = try { run_build()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("landing build failed: $e")
                 false
             }
         }

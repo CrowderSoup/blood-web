@@ -56,6 +56,28 @@ priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErro
 - `_headers` (Cloudflare immutable caching on `/assets/*`, `application/wasm`, `nosniff`, `X-Frame-Options: DENY`)
 - `build-manifest.json` (per-route tier, HTML bytes, JS bytes, island count, and asset URL map)
 
+### Building into a subfolder of an existing site
+
+Use `Site.new` + `site.base_path` only when `out_dir` **is** the Worker/site root (otherwise `BuildReport` prints a warning about root-only files). When outputting into a subfolder of an existing site (for example `../site/dist/hex` served at `/hex`), use `Site.for_subpath(out_dir, base_path)` instead — it disables `emit_robots`, `emit_cf_headers`, and `emit_manifest` so you do not emit root-only files or expose a manifest inside the subfolder:
+
+```blood
+let site = web_build.Site.for_subpath("../site/dist/hex", "/hex")
+site.origin = "https://anoma.ly"
+// Optional: write build-manifest.json outside out_dir so it isn't served publicly.
+site.emit_manifest = true
+site.manifest_path = "target/build-manifest.json"
+```
+
+### Reading CLI arguments or environment variables (`.Env` cap)
+
+If your build binary calls `std.os.args()` or reads `std.sys.Env` under `provide { std.sys.Host }` (for example, to accept an output directory argument), add `.Env` to `caps` in `package.blood` and `std.sys.Env` to the function's `needs` set:
+
+```blood
+caps: [.Fs, .Stdio, .Env]
+```
+
+In Blood, `std.os.args()` returns only the arguments after the program name (`args[0]` is the first user argument, not `argv[0]`). See `examples/landing/package.blood` and `examples/landing/main.blood` for a complete example.
+
 ## 3. Mapping common React/Vite pieces
 
 - **Hex-style OS download tabs (`Download.tsx`):** `v.client_platform_tabs("os")` on the wrapper, `v.client_tab("os", "mac" | "linux" | "windows", selected)` on each button (includes `role="tab"`, `aria-selected`, `tabindex`, and Left/Right arrow-key navigation), and `v.client_tab_panel("os", id, selected)` on each panel.
@@ -74,7 +96,9 @@ priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErro
 
 ## 4. Deploying to Cloudflare
 
-Point `wrangler.jsonc` at the generated `dist/` directory (same as existing static sites):
+`blood-web` only emits static build artifacts (`dist/`), not deploy config. Point whatever deploy tool your repo uses — Thermite, `cloudflare.config.ts`, Pulumi, or Wrangler — at `dist/`.
+
+For example, with `wrangler.jsonc` (one option, not a requirement):
 
 ```jsonc
 {
