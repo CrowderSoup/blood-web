@@ -562,6 +562,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           const dt = lastRafTs === null ? 0 : now - lastRafTs;
           lastRafTs = now;
           notify(HOST_RAF, reqId, `${num(now)},${num(dt)},${num(win?.devicePixelRatio || 1)},${num(win?.innerWidth)},${num(win?.innerHeight)},${num(win?.scrollY)}`);
+          if (rafIds.size === 0) lastRafTs = null;
         });
         return;
       }
@@ -654,7 +655,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
             if (closed) return;
             const en = entries[entries.length - 1];
             notify(HOST_VISIBLE, reqId, `${en?.isIntersecting ? 1 : 0},${num(en?.intersectionRatio)}`);
-          });
+          }, { threshold: [0, 0.25, 0.4, 0.5, 0.75, 1] });
           io.observe(el);
           observers.add(io);
         } else {

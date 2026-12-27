@@ -114,10 +114,15 @@ function loadPcm(id, sampleRate, channels, sampleCount, dataOff, bytes, opsEnd, 
   } catch {
     return;
   }
-  for (let c0 = 0; c0 < ch; c0++) {
-    const dst = buf.getChannelData(c0);
-    for (let f = 0; f < frames; f++) {
-      dst[f] = dv.getFloat32(base + (f * ch + c0) * 4, true);
+  const absBase = bytes.byteOffset + base;
+  if (ch === 1 && (absBase & 3) === 0) {
+    buf.getChannelData(0).set(new Float32Array(bytes.buffer, absBase, frames));
+  } else {
+    for (let c0 = 0; c0 < ch; c0++) {
+      const dst = buf.getChannelData(c0);
+      for (let f = 0; f < frames; f++) {
+        dst[f] = dv.getFloat32(base + (f * ch + c0) * 4, true);
+      }
     }
   }
   buffers.set(id, buf);
@@ -345,8 +350,7 @@ function startWorklet(workletUrl, wasmUrl, trackId, variantId, phaseId, gain, on
   (async () => {
     try {
       if (typeof c.audioWorklet?.addModule !== "function") throw new Error("AudioWorklet unavailable");
-      await addWorkletModule(c, workletUrl);
-      const wasmModule = await loadWorkletWasm(wasmUrl);
+      const [, wasmModule] = await Promise.all([addWorkletModule(c, workletUrl), loadWorkletWasm(wasmUrl)]);
       if (token !== workletToken) return;
       const node = new AudioWorkletNode(c, "blood-wasm-seq", {
         numberOfInputs: 0,
