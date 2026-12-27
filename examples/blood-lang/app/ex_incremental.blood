@@ -1,27 +1,20 @@
-/// Incremental compilation exhibit: 9-node DAG with BFS wave pulses (BWC2).
+/// Incremental compilation exhibit: 9-node online-order DAG with halftone comet pulses (BWC2).
 namespace bl_app
 
+@derive(Copy)
 pub struct IncrState {
-    pub w: f32
-    pub h: f32
-    pub dpr: f32
-    pub mode: u32
-    pub sel: u32
-    pub time: f32
-    pub wave_t: f32
-    pub muted: bool
-    pub visible: bool
-    pub hidden: bool
-    pub reduced: bool
-    pub animating: bool
-    pub raf_on: bool
+    pub w: f32, pub h: f32, pub dpr: f32,
+    pub mode: u32, pub sel: u32, pub narrow: bool,
+    pub visible: bool, pub hidden: bool, pub reduced: bool, pub muted: bool,
+    pub animating: bool, pub raf_on: bool, pub wave_t: f32,
+    pub track_w: f32, pub track_h: f32, pub track_dpr: f32, pub track_narrow: bool, pub track_ready: bool,
+    pub overlay_key: u32, pub overlay_w: f32, pub overlay_h: f32, pub overlay_dpr: f32, pub overlay_narrow: bool,
 }
 
 @derive(Copy, Eq, Show)
 pub enum IncrMsg {
     Mode(u32),
     Pick(u32),
-    Tap,
     Key,
 }
 
@@ -30,11 +23,13 @@ pub fn incr_new(init: str) -> IncrState {
     let sig: bool = raw == "sig" || raw == "signature edit" || raw == "signature"
     let mode: u32 = if sig { 1u32 } else { 0u32 }
     let n: u64 = if sig { 1u64 } else { std.num.parse_u64(raw) ?? 1u64 }
-    let sel: u32 = if n > 8u64 { 8u32 } else { n.to_u32() }
+    let sel: u32 = if n > 5u64 { 5u32 } else { n.to_u32() }
     IncrState {
-        w: 640.0, h: 260.0, dpr: 1.0, mode: mode, sel: sel, time: 0.0, wave_t: 0.0,
-        muted: true, visible: true, hidden: false, reduced: false,
-        animating: true, raf_on: false,
+        w: 880.0, h: 232.0, dpr: 2.0, mode: mode, sel: sel, narrow: false,
+        visible: true, hidden: false, reduced: false, muted: true,
+        animating: false, raf_on: false, wave_t: 999.0,
+        track_w: 0.0, track_h: 0.0, track_dpr: 0.0, track_narrow: false, track_ready: false,
+        overlay_key: 99u32, overlay_w: 0.0, overlay_h: 0.0, overlay_dpr: 0.0, overlay_narrow: false,
     }
 }
 
@@ -42,11 +37,10 @@ pub fn incr_init(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
     cmds.observe_resize(1u32, "#cv-incr")
     cmds.observe_visible(2u32, "")
     cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
+    cmds.match_media(5u32, "(max-width: 640px)")
     cmds.subscribe(4u32, "visibility")
-    let a = web.AudioBuf.new(); a.set_muted(s.muted)
-    let pcm = web.synth_click(760.0, 0.45); a.load_pcm_f32(80u32, 48000u32, 1u16, pcm)
-    let ab = a.to_vec(); cmds.audio_bytes(ab.view_of())
-    incr_paint(s, mut cmds); incr_wake(mut s, mut cmds)
+    incr_paint(mut s, mut cmds)
+    incr_wake(mut s, mut cmds)
 }
 
 pub fn incr_on(mut s: IncrState, move msg: IncrMsg, ev: web.Event, mut cmds: web.Cmds<IncrMsg>) -> bool {
@@ -54,148 +48,426 @@ pub fn incr_on(mut s: IncrState, move msg: IncrMsg, ev: web.Event, mut cmds: web
     match msg {
         .Mode(next) => {
             let target: u32 = if next == 1u32 { 1u32 } else { 0u32 }
-            changed = target != s.mode; s.mode = target; incr_restart(mut s, mut cmds)
+            changed = target != s.mode
+            s.mode = target
+            incr_restart(mut s, mut cmds)
         }
         .Pick(next) => {
-            let target: u32 = if next > 8u32 { 8u32 } else { next }
-            changed = target != s.sel; s.sel = target; incr_restart(mut s, mut cmds)
-        }
-        .Tap => {
-            let hit: u32 = incr_pick(s, web.PointerEvent.parse(ev.value))
-            if hit < 9u32 { changed = hit != s.sel; s.sel = hit; cmds.focus_sel("#cv-incr"); incr_restart(mut s, mut cmds) }
+            let target: u32 = if next > 5u32 { 5u32 } else { next }
+            changed = target != s.sel
+            s.sel = target
+            incr_restart(mut s, mut cmds)
         }
         .Key => {
-            let ke = web.KeyEvent.parse(ev.value); let cur: i32 = s.sel.to_i32()
-            let next: i32 = if ke.key == "ArrowRight" || ke.key == "ArrowDown" { (cur + 1i32) % 9i32 } else if ke.key == "ArrowLeft" || ke.key == "ArrowUp" { (cur + 8i32) % 9i32 } else if ke.key == "Home" { 0i32 } else if ke.key == "End" { 8i32 } else { -1i32 }
-            if next >= 0i32 { cmds.prevent_default(); cmds.stop_propagation(); let target: u32 = next.to_u32(); changed = target != s.sel; s.sel = target; incr_restart(mut s, mut cmds) }
+            let ke = web.KeyEvent.parse(ev.value)
+            let cur: i32 = s.sel.to_i32()
+            let next: i32 = if ke.key == "ArrowRight" || ke.key == "ArrowDown" { (cur + 1i32) % 6i32 }
+                else if ke.key == "ArrowLeft" || ke.key == "ArrowUp" { (cur + 5i32) % 6i32 }
+                else if ke.key == "Home" { 0i32 }
+                else if ke.key == "End" { 5i32 }
+                else { -1i32 }
+            if next >= 0i32 {
+                cmds.prevent_default()
+                cmds.stop_propagation()
+                let target: u32 = next.to_u32()
+                changed = target != s.sel
+                s.sel = target
+                incr_restart(mut s, mut cmds)
+            }
         }
     }
     changed
 }
 
-pub fn incr_notify(mut s: IncrState, kind: u32, _req_id: u32, payload: str, mut cmds: web.Cmds<IncrMsg>) -> bool {
+pub fn incr_notify(mut s: IncrState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<IncrMsg>) -> bool {
     if kind == web.HOST_RESIZE.to_u32() {
         let r = web.ResizeEvent.parse(payload)
-        s.w = std.f32.max(100.0, r.width.to_f32()); s.h = std.f32.max(80.0, r.height.to_f32()); s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
-        incr_paint(s, mut cmds); return false
+        s.w = std.f32.max(100.0, r.width.to_f32())
+        s.h = std.f32.max(80.0, r.height.to_f32())
+        s.dpr = std.f32.min(3.0, std.f32.max(1.0, r.dpr.to_f32()))
+        incr_paint(mut s, mut cmds)
+        return false
     }
-    if kind == web.HOST_VISIBLE.to_u32() { s.visible = web.VisibleEvent.parse(payload).visible; if s.visible { incr_wake(mut s, mut cmds) }; return false }
-    if kind == web.HOST_MEDIA.to_u32() { s.reduced = payload.trim() == "1"; if s.reduced { s.wave_t = 999.0; s.animating = false }; incr_paint(s, mut cmds); if !s.reduced { incr_wake(mut s, mut cmds) }; return false }
-    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() { s.hidden = payload.trim() == "0"; if !s.hidden { incr_wake(mut s, mut cmds) }; return false }
+    if kind == web.HOST_VISIBLE.to_u32() {
+        let ve = web.VisibleEvent.parse(payload)
+        s.visible = ve.visible
+        if s.visible { incr_paint(mut s, mut cmds); incr_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_MEDIA.to_u32() {
+        let on = payload.trim() == "1"
+        if req_id == 5u32 {
+            if on != s.narrow {
+                s.narrow = on
+                incr_paint(mut s, mut cmds)
+                return true
+            }
+            return false
+        }
+        s.reduced = on
+        if s.reduced { s.wave_t = 999.0; s.animating = false }
+        incr_paint(mut s, mut cmds)
+        if !s.reduced { incr_wake(mut s, mut cmds) }
+        return false
+    }
+    if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
+        s.hidden = payload.trim() == "0"
+        if !s.hidden { incr_wake(mut s, mut cmds) }
+        return false
+    }
     if kind == web.HOST_CUSTOM.to_u32() {
         let bm = web.BroadcastMsg.parse(payload)
-        if bm.topic == "mute" { s.muted = bm.data == "1"; let a = web.AudioBuf.new(); a.set_muted(s.muted); let ab = a.to_vec(); cmds.audio_bytes(ab.view_of()) }
+        if bm.topic == "mute" { s.muted = bm.data == "1" }
         return false
     }
     if kind == web.HOST_RAF.to_u32() {
         s.raf_on = false
-        let fe = web.FrameEvent.parse(payload)
-        let d64: f64 = if fe.dt_ms < 0.0 { 0.0 } else if fe.dt_ms > 50.0 { 50.0 } else { fe.dt_ms }
-        let dt: f32 = d64.to_f32() / 1000.0
-        if !s.reduced && s.animating { s.time += dt; s.wave_t += dt; let span: f32 = incr_span(s.sel); if s.wave_t >= span { s.wave_t = span; s.animating = false } }
-        incr_paint(s, mut cmds); incr_wake(mut s, mut cmds); return false
+        if s.animating && !s.reduced && s.visible && !s.hidden {
+            let fe = web.FrameEvent.parse(payload)
+            let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
+            s.wave_t += dt
+            if s.wave_t >= 0.95 { s.wave_t = 0.95; s.animating = false }
+        }
+        incr_paint(mut s, mut cmds)
+        incr_wake(mut s, mut cmds)
+        return false
     }
     false
 }
 
 pub fn incr_draw(s: IncrState, mut v: web.View<IncrMsg>) {
-    let k: u32 = incr_kcount(s.sel, s.mode)
-    let cached: u32 = 9u32 - k
-    let name: str = incr_name(s.sel).clone()
-    let mode_label: str = if s.mode == 1u32 { "Signature edit" } else { "Body edit" }
-    let body_active: bool = s.mode == 0u32
-    let sig_active: bool = s.mode == 1u32
-    let snippet: str = incr_diff(s.sel, s.mode)
-    let explain: str = if s.mode == 0u32 { "body edit: only this stage and downstream tests are re-checked; other stages reuse cached results." } else { "signature edit: each downstream stage is re-checked in BFS wave order; untouched stages stay cached." }
-    v.div { v =>
-        v.class("ex")
+    let stat: str = incr_stat_text(s.sel, s.mode)
+    let live_sel: u32 = s.sel
+    let live_mode: u32 = s.mode
+    v.section { v =>
+        v.id("store")
+        v.class("bs-band")
+        v.aria_label("Incremental compilation")
         v.on_keydown(.Key)
         v.div { v =>
-            v.class("ex__bar")
+            v.class("bs-rail")
+            v.h2 { v => v.text("incremental compilation") }
             v.div { v =>
-                v.class("ex__tabs"); v.role("tablist"); v.aria_label("Edit kind")
-                v.button { v => v.type_attr("button"); v.key("incr-tab-body"); v.class(if body_active { "ex__tab is-active" } else { "ex__tab" }); v.role("tab"); v.aria("selected", if body_active { "true" } else { "false" }); v.tabindex(if body_active { "0" } else { "-1" }); v.on_click(.Mode(0u32)); v.text("Body edit") }
-                v.button { v => v.type_attr("button"); v.key("incr-tab-sig"); v.class(if sig_active { "ex__tab is-active" } else { "ex__tab" }); v.role("tab"); v.aria("selected", if sig_active { "true" } else { "false" }); v.tabindex(if sig_active { "0" } else { "-1" }); v.on_click(.Mode(1u32)); v.text("Signature edit") }
-            }
-            for i in 0..9u64 {
-                let active = i == s.sel.to_u64()
-                v.button { v => v.type_attr("button"); v.key("incr-node-$i"); v.class(if active { "ex__btn ex__btn--accent" } else { "ex__btn" }); v.aria("pressed", if active { "true" } else { "false" }); v.on_click(.Pick(i.to_u32())); v.text(incr_name(i.to_u32())) }
+                v.class("ink-pages")
+                incr_scene_page(live_mode == 0u32, "when only the body changes, Blood reuses type checks for callers. affected tests rerun.", mut v)
+                incr_scene_page(live_mode == 1u32, "when the signature changes, Blood rechecks direct callers. affected tests rerun.", mut v)
             }
         }
         v.div { v =>
-            v.class("ex__stage")
-            v.canvas { v => v.id("cv-incr"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260"); v.tabindex("0"); v.on_pointer_down(.Tap); v.aria_label("Incremental compilation DAG. ${mode_label} at ${name}") }
-        }
-        v.div { v =>
-            v.class("ex__grid")
-            v.pre { v => v.class("ex__code"); v.code { v => v.text(snippet) } }
+            v.class("bs-body bs-explain")
             v.div { v =>
-                v.div { v => v.class("ex__row"); v.span { v => v.text("stage") }; v.strong { v => v.text(name) } }
-                v.div { v => v.class("ex__row"); v.span { v => v.text(mode_label) }; v.small { v => v.text(explain) } }
+                v.class("bs-charts-head bs-charts-head-only")
+                v.div { v =>
+                    v.class("bs-chart-tabs")
+                    v.role("tablist")
+                    v.aria_label("Edit kind")
+                    v.button { v =>
+                        v.type_attr("button"); v.role("tab")
+                        v.tabindex(if live_mode == 0u32 { "0" } else { "-1" })
+                        v.aria("selected", if live_mode == 0u32 { "true" } else { "false" })
+                        if live_mode == 0u32 { v.attr("data-current", "") }
+                        v.on_click(.Mode(0u32))
+                        v.text("edit body")
+                    }
+                    v.button { v =>
+                        v.type_attr("button"); v.role("tab")
+                        v.tabindex(if live_mode == 1u32 { "0" } else { "-1" })
+                        v.aria("selected", if live_mode == 1u32 { "true" } else { "false" })
+                        if live_mode == 1u32 { v.attr("data-current", "") }
+                        v.on_click(.Mode(1u32))
+                        v.text("change signature")
+                    }
+                    v.span { v =>
+                        v.class("bs-spot-anchor"); v.aria_hidden(); v.hidden(true)
+                    }
+                }
+            }
+            v.p { v =>
+                v.class("try")
+                v.text("an online order. ")
+                v.span { v => v.class("try-act"); v.text("click a function to edit it.") }
+            }
+            v.div { v =>
+                v.class("ic-stat-box")
+                v.p { v =>
+                    v.class("bs-store-stat ic-stat")
+                    v.aria("live", "polite")
+                    v.span { v =>
+                        v.class("bs-dec bs-dec-left")
+                        v.span { v => v.class("bs-dec-text"); v.text(stat.clone()) }
+                        v.span { v => v.class("bs-dec-live"); v.aria_hidden() }
+                    }
+                }
+                for fi in 0..6u64 {
+                    for mi in 0..2u64 {
+                        let text: str = incr_stat_text(fi.to_u32(), mi.to_u32())
+                        v.p { v =>
+                            v.class("bs-store-stat ic-stat")
+                            v.aria_hidden()
+                            v.text(text.clone())
+                        }
+                    }
+                }
+            }
+            incr_view_stage(s, mut v)
+            incr_view_diff(live_sel, live_mode, mut v)
+        }
+    }
+}
+
+priv fn incr_scene_page(active: bool, text: str, mut v: web.View<IncrMsg>) {
+    v.div { v =>
+        v.class("ink-scene")
+        v.aria("hidden", if active { "false" } else { "true" })
+        v.bool_attr("inert", !active)
+        v.p { v => v.text(text.clone()) }
+    }
+}
+
+priv fn incr_view_stage(s: IncrState, mut v: web.View<IncrMsg>) {
+    let narrow: bool = s.narrow
+    let stat: str = incr_stat_text(s.sel, s.mode)
+    v.div { v =>
+        v.class("ic-stage")
+        if narrow { v.attr("data-narrow", "") }
+        v.canvas { v =>
+            v.id("cv-incr")
+            v.class("ic-canvas")
+            v.width_attr(if narrow { "680" } else { "1760" })
+            v.height_attr(if narrow { "880" } else { "464" })
+            v.aria_hidden()
+        }
+        let vb: str = if narrow { "0 0 340 440" } else { "0 0 880 232" }
+        v.svg(vb) { v =>
+            v.class("ic-svg")
+            v.aria_label(stat.clone())
+            if narrow { v.attr("data-narrow", "") }
+            v.svg_el("g") { v =>
+                v.role("group")
+                v.aria_label("Functions")
+                for i in 0..9u64 {
+                    incr_view_node(s, i.to_u32(), mut v)
+                }
             }
         }
-        v.p { v => v.class("ex__meta"); v.text("re-checked: $k / 9 · cached: $cached / 9") }
     }
 }
 
-priv const incr_EDGE_A: [u32; 10] = [0u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 5u32, 6u32, 7u32]
-priv const incr_EDGE_B: [u32; 10] = [1u32, 2u32, 3u32, 8u32, 4u32, 5u32, 5u32, 6u32, 7u32, 8u32]
-priv const incr_DUR: [f32; 10] = [0.11, 0.11, 0.14, 0.42, 0.10, 0.16, 0.16, 0.15, 0.15, 0.15]
-
-priv fn incr_name(i: u32) -> str { if i == 0u32 { "lex" } else if i == 1u32 { "parse" } else if i == 2u32 { "ast" } else if i == 3u32 { "resolve" } else if i == 4u32 { "check" } else if i == 5u32 { "own" } else if i == 6u32 { "bir" } else if i == 7u32 { "emit" } else { "tests" } }
-
-priv fn incr_pos_x(i: u32) -> f32 { if i == 0u32 { 54.0 } else if i == 1u32 { 128.0 } else if i == 2u32 { 202.0 } else if i == 3u32 { 294.0 } else if i == 4u32 { 294.0 } else if i == 5u32 { 384.0 } else if i == 6u32 { 470.0 } else if i == 7u32 { 470.0 } else { 558.0 } }
-
-priv fn incr_pos_y(i: u32) -> f32 { if i == 3u32 || i == 7u32 { 74.0 } else if i == 4u32 || i == 6u32 { 190.0 } else { 132.0 } }
-
-priv fn incr_pick(s: IncrState, pe: web.PointerEvent) -> u32 {
-    let rw: f32 = if pe.width > 1.0 { pe.width.to_f32() } else if s.w > 1.0 { s.w } else { 640.0 }
-    let rh: f32 = if pe.height > 1.0 { pe.height.to_f32() } else if s.h > 1.0 { s.h } else { 260.0 }
-    let k: f32 = std.f32.min(rw / 640.0, rh / 260.0)
-    if k < 0.01 { return 9u32 }
-    let ox: f32 = (rw - 640.0 * k) * 0.5; let oy: f32 = (rh - 260.0 * k) * 0.5
-    let vx: f32 = (pe.x.to_f32() - ox) / k; let vy: f32 = (pe.y.to_f32() - oy) / k
-    let best: u32 = 9u32; let best_d: f32 = 4000.0
-    for i in 0..9u64 {
-        let n: u32 = i.to_u32()
-        let dx: f32 = vx - incr_pos_x(n); let dy: f32 = vy - incr_pos_y(n)
-        if std.f32.abs(dx) <= 42.0 && std.f32.abs(dy) <= 22.0 {
-            let d: f32 = dx * dx + dy * dy
-            if d < best_d { best_d = d; best = n }
+priv fn incr_view_node(s: IncrState, i: u32, mut v: web.View<IncrMsg>) {
+    let st: u32 = incr_node_state(s.sel, s.mode, i)
+    let isfn: bool = i < 6u32
+    if isfn {
+        let lbl: str = incr_aria_label(i, st)
+        v.svg_el("g") { v =>
+            v.class("ic-node")
+            v.role("button")
+            v.attr("tabindex", if i == s.sel { "0" } else { "-1" })
+            v.attr("aria-pressed", if i == s.sel { "true" } else { "false" })
+            v.aria_label(lbl.clone())
+            v.attr("data-state", incr_state_word(st))
+            v.on_click(.Pick(i))
+            incr_view_node_inner(i, s.narrow, true, mut v)
+        }
+    } else {
+        v.svg_el("g") { v =>
+            v.class("ic-node ic-test")
+            v.attr("data-state", incr_state_word(st))
+            incr_view_node_inner(i, s.narrow, false, mut v)
         }
     }
-    best
 }
 
-priv fn incr_wake(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) { if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on { s.raf_on = true; cmds.raf(10u32) } }
-
-priv fn incr_restart(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
-    if s.reduced { s.wave_t = 999.0; s.animating = false } else { s.wave_t = 0.0; s.animating = true }
-    incr_click(s, mut cmds); incr_paint(s, mut cmds); incr_wake(mut s, mut cmds)
-}
-
-priv fn incr_click(s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
-    let a = web.AudioBuf.new(); a.unlock(); a.set_muted(s.muted)
-    if !s.muted {
-        let rate: f32 = 0.86 + s.sel.to_f32() * 0.035
-        let pan: f32 = (incr_pos_x(s.sel) - 320.0) / 640.0 * 0.7
-        a.play(80u32, 80u32, 0.55, rate, pan, false, 0.0)
+priv fn incr_view_node_inner(i: u32, narrow: bool, isfn: bool, mut v: web.View<IncrMsg>) {
+    let lbl: str = incr_label(i)
+    let len: i32 = lbl.len().to_i32()
+    let xh: i32 = incr_xh(i, narrow)
+    let yh: i32 = incr_yh(i, narrow)
+    let wh: i32 = len * incr_ch_h(narrow)
+    let is_start: bool = i >= 6u32
+    let left: i32 = if is_start { xh } else { xh - wh / 2i32 }
+    let anchor: str = if is_start { "start" } else { "middle" }
+    if isfn {
+        let raw_hw: i32 = wh + 2800i32
+        let min_hw: i32 = incr_min_hw(narrow)
+        let hw: i32 = if raw_hw > min_hw { raw_hw } else { min_hw }
+        v.svg_rect { v =>
+            v.class("ic-hit")
+            v.attr("x", incr_dec(xh - hw / 2i32))
+            v.attr("y", incr_dec(yh - 2400i32))
+            v.attr("width", incr_dec(hw))
+            v.attr("height", "52")
+        }
     }
-    let ab = a.to_vec(); cmds.audio_bytes(ab.view_of())
+    v.svg_rect { v =>
+        v.class("ic-pill")
+        v.attr("x", incr_dec(left - 1000i32))
+        v.attr("y", incr_dec(yh - 1150i32))
+        v.attr("width", incr_dec(wh + 2000i32))
+        v.attr("height", "23")
+        v.attr("rx", "11.5")
+    }
+    v.svg_rect { v =>
+        v.class("ic-stamp")
+        v.attr("x", incr_dec(left - 700i32))
+        v.attr("y", incr_dec(yh - 1250i32))
+        v.attr("width", incr_dec(wh + 1400i32))
+        v.attr("height", "25")
+        v.attr("rx", "1.5")
+    }
+    v.svg_el("text") { v =>
+        v.class("ic-name")
+        v.attr("x", incr_dec(xh))
+        v.attr("y", incr_dec(yh))
+        v.attr("text-anchor", anchor.clone())
+        v.attr("dominant-baseline", "central")
+        v.text(lbl.clone())
+    }
+    let kinds: [str; 3] = ["may", "recheck", "rerun"]
+    let words: [str; 3] = ["maybe", "recheck", "rerun"]
+    for k in 0..3u64 {
+        v.svg_el("text") { v =>
+            v.class("ic-tag")
+            v.data("tag", kinds[k].clone())
+            v.attr("x", incr_dec(xh))
+            v.attr("y", incr_dec(yh + 1850i32))
+            v.attr("text-anchor", anchor.clone())
+            v.aria_hidden()
+            v.text(words[k].clone())
+        }
+    }
 }
 
-priv fn incr_span(sel: u32) -> f32 {
-    let mx: f32 = 0.0
-    for i in 0..9u64 { let a: f32 = incr_arrive(sel, i.to_u32()); if a < 90.0 && a > mx { mx = a } }
-    mx + 0.55
+priv fn incr_view_diff(sel: u32, mode: u32, mut v: web.View<IncrMsg>) {
+    let label: str = incr_label(sel)
+    let active_idx: u32 = sel * 2u32 + mode
+    let aria: str = "edit to $label"
+    v.div { v =>
+        v.class("ic-diff")
+        v.aria_label(aria)
+        v.div { v =>
+            v.class("home-source")
+            v.div { v =>
+                v.class("ink-pages")
+                for fi in 0..6u64 {
+                    for mi in 0..2u64 {
+                        let idx: u32 = fi.to_u32() * 2u32 + mi.to_u32()
+                        let active: bool = idx == active_idx
+                        v.div { v =>
+                            v.class("ink-scene")
+                            v.aria("hidden", if active { "false" } else { "true" })
+                            v.bool_attr("inert", !active)
+                            v.div { v =>
+                                let fn64: u32 = fi.to_u32()
+                                if mi == 0u64 {
+                                    incr_view_line(" ", incr_line_body(fn64, 0u32), mut v)
+                                    incr_view_line("-", incr_line_body(fn64, 1u32), mut v)
+                                    incr_view_line("+", incr_line_body(fn64, 2u32), mut v)
+                                    incr_view_line(" ", incr_L30.clone(), mut v)
+                                } else {
+                                    incr_view_line("-", incr_line_body(fn64, 0u32), mut v)
+                                    incr_view_line("-", incr_line_body(fn64, 1u32), mut v)
+                                    incr_view_line("+", incr_line_body(fn64, 3u32), mut v)
+                                    incr_view_line("+", incr_line_body(fn64, 4u32), mut v)
+                                    incr_view_line(" ", incr_L30.clone(), mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn incr_view_line(mark: str, html: str, mut v: web.View<IncrMsg>) {
+    v.span { v =>
+        v.class("ic-line")
+        v.data("mark", mark.clone())
+        v.span { v => v.class("ic-mark"); v.aria_hidden(); v.text(mark.clone()) }
+        v.text("\n")
+        v.span { v =>
+            v.class("source-row")
+            v.code { v =>
+                v.class("source-text")
+                v.raw_html(web.SafeHtml.raw_trusted(html.clone()))
+            }
+        }
+    }
+}
+
+priv fn incr_label(i: u32) -> str {
+    if i == 0u32 { "price" }
+    else if i == 1u32 { "subtotal" }
+    else if i == 2u32 { "price_tag" }
+    else if i == 3u32 { "with_tax" }
+    else if i == 4u32 { "shipping" }
+    else if i == 5u32 { "receipt" }
+    else if i == 6u32 { "test_receipt" }
+    else if i == 7u32 { "test_shipping" }
+    else { "test_price_tag" }
+}
+
+priv fn incr_state_word(st: u32) -> str {
+    if st == 1u32 { "edited" }
+    else if st == 2u32 { "cached" }
+    else if st == 3u32 { "may" }
+    else if st == 4u32 { "recheck" }
+    else if st == 5u32 { "rerun" }
+    else { "idle" }
+}
+priv fn incr_aria_name(st: u32) -> str {
+    if st == 1u32 { "edited" }
+    else if st == 2u32 { "check reused" }
+    else if st == 3u32 { "may recheck" }
+    else if st == 4u32 { "recheck" }
+    else if st == 5u32 { "rerun" }
+    else { "unchanged" }
+}
+priv fn incr_aria_label(i: u32, st: u32) -> str {
+    let b = std.text.Builder.with_capacity(40u64)
+    b.push_str(incr_label(i))
+    b.push_str(", ")
+    b.push_str(incr_aria_name(st))
+    b.to_str()
+}
+
+priv fn incr_ch_h(narrow: bool) -> i32 { if narrow { 910i32 } else { 960i32 } }
+priv fn incr_min_hw(narrow: bool) -> i32 { if narrow { 10800i32 } else { 8400i32 } }
+priv fn incr_xh(i: u32, narrow: bool) -> i32 {
+    let idx: u64 = i.to_u64()
+    if narrow { incr_NX[idx] } else { incr_WX[idx] }
+}
+priv fn incr_yh(i: u32, narrow: bool) -> i32 {
+    let idx: u64 = i.to_u64()
+    if narrow { incr_NY[idx] } else { incr_WY[idx] }
+}
+priv fn incr_dec(t: i32) -> str {
+    let b = std.text.Builder.with_capacity(16u64)
+    let neg: bool = t < 0i32
+    if neg { b.push_str("-") }
+    let a: i32 = if neg { 0i32 - t } else { t }
+    let whole: i32 = a / 100i32
+    let frac: i32 = a - whole * 100i32
+    b.push_u64(whole.to_u64())
+    if frac != 0i32 {
+        b.push_str(".")
+        if frac < 10i32 { b.push_str("0") }
+        if frac % 10i32 == 0i32 {
+            b.push_u64((frac / 10i32).to_u64())
+        } else {
+            b.push_u64(frac.to_u64())
+        }
+    }
+    b.to_str()
 }
 
 priv fn incr_dist(sel: u32, target: u32) -> u32 {
     let d: [u32; 9] = [99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32]
     d[sel.to_u64()] = 0u32
     for _ in 0..9u64 {
-        for e in 0..10u64 {
-            let a: u64 = incr_EDGE_A[e].to_u64(); let b: u64 = incr_EDGE_B[e].to_u64()
+        for e in 0..9u64 {
+            let a: u64 = incr_EDGE_A[e].to_u64()
+            let b: u64 = incr_EDGE_B[e].to_u64()
             let da: u32 = d[a]
             if da < 98u32 && d[b] > da + 1u32 { d[b] = da + 1u32 }
         }
@@ -203,162 +475,96 @@ priv fn incr_dist(sel: u32, target: u32) -> u32 {
     d[target.to_u64()]
 }
 
-priv fn incr_kind(sel: u32, mode: u32, node: u32, dist: u32) -> u32 {
-    if node == sel { return 2u32 }
-    if dist >= 99u32 { return 0u32 }
-    if mode == 1u32 { return 1u32 }
-    if node == 8u32 { return 1u32 }
-    0u32
+priv fn incr_node_state(sel: u32, mode: u32, i: u32) -> u32 {
+    let dist: u32 = incr_dist(sel, i)
+    if i == sel { 1u32 }
+    else if dist >= 99u32 { 0u32 }
+    else if i >= 6u32 { 5u32 }
+    else if mode == 0u32 { 2u32 }
+    else if dist == 1u32 { 4u32 }
+    else { 3u32 }
+}
+priv fn incr_edge_kind(sel: u32, mode: u32, e: u64) -> u32 {
+    let a: u32 = incr_EDGE_A[e]
+    let b: u32 = incr_EDGE_B[e]
+    if incr_dist(sel, a) >= 99u32 { return 0u32 }
+    let to: u32 = incr_node_state(sel, mode, b)
+    if to == 0u32 || to == 1u32 { 0u32 } else { to }
 }
 
-priv fn incr_kcount(sel: u32, mode: u32) -> u32 {
-    let k: u32 = 0u32
-    for i in 0..9u64 { if incr_kind(sel, mode, i.to_u32(), incr_dist(sel, i.to_u32())) != 0u32 { k += 1u32 } }
-    k
+priv fn incr_reused(sel: u32, mode: u32) -> u32 {
+    let n: u32 = 0u32
+    for i in 0..6u64 {
+        if incr_node_state(sel, mode, i.to_u32()) == 2u32 { n += 1u32 }
+    }
+    n
 }
-
-priv fn incr_arrive(sel: u32, target: u32) -> f32 {
-    let a: [f32; 9] = [99.0, 99.0, 99.0, 99.0, 99.0, 99.0, 99.0, 99.0, 99.0]
-    a[sel.to_u64()] = 0.0
-    for _ in 0..9u64 {
-        for e in 0..10u64 {
-            let u: u64 = incr_EDGE_A[e].to_u64(); let w: u64 = incr_EDGE_B[e].to_u64()
-            let au: f32 = a[u]
-            if au < 90.0 {
-                let launch: f32 = au + (if incr_EDGE_A[e] == sel { 0.0 } else { 0.025 })
-                let hit: f32 = launch + incr_DUR[e]
-                if hit < a[w] { a[w] = hit }
-            }
+priv fn incr_any_rechecked(sel: u32) -> bool {
+    let found: bool = false
+    for i in 0..6u64 {
+        if incr_node_state(sel, 1u32, i.to_u32()) == 4u32 { found = true }
+    }
+    found
+}
+priv fn incr_recheck_list(sel: u32) -> str {
+    let b = std.text.Builder.with_capacity(48u64)
+    let any: bool = false
+    for i in 0..6u64 {
+        if incr_node_state(sel, 1u32, i.to_u32()) == 4u32 {
+            if any { b.push_str(", ") }
+            b.push_str(incr_label(i.to_u32()))
+            any = true
         }
     }
-    a[target.to_u64()]
+    b.to_str()
 }
-
-priv fn incr_ctrl(e: u64) -> (f32, f32, f32, f32) {
-    let ia: u32 = incr_EDGE_A[e]; let ib: u32 = incr_EDGE_B[e]
-    let x0: f32 = incr_pos_x(ia); let y0: f32 = incr_pos_y(ia)
-    let x1: f32 = incr_pos_x(ib); let y1: f32 = incr_pos_y(ib)
-    if e == 3u64 { return (220.0, 276.0, 540.0, 276.0) }
-    let dx: f32 = x1 - x0
-    if dx > 24.0 || dx < -24.0 { return (x0 + dx * 0.45, y0, x1 - dx * 0.45, y1) }
-    (x0 + 30.0, y0 + (y1 - y0) * 0.3, x1 + 30.0, y1 - (y1 - y0) * 0.3)
-}
-
-priv fn incr_pt(e: u64, t: f32) -> (f32, f32) {
-    let ia: u32 = incr_EDGE_A[e]; let ib: u32 = incr_EDGE_B[e]
-    let x0: f32 = incr_pos_x(ia); let y0: f32 = incr_pos_y(ia)
-    let x3: f32 = incr_pos_x(ib); let y3: f32 = incr_pos_y(ib)
-    let (c1x, c1y, c2x, c2y) = incr_ctrl(e)
-    let u: f32 = 1.0 - t
-    let a: f32 = u * u * u; let b: f32 = 3.0 * u * u * t; let c: f32 = 3.0 * u * t * t; let d: f32 = t * t * t
-    (a * x0 + b * c1x + c * c2x + d * x3, a * y0 + b * c1y + c * c2y + d * y3)
-}
-
-priv fn incr_edge(mut c: web.Canvas2d, e: u64, prog: f32, active: bool, cr: u8, cg: u8, cb: u8) {
-    let ia: u32 = incr_EDGE_A[e]; let ib: u32 = incr_EDGE_B[e]
-    let x0: f32 = incr_pos_x(ia); let y0: f32 = incr_pos_y(ia)
-    let x3: f32 = incr_pos_x(ib); let y3: f32 = incr_pos_y(ib)
-    let (c1x, c1y, c2x, c2y) = incr_ctrl(e)
-    c.begin_path(); c.move_to(x0, y0); c.bezier_to(c1x, c1y, c2x, c2y, x3, y3)
-    c.line_width(1.3); c.line_cap(1u8); c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.stroke()
-    if !active || prog <= 0.001 { return }
-    if prog >= 0.999 {
-        c.begin_path(); c.move_to(x0, y0); c.bezier_to(c1x, c1y, c2x, c2y, x3, y3)
-        c.line_width(1.7); c.stroke_rgba(cr, cg, cb, 0.55); c.stroke()
-        return
+priv fn incr_tests_list(sel: u32, mode: u32) -> str {
+    let b = std.text.Builder.with_capacity(48u64)
+    let any: bool = false
+    for i in 6..9u64 {
+        if incr_node_state(sel, mode, i.to_u32()) == 5u32 {
+            if any { b.push_str(", ") }
+            b.push_str(incr_label(i.to_u32()))
+            any = true
+        }
     }
-    let tail: f32 = 0.30
-    let u0: f32 = if prog > tail { prog - tail } else { 0.0 }
-    let (sx, sy) = incr_pt(e, u0)
-    c.begin_path(); c.move_to(sx, sy)
-    for j in 1..13u64 {
-        let tt: f32 = u0 + (prog - u0) * (j.to_f32() / 12.0)
-        let (px, py) = incr_pt(e, tt)
-        c.line_to(px, py)
-    }
-    c.line_width(2.2); c.line_cap(1u8); c.stroke_rgba(cr, cg, cb, 0.9); c.stroke()
-    let (hx, hy) = incr_pt(e, prog)
-    c.begin_path(); c.arc(hx, hy, 7.5, 0.0, 6.2831853, false); c.fill_rgba(cr, cg, cb, 0.22); c.fill()
-    c.begin_path(); c.arc(hx, hy, 3.4, 0.0, 6.2831853, false); c.fill_rgba(cr, cg, cb, 0.95); c.fill()
-    c.begin_path(); c.arc(hx, hy, 1.5, 0.0, 6.2831853, false); c.fill_rgba(243u8, 239u8, 230u8, 0.95); c.fill()
+    if !any { return "no tests" }
+    b.to_str()
 }
-
-priv fn incr_node(mut c: web.Canvas2d, i: u32, kind: u32) {
-    let label: str = incr_name(i)
-    let cx: f32 = incr_pos_x(i); let cy: f32 = incr_pos_y(i)
-    let w: f32 = label.len().to_f32() * 7.2 + 20.0
-    let lx: f32 = cx - w * 0.5; let ty: f32 = cy - 13.5
-    c.begin_path(); c.round_rect(lx, ty, w, 27.0, 13.5)
-    if kind == 2u32 {
-        c.fill_rgba(224u8, 30u8, 50u8, 1.0); c.fill(); c.stroke_rgba(255u8, 66u8, 84u8, 1.0)
-    } else if kind == 1u32 {
-        c.fill_rgba(46u8, 16u8, 20u8, 1.0); c.fill(); c.stroke_rgba(224u8, 30u8, 50u8, 0.95)
+priv fn incr_stat_text(sel: u32, mode: u32) -> str {
+    let b = std.text.Builder.with_capacity(96u64)
+    b.push_str(incr_label(sel))
+    b.push_str(" · ")
+    if mode == 0u32 {
+        if incr_reused(sel, mode) > 0u32 { b.push_str("type checks reused") } else { b.push_str("no other functions") }
     } else {
-        c.fill_rgba(19u8, 16u8, 16u8, 1.0); c.fill(); c.stroke_rgba(88u8, 196u8, 138u8, 0.42)
-    }
-    c.line_width(if kind == 0u32 { 1.1 } else { 1.8 }); c.stroke()
-    c.font("700 12px ui-monospace, Menlo, monospace"); c.text_align(1u8); c.text_baseline(2u8)
-    let tr: u8 = if kind == 2u32 { 11u8 } else if kind == 1u32 { 243u8 } else { 210u8 }
-    let tg: u8 = if kind == 2u32 { 9u8 } else if kind == 1u32 { 239u8 } else { 204u8 }
-    let tb: u8 = if kind == 2u32 { 9u8 } else if kind == 1u32 { 230u8 } else { 196u8 }
-    c.fill_rgba(tr, tg, tb, 1.0); c.fill_text(label, cx, cy + 0.5)
-    if kind == 2u32 { c.font("700 9px ui-monospace, Menlo, monospace"); c.fill_rgba(255u8, 66u8, 84u8, 1.0); c.fill_text("edited", cx, cy + 22.0) } else if kind == 0u32 { c.begin_path(); c.arc(lx + w - 3.0, ty + 3.0, 2.4, 0.0, 6.2831853, false); c.fill_rgba(88u8, 196u8, 138u8, 0.9); c.fill() }
-}
-
-priv fn incr_paint(s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
-    let c = web.Canvas2d.new()
-    c.size(s.w, s.h, s.dpr); c.fill_rgba(11u8, 9u8, 9u8, 1.0); c.fill_rect(0.0, 0.0, s.w, s.h)
-    let k: f32 = std.f32.min(s.w / 640.0, s.h / 260.0); let ox: f32 = (s.w - 640.0 * k) * 0.5; let oy: f32 = (s.h - 260.0 * k) * 0.5
-    c.set_transform(k * s.dpr, 0.0, 0.0, k * s.dpr, ox * s.dpr, oy * s.dpr); incr_scene(s, mut c)
-    let cb = c.to_vec(); cmds.canvas2d_bytes("#cv-incr", cb.view_of())
-}
-
-priv fn incr_scene(s: IncrState, mut c: web.Canvas2d) {
-    c.begin_path(); c.round_rect(8.0, 8.0, 624.0, 244.0, 10.0); c.line_width(1.0); c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.stroke()
-    let lx: f32 = 30.0; let ly: f32 = 24.0
-    c.begin_path(); c.arc(lx, ly, 3.2, 0.0, 6.2831853, false); c.fill_rgba(88u8, 196u8, 138u8, 0.95); c.fill()
-    c.font("600 10px ui-monospace, Menlo, monospace"); c.text_align(0u8); c.text_baseline(2u8); c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("cached", lx + 9.0, ly)
-    c.begin_path(); c.arc(lx + 62.0, ly, 3.2, 0.0, 6.2831853, false); c.fill_rgba(224u8, 30u8, 50u8, 0.95); c.fill()
-    c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("re-checked", lx + 71.0, ly)
-    c.begin_path(); c.round_rect(lx + 150.0, ly - 4.0, 8.0, 8.0, 2.0); c.fill_rgba(224u8, 30u8, 50u8, 1.0); c.fill()
-    c.fill_rgba(156u8, 147u8, 141u8, 1.0); c.fill_text("edited", lx + 164.0, ly)
-    for e in 0..10u64 {
-        let ia: u32 = incr_EDGE_A[e]; let ib: u32 = incr_EDGE_B[e]
-        let da: u32 = incr_dist(s.sel, ia); let db: u32 = incr_dist(s.sel, ib)
-        let active: bool = da < 99u32 && db < 99u32
-        let kb: u32 = incr_kind(s.sel, s.mode, ib, db)
-        let cr: u8 = if kb == 0u32 { 88u8 } else { 224u8 }
-        let cg: u8 = if kb == 0u32 { 196u8 } else { 30u8 }
-        let cb2: u8 = if kb == 0u32 { 138u8 } else { 50u8 }
-        let arr: f32 = incr_arrive(s.sel, ia)
-        let launch: f32 = arr + (if ia == s.sel { 0.0 } else { 0.025 })
-        let raw: f32 = if s.reduced { 1.0 } else { (s.wave_t - launch) / incr_DUR[e] }
-        let prog: f32 = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
-        incr_edge(mut c, e, prog, active, cr, cg, cb2)
-    }
-    if !s.reduced {
-        for i in 0..9u64 {
-            let n: u32 = i.to_u32(); let arr: f32 = incr_arrive(s.sel, n)
-            if arr < 90.0 {
-                let bp: f32 = (s.wave_t - arr) / 0.24
-                if bp > 0.0 && bp < 1.0 {
-                    let kind: u32 = incr_kind(s.sel, s.mode, n, incr_dist(s.sel, n))
-                    let br: u8 = if kind == 0u32 { 88u8 } else { 224u8 }; let bg: u8 = if kind == 0u32 { 196u8 } else { 30u8 }; let bb: u8 = if kind == 0u32 { 138u8 } else { 50u8 }
-                    c.begin_path(); c.arc(incr_pos_x(n), incr_pos_y(n), 15.0 + bp * 22.0, 0.0, 6.2831853, false); c.line_width(1.6); c.stroke_rgba(br, bg, bb, (1.0 - bp) * 0.75); c.stroke()
-                }
-            }
+        if incr_any_rechecked(sel) {
+            b.push_str("recheck ")
+            b.push_str(incr_recheck_list(sel))
+        } else {
+            b.push_str("no other functions")
         }
     }
-    for i in 0..9u64 {
-        let n: u32 = i.to_u32()
-        incr_node(mut c, n, incr_kind(s.sel, s.mode, n, incr_dist(s.sel, n)))
+    b.push_str(" · rerun ")
+    b.push_str(incr_tests_list(sel, mode))
+    b.to_str()
+}
+
+priv fn incr_restart(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    if s.reduced { s.wave_t = 999.0; s.animating = false } else { s.wave_t = 0.0; s.animating = true }
+    incr_paint(mut s, mut cmds)
+    incr_wake(mut s, mut cmds)
+}
+priv fn incr_wake(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on {
+        s.raf_on = true
+        cmds.raf(10u32)
     }
 }
 
-priv fn incr_diff(sel: u32, mode: u32) -> str {
-    let n: str = incr_name(sel).clone()
-    if mode == 1u32 {
-        return "- fn ${n}(input: Cursor) -> Out {\n+ fn ${n}(input: Cursor, cfg: Cfg) -> Out {\n-     let out = step_v1(input)\n+     let out = step_v2(input, cfg)\n  }"
-    }
-    "- fn ${n}(input: Cursor) -> Out {\n+ fn ${n}(input: Cursor) -> Out {\n-     let out = step_v1(input)\n+     let out = step_v2(input)\n  }"
-}
+priv const incr_EDGE_A: [u32; 9] = [0u32, 0u32, 1u32, 1u32, 3u32, 4u32, 5u32, 4u32, 2u32]
+priv const incr_EDGE_B: [u32; 9] = [1u32, 2u32, 3u32, 4u32, 5u32, 5u32, 6u32, 7u32, 8u32]
+priv const incr_WX: [i32; 9] = [4200i32, 21200i32, 21200i32, 39200i32, 39200i32, 57000i32, 72800i32, 72800i32, 72800i32]
+priv const incr_WY: [i32; 9] = [11600i32, 11600i32, 19000i32, 4200i32, 11600i32, 4200i32, 4200i32, 11600i32, 19000i32]
+priv const incr_NX: [i32; 9] = [8000i32, 8000i32, 25400i32, 8000i32, 25400i32, 8000i32, 8000i32, 25400i32, 25400i32]
+priv const incr_NY: [i32; 9] = [3200i32, 12400i32, 12400i32, 21600i32, 30800i32, 30800i32, 40000i32, 40000i32, 21600i32]

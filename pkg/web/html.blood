@@ -85,6 +85,7 @@ pub fn View.img<Msg>(mut v: View<Msg>, src: str, alt: str, body: (mut View<Msg>)
 pub fn View.source<Msg>(mut v: View<Msg>, body: (mut View<Msg>) -> ()) { v.el("source", body) }
 pub fn View.br<Msg>(mut v: View<Msg>) { let _ = v.open("br"); v.close() }
 pub fn View.hr<Msg>(mut v: View<Msg>) { let _ = v.open("hr"); v.close() }
+pub fn View.wbr<Msg>(mut v: View<Msg>) { let _ = v.open("wbr"); v.close() }
 
 // ── SVG elements (uses `createElementNS` in SPA/WASM mode) ───────────────────
 

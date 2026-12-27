@@ -1,4 +1,5 @@
-/// Hero exhibit: crimson ink-field with pulsing halftone dots (BWC2 fallback) and a WebGL2 BWGL shader.
+/// Hero exhibit: exact blood-lang.org hero header with ink-field shader, corner bar,
+/// lockup, stamps, agent/terminal tabs, copy command and sound toggle.
 namespace bl_app
 
 pub struct HeroState {
@@ -6,14 +7,16 @@ pub struct HeroState {
     pub h: f32
     pub dpr: f32
     pub time: f32
-    pub px: f32
-    pub py: f32
+    pub ptr_x: f32
+    pub ptr_y: f32
     pub has_ptr: bool
-    pub pulse: f32
-    pub ripple: f32
+    pub stir: f32
     pub ripple_x: f32
     pub ripple_y: f32
-    pub stars: u64
+    pub ripple_age: f32
+    pub ripple_strength: f32
+    pub tab: u32
+    pub copied: u32
     pub muted: bool
     pub visible: bool
     pub hidden: bool
@@ -27,27 +30,29 @@ pub struct HeroState {
 pub enum HeroMsg {
     Hover
     Down
+    Tab(u32)
+    CopyCmd
     ToggleMute
 }
 
 pub fn hero_new(init: str) -> HeroState {
-    let parsed = std.num.parse_u64(init.trim()) ?? 11553u64
-    let stars = if parsed >= 1u64 && parsed <= 9_007_199_254_740_991u64 { parsed } else { 11553u64 }
+    let first = init.trim()
+    let tab = if first == "terminal" { 1u32 } else { 0u32 }
     HeroState {
-        w: 640.0, h: 260.0, dpr: 1.0, time: 0.0,
-        px: 0.42, py: 0.5, has_ptr: false, pulse: 0.0,
-        ripple: 1.0, ripple_x: 0.5, ripple_y: 0.5, stars: stars,
-        muted: true, visible: true, hidden: false, reduced: false,
+        w: 1280.0, h: 779.0, dpr: 1.0, time: 0.0,
+        ptr_x: 0.5, ptr_y: 0.5, has_ptr: false, stir: 0.0,
+        ripple_x: 0.5, ripple_y: 0.5, ripple_age: 0.0, ripple_strength: 0.0,
+        tab: tab, copied: 0u32, muted: false,
+        visible: true, hidden: false, reduced: false,
         animating: true, raf_on: false, gpu_init: false,
     }
 }
 
 pub fn hero_init(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
-    cmds.observe_resize(1u32, "#cv-hero")
-    cmds.observe_visible(2u32, "")
+    cmds.observe_resize(1u32, "#cv-hero-gl")
+    cmds.observe_visible(2u32, "#top")
     cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
     cmds.subscribe(4u32, "visibility")
-    cmds.fetch_get(20u32, "/api/stars")
     hero_paint(mut s, mut cmds)
     if s.animating { cmds.raf(10u32); s.raf_on = true }
 }
@@ -56,22 +61,61 @@ pub fn hero_on(mut s: HeroState, move msg: HeroMsg, ev: web.Event, mut cmds: web
     let changed = false
     match msg {
         .Hover => {
-            let (nx, ny) = hero_pointer(s, ev.value)
-            if s.has_ptr {
-                let dx = nx - s.px
-                let dy = ny - s.py
-                s.pulse = std.f32.min(1.0, s.pulse + std.f32.sqrt(dx * dx + dy * dy) * 1.8)
+            if !s.reduced {
+                let (nx, ny) = hero_pointer(s, ev.value)
+                if s.has_ptr {
+                    let dx = nx - s.ptr_x
+                    let dy = ny - s.ptr_y
+                    let d = std.f32.sqrt(dx * dx + dy * dy)
+                    s.stir = std.f32.min(1.0, s.stir + d * 2.2)
+                }
+                s.ptr_x = nx
+                s.ptr_y = ny
+                s.has_ptr = true
+                hero_paint(mut s, mut cmds)
             }
-            s.px = nx; s.py = ny; s.has_ptr = true
-            hero_paint(mut s, mut cmds)
         }
         .Down => {
-            let (nx, ny) = hero_pointer(s, ev.value)
-            s.px = nx; s.py = ny; s.has_ptr = true
-            s.ripple_x = nx; s.ripple_y = ny
-            if s.reduced { s.ripple = 1.0; s.pulse = 0.0 } else { s.ripple = 0.0; s.pulse = 1.0 }
-            hero_paint(mut s, mut cmds)
-            hero_wake(mut s, mut cmds)
+            if !s.reduced {
+                let (nx, ny) = hero_pointer(s, ev.value)
+                s.ptr_x = nx
+                s.ptr_y = ny
+                s.has_ptr = true
+                s.ripple_x = nx
+                s.ripple_y = ny
+                s.ripple_age = 0.0
+                s.ripple_strength = 1.0
+                s.stir = 1.0
+                hero_paint(mut s, mut cmds)
+                hero_wake(mut s, mut cmds)
+            }
+        }
+        .Tab(next) => {
+            if next != s.tab {
+                s.tab = next
+                s.copied = 0u32
+                changed = true
+            }
+        }
+        .CopyCmd => {
+            cmds.clipboard_write(hero_cmd_text(s.tab))
+            s.copied += 1u32
+            cmds.timeout(30u32, 1600u32)
+            if !s.reduced {
+                if s.has_ptr {
+                    s.ripple_x = s.ptr_x
+                    s.ripple_y = s.ptr_y
+                } else {
+                    s.ripple_x = 0.5
+                    s.ripple_y = 0.55
+                }
+                s.ripple_age = 0.0
+                s.ripple_strength = 1.45
+                s.stir = 1.0
+                hero_paint(mut s, mut cmds)
+                hero_wake(mut s, mut cmds)
+            }
+            changed = true
         }
         .ToggleMute => {
             s.muted = !s.muted
@@ -93,13 +137,24 @@ pub fn hero_on(mut s: HeroState, move msg: HeroMsg, ev: web.Event, mut cmds: web
 }
 
 pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut cmds: web.Cmds<HeroMsg>) -> bool {
+    if kind == web.HOST_TIMEOUT.to_u32() {
+        if req_id == 30u32 && s.copied > 0u32 {
+            s.copied = 0u32
+            return true
+        }
+        return false
+    }
     if kind == web.HOST_RESIZE.to_u32() {
         let r = web.ResizeEvent.parse(payload)
-        s.w = std.f32.max(100.0, r.width.to_f32())
-        s.h = std.f32.max(80.0, r.height.to_f32())
-        s.dpr = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        let nw = std.f32.max(100.0, r.width.to_f32())
+        let nh = std.f32.max(80.0, r.height.to_f32())
+        let nd = std.f32.min(2.0, std.f32.max(1.0, r.dpr.to_f32()))
+        let widened = nw != s.w
+        s.w = nw
+        s.h = nh
+        s.dpr = nd
         hero_paint(mut s, mut cmds)
-        return false
+        return widened
     }
     if kind == web.HOST_VISIBLE.to_u32() {
         let v = web.VisibleEvent.parse(payload)
@@ -113,7 +168,10 @@ pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut c
     if kind == web.HOST_MEDIA.to_u32() {
         s.reduced = payload.trim() == "1"
         if s.reduced {
-            s.ripple = 1.0; s.pulse = 0.0
+            s.time = 40.0
+            s.stir = 0.0
+            s.ripple_strength = 0.0
+            s.has_ptr = false
             hero_paint(mut s, mut cmds)
         } else {
             hero_wake(mut s, mut cmds)
@@ -132,16 +190,9 @@ pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut c
         let bm = web.BroadcastMsg.parse(payload)
         if bm.topic == "mute" {
             let next = bm.data == "1"
-            if next != s.muted { s.muted = next; return true }
-        }
-        return false
-    }
-    if kind == web.HOST_FETCH_OK.to_u32() {
-        if req_id == 20u32 {
-            let reply = web.FetchReply.parse(payload)
-            if reply.status == 200u32 {
-                let .Some(n) = hero_parse_stars(reply.body) else { return false }
-                if n != s.stars { s.stars = n; return true }
+            if next != s.muted {
+                s.muted = next
+                return true
             }
         }
         return false
@@ -157,8 +208,11 @@ pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut c
         let dt = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
         if !s.reduced {
             s.time += dt
-            s.pulse = std.f32.max(0.0, s.pulse - dt * 1.6)
-            if s.ripple < 1.0 { s.ripple = std.f32.min(1.0, s.ripple + dt * 1.15) }
+            s.stir = std.f32.max(0.0, s.stir - dt * 2.2)
+            if s.ripple_strength > 0.0 {
+                s.ripple_age += dt
+                if s.ripple_age >= 2.5 { s.ripple_strength = 0.0 }
+            }
         }
         hero_paint(mut s, mut cmds)
         hero_wake(mut s, mut cmds)
@@ -168,40 +222,396 @@ pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut c
 }
 
 pub fn hero_draw(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.header { v =>
+        v.id("top")
+        v.class("bs-hero")
+        v.on_pointer_move(.Hover)
+        v.on_pointer_down(.Down)
+        hero_ink_field(mut v)
+        hero_corner(s, mut v)
+        hero_lockup(mut v)
+        v.h1 { v =>
+            v.class("bs-sr-only")
+            v.text("Blood: a stupidly fast language for building anything")
+        }
+        v.div { v =>
+            v.class("bs-hero-sub")
+            hero_lead(mut v)
+            hero_warning(mut v)
+            hero_install(s, mut v)
+        }
+    }
+}
+
+priv fn hero_ink_field(mut v: web.View<HeroMsg>) {
     v.div { v =>
-        v.class("ex")
+        v.class("ink-field")
+        v.attr("aria-hidden", "true")
+        v.canvas { v =>
+            v.id("cv-hero-gl")
+            v.attr("data-shown", "")
+        }
+    }
+}
+
+priv fn hero_corner(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("bs-corner")
+        v.a("./changelog.html") { v =>
+            v.class("bs-corner-btn bs-corner-link")
+            v.text("changelog")
+        }
+        v.span { v =>
+            v.class("bs-corner-rule")
+            v.attr("aria-hidden", "true")
+        }
+        v.button { v =>
+            v.type_attr("button")
+            v.class("bs-corner-btn")
+            if s.muted { v.attr("data-muted", "") }
+            v.attr("aria-label", if s.muted { "Unmute sound effects" } else { "Mute sound effects" })
+            v.attr("aria-pressed", if s.muted { "false" } else { "true" })
+            v.attr("title", if s.muted { "Sound off (click to enable)" } else { "Sound on (click to mute)" })
+            v.on_click(.ToggleMute)
+            v.svg_el("svg", { v =>
+                v.attr("viewBox", "0 0 16 16")
+                v.attr("width", "15")
+                v.attr("height", "15")
+                v.attr("fill", "none")
+                v.attr("stroke", "currentColor")
+                v.attr("stroke-width", "1.35")
+                v.attr("stroke-linecap", "round")
+                v.attr("stroke-linejoin", "round")
+                v.attr("aria-hidden", "true")
+                v.svg_path("M2.5 6.2h2.6L8.5 3.4v9.2L5.1 9.8H2.5z")
+                if s.muted {
+                    v.svg_path("M11 6.2l3 3.6M14 6.2l-3 3.6")
+                } else {
+                    v.svg_path("M10.8 5.9a2.8 2.8 0 0 1 0 4.2")
+                    v.svg_path("M12.7 4.2a5.2 5.2 0 0 1 0 7.6")
+                }
+            })
+        }
+        v.span { v =>
+            v.class("bs-corner-groove")
+            v.attr("aria-hidden", "true")
+            v.text("122")
+        }
+    }
+}
+
+priv fn hero_lockup(mut v: web.View<HeroMsg>) {
+    v.div { v =>
+        v.class("bs-lockup")
+        v.style_attr("--bs-lockup-caps:3.695")
+        v.svg_el("svg", { v =>
+            v.class("bs-lockup-drop")
+            v.attr("viewBox", "354 297.48 316 450.54")
+            v.attr("fill", "currentColor")
+            v.attr("aria-hidden", "true")
+            v.svg_path("M 494.75 307.36 A 20 20 0 0 1 529.25 307.36 L 648.24 510 A 158 158 0 1 1 375.76 510 Z")
+        })
+        v.span { v =>
+            v.class("bs-lockup-mark")
+            v.attr("role", "img")
+            v.attr("aria-label", "Blood")
+            v.svg_el("svg", { v =>
+                v.class("bs-lockup-word")
+                v.attr("viewBox", "16.266951347123424 0 969.9711443942965 347.19")
+                v.style_attr("aspect-ratio:969.9711443942965 / 347.19")
+                v.attr("preserveAspectRatio", "none")
+                v.attr("aria-hidden", "true")
+                v.svg_el("text", { v =>
+                    v.attr("x", "0")
+                    v.attr("y", "347.19")
+                    v.attr("textLength", "1000")
+                    v.attr("lengthAdjust", "spacingAndGlyphs")
+                    v.attr("font-size", "404")
+                    v.attr("fill", "currentColor")
+                    v.text("BLOOD")
+                })
+            })
+        }
+    }
+}
+
+priv fn hero_lead(mut v: web.View<HeroMsg>) {
+    v.p { v =>
+        v.class("bs-hero-lead")
+        v.text("a ")
+        v.a("#bench") { v => v.class("bs-stamp"); v.text("stupidly fast") }
+        v.text(" language for building anything.")
+        v.br()
+        v.a("#borrowing") { v => v.class("bs-stamp"); v.text("memory-safe") }
+        v.text(" with ")
+        v.a("#effects") { v => v.class("bs-stamp"); v.text("typed effects") }
+        v.text(" and ")
+        v.a("#verify") { v => v.class("bs-stamp"); v.text("built-in verification") }
+        v.text(".")
+        v.br()
+        v.text("no garbage collector. includes a ")
+        v.a("#ui") { v => v.class("bs-stamp"); v.text("native UI") }
+        v.text(" library.")
+    }
+}
+
+priv fn hero_warning(mut v: web.View<HeroMsg>) {
+    v.p { v =>
+        v.class("hero-warning")
+        v.strong { v => v.text("early pre-alpha.") }
+        v.text(" cryptography and TLS are unaudited. do not use them in production.")
+    }
+}
+
+priv fn hero_px(x: f32) -> str {
+    let hi = (x * 100.0 + 0.5).to_u32()
+    let whole = hi / 100u32
+    let frac = hi % 100u32
+    if frac < 10u32 { "${whole}.0${frac}" } else { "${whole}.${frac}" }
+}
+
+priv fn hero_tab_fs(s: HeroState) -> f32 {
+    std.f32.min(16.0, std.f32.max(15.0, 14.0 + s.w * 0.001))
+}
+
+priv fn hero_install(s: HeroState, mut v: web.View<HeroMsg>) {
+    let fs = hero_tab_fs(s)
+    let aw = hero_px(3.2 * fs)
+    let tl = hero_px(4.52 * fs)
+    let tr = hero_px(9.64 * fs)
+    let bar_style = if s.tab == 0u32 {
+        "--spot-l:0px;--spot-r:${aw}px"
+    } else {
+        "--spot-l:${tl}px;--spot-r:${tr}px"
+    }
+    let term_style = "--spot-o:${tl}px"
+    let agent_on = s.tab == 0u32
+    v.div { v =>
+        v.class("bs-install-inline")
         v.div { v =>
-            v.class("ex__bar")
-            v.a("https://github.com/anomalyco/blood") { v =>
-                v.class("ex__btn"); v.target_blank(); v.aria_label("Star on GitHub"); v.text("★ ${s.stars}")
-            }
-            v.button { v =>
-                v.type_attr("button"); v.class(if s.muted { "ex__btn" } else { "ex__btn ex__btn--accent" })
-                v.aria_label("Toggle sound"); v.on_click(.ToggleMute)
-                v.text(if s.muted { "Sound: Off" } else { "Sound: On" })
+            v.class("bs-install-bar")
+            v.div { v =>
+                v.class("bs-tabs")
+                v.attr("role", "tablist")
+                v.attr("aria-label", "Start with an agent or a terminal")
+                v.attr("data-spot", "")
+                v.style_attr(bar_style)
+                v.button { v =>
+                    v.attr("role", "tab")
+                    v.attr("tabindex", if agent_on { "0" } else { "-1" })
+                    v.attr("aria-selected", if agent_on { "true" } else { "false" })
+                    if agent_on { v.attr("data-current", "") }
+                    v.style_attr("--spot-o:0px")
+                    v.on_click(.Tab(0u32))
+                    v.text("agent")
+                }
+                v.button { v =>
+                    v.attr("role", "tab")
+                    v.attr("tabindex", if agent_on { "-1" } else { "0" })
+                    v.attr("aria-selected", if agent_on { "false" } else { "true" })
+                    if !agent_on { v.attr("data-current", "") }
+                    v.style_attr(term_style)
+                    v.on_click(.Tab(1u32))
+                    v.text("terminal")
+                }
+                v.span { v =>
+                    v.class("bs-spot-anchor")
+                    v.attr("aria-hidden", "true")
+                    v.attr("hidden", "")
+                }
             }
         }
         v.div { v =>
-            v.class("ex__stage hero-stage"); v.on_pointer_move(.Hover); v.on_pointer_down(.Down)
-            v.canvas { v =>
-                v.id("cv-hero"); v.class("ex__canvas"); v.width_attr("640"); v.height_attr("260")
-                v.aria_label("Crimson ink field with pulsing halftone dots")
-            }
-            v.canvas { v =>
-                v.id("cv-hero-gl"); v.class("ex__canvas ex__canvas--gl"); v.width_attr("640"); v.height_attr("260"); v.aria_hidden()
+            v.class("ink-pages start-pages")
+            hero_scene(s, 0u32, mut v)
+            hero_scene(s, 1u32, mut v)
+        }
+    }
+}
+
+priv fn hero_scene(s: HeroState, idx: u32, mut v: web.View<HeroMsg>) {
+    let active = s.tab == idx
+    v.div { v =>
+        v.class("ink-scene")
+        v.attr("aria-hidden", if active { "false" } else { "true" })
+        if !active {
+            v.attr("inert", "")
+            v.style_attr("visibility:hidden")
+        }
+        v.div { v =>
+            hero_command(s, idx, mut v)
+            hero_links(mut v)
+        }
+    }
+}
+
+priv fn hero_command(s: HeroState, idx: u32, mut v: web.View<HeroMsg>) {
+    let is_agent = idx == 0u32
+    v.button { v =>
+        v.type_attr("button")
+        v.class("bs-command start-command")
+        v.attr("aria-label", if is_agent { "Copy the setup prompt for a coding agent" } else { "Copy the terminal commands" })
+        v.on_click(.CopyCmd)
+        v.span { v =>
+            v.class("start-lines")
+            v.text("\n")
+            if is_agent {
+                hero_agent_line(mut v)
+            } else {
+                hero_terminal_lines(mut v)
             }
         }
-        v.p { v =>
-            v.class("ex__meta"); v.text("blood-lang.org ink field · canvas2d fallback + webgl2 shader · pointer moves and presses stir the ink")
+        v.span { v =>
+            v.class("bs-copy")
+            if s.copied > 0u32 {
+                v.attr("data-copied", "")
+                if s.copied % 2u32 == 1u32 { v.attr("data-odd", "") }
+            }
+            v.span { v =>
+                v.class("bs-dec bs-dec-left")
+                v.span { v => v.class("bs-dec-text"); v.text("copy") }
+                v.span { v => v.class("bs-dec-live"); v.attr("aria-hidden", "true") }
+            }
+            if s.copied > 0u32 {
+                let tilt = hero_tilt(s.copied)
+                v.span { v =>
+                    v.class("bs-stamp bs-copied")
+                    v.attr("role", "status")
+                    v.style_attr("--bs-tilt:${tilt}")
+                    v.text("COPIED")
+                }
+            }
         }
+    }
+}
+
+priv fn hero_tilt(n: u32) -> str {
+    let k = n % 6u32
+    if k == 1u32 { "1.5deg" }
+    else if k == 2u32 { "-1.3deg" }
+    else if k == 3u32 { "2.2deg" }
+    else if k == 4u32 { "-1.9deg" }
+    else if k == 5u32 { "1.1deg" }
+    else { "-2.4deg" }
+}
+
+priv fn hero_agent_url(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-url")
+        v.text("https://github.com/")
+        v.wbr()
+        v.text("anomalyco/")
+        v.wbr()
+        v.text("blood")
+    }
+}
+
+priv fn hero_agent_line(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-line")
+        v.text("Set up Blood from ")
+        hero_agent_url(mut v)
+        v.text(" and read its skill.")
+    }
+}
+
+priv fn hero_install_url(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-url")
+        v.text("https://github.com/")
+        v.wbr()
+        v.text("anomalyco/")
+        v.wbr()
+        v.text("blood/")
+        v.wbr()
+        v.text("raw/")
+        v.wbr()
+        v.text("HEAD/")
+        v.wbr()
+        v.text("tools/")
+        v.wbr()
+        v.text("install/")
+        v.wbr()
+        v.text("install.sh")
+    }
+}
+
+priv fn hero_terminal_lines(mut v: web.View<HeroMsg>) {
+    v.span { v =>
+        v.class("start-line")
+        v.text("curl -fsSLO ")
+        hero_install_url(mut v)
+        v.text(" &&")
+    }
+    v.text("\n")
+    v.span { v => v.class("start-line"); v.text("  sh install.sh") }
+    v.text("\n")
+    v.span { v =>
+        v.class("start-line")
+        v.text("export PATH=\"$$HOME/.blood/bin:$$PATH\"")
+    }
+    v.text("\n")
+    v.span { v => v.class("start-line"); v.text("blood new hello && cd hello && blood test && blood run") }
+}
+
+priv fn hero_links(mut v: web.View<HeroMsg>) {
+    v.a("https://github.com/anomalyco/blood") { v =>
+        v.class("start-github")
+        v.text("GitHub ")
+        hero_out_arrow(mut v)
+    }
+    v.a("https://discord.gg/blood-lang") { v =>
+        v.class("start-github")
+        v.text("Discord ")
+        hero_out_arrow(mut v)
+    }
+    v.a("https://github.com/anomalyco/blood/blob/HEAD/editors/README.md") { v =>
+        v.class("start-github")
+        v.text("Editors ")
+        hero_out_arrow(mut v)
+    }
+}
+
+priv fn hero_out_arrow(mut v: web.View<HeroMsg>) {
+    v.svg_el("svg", { v =>
+        v.class("bs-out")
+        v.attr("viewBox", "0 0 12 12")
+        v.attr("fill", "none")
+        v.attr("stroke", "currentColor")
+        v.attr("stroke-width", "1.5")
+        v.attr("stroke-linecap", "square")
+        v.attr("stroke-linejoin", "miter")
+        v.attr("aria-hidden", "true")
+        v.svg_el("path", { v =>
+            v.attr("d", "M2.25 9.75 9.5 2.5")
+            v.attr("vector-effect", "non-scaling-stroke")
+        })
+        v.svg_el("path", { v =>
+            v.attr("d", "M4.25 2.25H9.75V7.75")
+            v.attr("vector-effect", "non-scaling-stroke")
+        })
+    })
+}
+
+priv fn hero_cmd_text(tab: u32) -> str {
+    if tab == 0u32 {
+        "Set up Blood from https://github.com/anomalyco/blood and read its skill."
+    } else {
+        "curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh &&\n  sh install.sh\nexport PATH=\"$$HOME/.blood/bin:$$PATH\"\nblood new hello && cd hello && blood test && blood run"
     }
 }
 
 priv fn hero_pointer(s: HeroState, value: str) -> (f32, f32) {
     let pe = web.PointerEvent.parse(value)
-    let rw = if pe.width > 1.0 { pe.width.to_f32() } else { s.w }
-    let rh = if pe.height > 1.0 { pe.height.to_f32() } else { s.h }
-    (std.f32.min(1.0, std.f32.max(0.0, pe.x.to_f32() / rw)), std.f32.min(1.0, std.f32.max(0.0, pe.y.to_f32() / rh)))
+    let vw = if s.w > 1.0 { s.w } else { 1280.0 }
+    let hw = if pe.width > 1.0 { pe.width.to_f32() } else { vw }
+    let head_left = (vw - hw) * 0.5
+    let cx = head_left + pe.x.to_f32()
+    let cy = pe.y.to_f32() + 160.0
+    let ch = if s.h > 1.0 { s.h } else { 779.0 }
+    let nx = std.f32.min(1.0, std.f32.max(0.0, cx / vw))
+    let ny = std.f32.min(1.0, std.f32.max(0.0, cy / ch))
+    (nx, ny)
 }
 
 priv fn hero_wake(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
@@ -211,129 +621,57 @@ priv fn hero_wake(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
     }
 }
 
-priv fn hero_parse_u64_at(body: str, from: u64) -> Option<u64> {
-    let n = body.len()
-    let i = from
-    while i < n && (body.byte(i) == 32u8 || body.byte(i) == 9u8) { i += 1u64 }
-    let first = i
-    let val: u64 = 0u64
-    while i < n {
-        let c = body.byte(i)
-        if c < 48u8 || c > 57u8 { break }
-        if val > 900_719_925_474_099u64 { return .None }
-        val = val * 10u64 + (c - 48u8).to_u64()
-        if val > 9_007_199_254_740_991u64 { return .None }
-        i += 1u64
-    }
-    if i == first { .None } else { .Some(val) }
-}
-
-priv fn hero_parse_stars(body: str) -> Option<u64> {
-    let i = body.find("\"count\":") ?? std.u64.MAX
-    if i != std.u64.MAX { return hero_parse_u64_at(body, i + 8u64) }
-    let j = body.find("\"stars\":") ?? std.u64.MAX
-    if j != std.u64.MAX { return hero_parse_u64_at(body, j + 8u64) }
-    .None
-}
-
 priv fn hero_paint(mut s: HeroState, mut cmds: web.Cmds<HeroMsg>) {
-    let c = web.Canvas2d.new()
-    hero_draw_canvas(s, mut c)
-    let cb = c.to_vec()
-    cmds.canvas2d_bytes("#cv-hero", cb.view_of())
     let g = web.GpuBuf.new()
     hero_draw_gpu(mut s, mut g)
     let gb = g.to_vec()
     cmds.gpu_bytes("#cv-hero-gl", gb.view_of())
 }
 
+priv fn hero_emerge(t: f32) -> f32 {
+    let x = std.f32.min(1.0, std.f32.max(0.0, (t - 0.4) / 14.0))
+    let q = 1.0 - x
+    1.0 - q * q * std.f32.sqrt(q)
+}
+
+priv fn hero_drop_pos(s: HeroState) -> (f32, f32) {
+    let w = s.w
+    let g = std.f32.min(48.0, std.f32.max(16.0, w * 0.04))
+    let content_w = std.f32.min(w - 2.0 * g, 1200.0)
+    let content_x = (w - content_w) * 0.5
+    let cap = std.f32.min(48.0, content_w / 3.695)
+    let drop_w = cap * 316.0 / 450.54
+    let dx = content_x + drop_w * 0.5
+    let pad_top = std.f32.min(120.0, std.f32.max(56.0, w * 0.07))
+    let dy = 160.0 + pad_top + cap * 0.62
+    (dx, dy)
+}
+
 priv fn hero_draw_gpu(mut s: HeroState, mut g: web.GpuBuf) {
-    g.resize(s.w, s.h, s.dpr)
-    if !s.gpu_init { g.create_frag_program(1u32, hero_frag_glsl()); s.gpu_init = true }
+    let dpr = s.dpr
+    let budget = std.f32.sqrt(1100000.0 / std.f32.max(1.0, s.w * s.h))
+    let scale = std.f32.min(dpr * 0.5, budget)
+    g.resize(s.w, s.h, scale)
+    if !s.gpu_init {
+        g.create_frag_program(1u32, hero_frag_glsl())
+        s.gpu_init = true
+    }
+    let (dx, dy) = hero_drop_pos(s)
+    let age = if s.ripple_strength > 0.0 { s.ripple_age } else { -1.0 }
+    let active = if s.has_ptr { 1.0 } else { 0.0 }
+    let emerge = if s.reduced { 1.0 } else { hero_emerge(s.time) }
     g.use_program(1u32)
-    g.uniform_2f("u_res", s.w, s.h)
+    g.uniform_2f("u_res", s.w * scale, s.h * scale)
+    g.uniform_1f("u_scale", scale)
     g.uniform_1f("u_time", s.time)
-    g.uniform_2f("u_ptr", s.px, 1.0 - s.py)
-    g.uniform_1f("u_pulse", s.pulse)
+    g.uniform_1f("u_emerge", emerge)
+    g.uniform_1f("u_stir", if s.reduced { 0.0 } else { s.stir })
+    g.uniform_3f("u_ptr", s.ptr_x, s.ptr_y, active)
+    g.uniform_2f("u_drop", dx, dy)
+    g.uniform_4f("u_pulse", s.ripple_x, s.ripple_y, age, s.ripple_strength)
     g.draw_fullscreen()
 }
 
 priv fn hero_frag_glsl() -> str {
-    "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nout vec4 fragColor;\nuniform float u_time;\nuniform vec2 u_res;\nuniform vec2 u_ptr;\nuniform float u_pulse;\nfloat hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }\nfloat noise(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f); return mix(mix(hash(i),hash(i+vec2(1.0,0.0)),u.x), mix(hash(i+vec2(0.0,1.0)),hash(i+vec2(1.0,1.0)),u.x), u.y); }\nfloat fbm(vec2 p){ float v=0.0; float a=0.5; mat2 r=mat2(0.8,0.6,-0.6,0.8); for(int i=0;i<5;i++){ v+=a*noise(p); p=r*p*2.03+11.7; a*=0.5; } return v; }\nvoid main(){ vec2 uv=v_uv; float aspect=u_res.x/max(u_res.y,1.0); vec2 p=(uv-0.5)*vec2(aspect,1.0); float t=u_time; vec2 q=p*2.4; vec2 warp=vec2(fbm(q+vec2(0.0,t*0.12)), fbm(q+vec2(3.1,-t*0.1))); float ink=fbm(q+warp*(1.1+u_pulse*0.35)+vec2(t*0.05,0.0)); float field=smoothstep(0.28,0.86,ink); vec2 pd=(uv-u_ptr)*vec2(aspect,1.0); float glow=exp(-dot(pd,pd)*7.0); float wav=sin(length(pd)*26.0-t*5.0+u_pulse*3.0)*0.5+0.5; float ripple=wav*exp(-length(pd)*5.0)*(0.35+u_pulse*0.5); vec3 bg=vec3(11.0,9.0,9.0)/255.0; vec3 wine=vec3(96.0,10.0,22.0)/255.0; vec3 crimson=vec3(224.0,30.0,50.0)/255.0; vec3 ember=vec3(255.0,66.0,84.0)/255.0; float beat=0.5+0.5*sin(t*1.7+u_pulse*4.0); vec3 col=bg; col=mix(col,wine,field*0.85); col+=crimson*(field*field*(0.35+0.25*beat)+glow*(0.30+u_pulse*0.45)); col+=ember*(ripple*0.35+glow*glow*0.18*(0.6+u_pulse)); float vig=1.0-smoothstep(0.25,0.98,length(p)); col*=0.55+0.45*vig; fragColor=vec4(col,1.0); }"
-}
-
-priv fn hero_draw_canvas(s: HeroState, mut c: web.Canvas2d) {
-    let w: f32 = s.w
-    let h: f32 = s.h
-    let t: f32 = s.time
-    c.size(w, h, s.dpr); c.fill_rgba(11u8, 9u8, 9u8, 1.0); c.fill_rect(0.0, 0.0, w, h)
-    let fx: f32 = w * 0.34 + (std.f32.sin(t * 0.37) * 0.05 + (s.px - 0.5) * 0.10) * w
-    let fy: f32 = h * 0.52 + (std.f32.cos(t * 0.29) * 0.06 + (s.py - 0.5) * 0.10) * h
-    let radius: f32 = std.f32.max(w, h) * (0.60 + 0.05 * std.f32.sin(t * 0.6) + s.pulse * 0.14)
-    c.radial_grad_fill(fx, fy, 0.0, fx, fy, radius, "rgba(224,30,50,0.42)", "rgba(11,9,9,0.0)")
-    c.fill_rect(0.0, 0.0, w, h)
-    if s.has_ptr {
-        let gx: f32 = s.px * w
-        let gy: f32 = s.py * h
-        let gr: f32 = 70.0 + s.pulse * 80.0
-        c.radial_grad_fill(gx, gy, 0.0, gx, gy, gr, "rgba(255,66,84,0.30)", "rgba(11,9,9,0.0)")
-        c.fill_rect(0.0, 0.0, w, h)
-    }
-    for k in 0..3u64 {
-        let kf: f32 = k.to_f32()
-        let ph: f32 = t * (0.24 + kf * 0.07) + kf * 1.7
-        let y0: f32 = h * (0.26 + kf * 0.20) + std.f32.sin(ph) * h * 0.09
-        c.begin_path(); c.move_to(-12.0, y0)
-        c.bezier_to(w * 0.32, y0 - 34.0 + std.f32.sin(ph + 0.7) * 26.0, w * 0.66, y0 + 34.0 + std.f32.cos(ph) * 26.0, w + 12.0, y0 + std.f32.sin(ph + 1.3) * 16.0)
-        c.stroke_rgba(224u8, 30u8, 50u8, 0.14 + s.pulse * 0.10); c.line_width(1.2 + kf * 0.5); c.stroke()
-    }
-    let spacing: f32 = 26.0
-    let cols: u64 = (w / spacing).to_u64() + 1u64
-    let rows: u64 = (h / spacing).to_u64() + 1u64
-    let pxm: f32 = s.px * w
-    let pym: f32 = s.py * h
-    let reach: f32 = std.f32.max(w, h) * 0.62
-    for b in 0..5u64 {
-        let rr: f32 = 0.65 + b.to_f32() * 0.62
-        c.begin_path()
-        for j in 0..rows {
-            for i in 0..cols {
-                let x: f32 = i.to_f32() * spacing + spacing * 0.5
-                let y: f32 = j.to_f32() * spacing + spacing * 0.5
-                let dx: f32 = x - fx
-                let dy: f32 = y - fy
-                let d: f32 = std.f32.sqrt(dx * dx + dy * dy)
-                let wave: f32 = 0.5 + 0.5 * std.f32.sin(d * 0.045 - t * 2.1 + s.pulse * 3.0)
-                let field: f32 = std.f32.max(0.0, 1.0 - d / reach)
-                let v: f32 = wave * (0.22 + field * 0.95) + s.pulse * field * 0.35
-                let val = if s.has_ptr {
-                    let pdx: f32 = x - pxm
-                    let pdy: f32 = y - pym
-                    let pd: f32 = std.f32.sqrt(pdx * pdx + pdy * pdy)
-                    v + std.f32.max(0.0, 1.0 - pd / 116.0) * (0.50 + s.pulse * 0.50)
-                } else { v }
-                let level: u32 = std.f32.min(4.99, std.f32.max(0.0, val * 5.0)).to_u32()
-                if level == b.to_u32() { c.move_to(x + rr, y); c.arc(x, y, rr, 0.0, 6.2831855, false) }
-            }
-        }
-        if b == 0u64 { c.fill_rgba(243u8, 239u8, 230u8, 0.10) }
-        else if b == 1u64 { c.fill_rgba(243u8, 239u8, 230u8, 0.18) }
-        else if b == 2u64 { c.fill_rgba(243u8, 239u8, 230u8, 0.30) }
-        else if b == 3u64 { c.fill_rgba(224u8, 30u8, 50u8, 0.45) }
-        else { c.fill_rgba(255u8, 66u8, 84u8, 0.78) }
-        c.fill()
-    }
-    if s.ripple < 1.0 {
-        let rx: f32 = s.ripple_x * w
-        let ry: f32 = s.ripple_y * h
-        let rr: f32 = 10.0 + s.ripple * std.f32.min(w, h) * 0.62
-        let alpha: f32 = std.f32.max(0.0, 1.0 - s.ripple) * 0.85
-        c.begin_path(); c.arc(rx, ry, rr, 0.0, 6.2831855, false)
-        c.stroke_rgba(255u8, 66u8, 84u8, alpha); c.line_width(2.2); c.stroke()
-        c.begin_path(); c.arc(rx, ry, rr * 0.62, 0.0, 6.2831855, false)
-        c.stroke_rgba(224u8, 30u8, 50u8, alpha * 0.6); c.line_width(1.2); c.stroke()
-    }
-    c.begin_path(); c.arc(fx, fy, 3.5 + s.pulse * 4.0, 0.0, 6.2831855, false)
-    c.fill_rgba(255u8, 66u8, 84u8, 0.85); c.fill()
-    c.stroke_rgba(43u8, 36u8, 36u8, 1.0); c.line_width(1.0); c.stroke_rect(0.5, 0.5, w - 1.0, h - 1.0)
+    "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nout vec4 fragColor;\nuniform vec2 u_res;\nuniform float u_scale;\nuniform float u_time;\nuniform float u_emerge;\nuniform float u_stir;\nuniform vec3 u_ptr;\nuniform vec2 u_drop;\nuniform vec4 u_pulse;\nfloat hash(vec2 p){ p=fract(p*vec2(123.34,456.21)); p+=dot(p,p+45.32); return fract(p.x*p.y); }\nfloat vn(vec2 p){ vec2 i=floor(p), f=fract(p); vec2 u=f*f*(3.0-2.0*f); return mix(mix(hash(i),hash(i+vec2(1.0,0.0)),u.x), mix(hash(i+vec2(0.0,1.0)),hash(i+vec2(1.0,1.0)),u.x), u.y); }\nfloat fbm2(vec2 p){ return vn(p)*0.62 + vn(p*2.07+vec2(0.31,0.67))*0.38; }\nvoid main(){\n  vec2 view = u_res / max(u_scale, 1.0);\n  vec2 p = vec2(gl_FragCoord.x, u_res.y - gl_FragCoord.y) / max(u_scale, 1.0);\n  float U = min(view.x, view.y);\n  float t = u_time;\n  float emerge = clamp(u_emerge, 0.0, 1.0);\n  vec2 pp = u_ptr.xy * view;\n  vec2 dp = p - pp;\n  float near_ptr = exp(-dot(dp,dp)/(0.05*U*U)) * u_ptr.z;\n  vec2 disp = vec2(0.0);\n  float swell = 0.0;\n  float bloom = 0.0;\n  float age = u_pulse.z;\n  if (age >= 0.0 && age < 2.5) {\n    float k = age / 2.5;\n    vec2 q = p - u_pulse.xy * view;\n    float dist = length(q);\n    vec2 dir = q / max(dist, 1.0);\n    float reach = (0.015 + 0.66 * (1.0 - pow(1.0 - k, 2.0))) * 900.0;\n    float band = (0.09 + 0.18 * k) * 900.0;\n    vec2 s0 = p / 900.0;\n    float warpN = (fbm2(s0 * 0.85 + vec2(t * 0.018)) - 0.5) * 92.0;\n    float off = (dist + warpN - reach) / band;\n    float w = exp(-off * off) * pow(1.0 - k, 1.35) * smoothstep(0.0, 0.08, k) * u_pulse.w;\n    vec2 tang = vec2(-dir.y, dir.x);\n    disp += (dir * 54.0 + tang * (warpN * 0.24)) * w;\n    swell += w;\n    float bloomStr = max(0.0, u_pulse.w - 0.95);\n    if (bloomStr > 0.0) {\n      float rad = 36.0 + 175.0 * (1.0 - pow(1.0 - k, 2.4));\n      float fringe = (fbm2(s0 * 2.1 + vec2(-t * 0.025)) - 0.5) * 68.0;\n      float core = exp(-pow(max(0.0, dist + fringe) / rad, 2.0));\n      bloom += core * smoothstep(0.0, 0.05, k) * pow(1.0 - k, 1.45) * bloomStr;\n    }\n  }\n  swell = 1.0 - exp(-swell * 1.15);\n  bloom = 1.0 - exp(-bloom * 1.9);\n  vec2 s = p / 900.0;\n  vec2 pdisp = dp * near_ptr * (0.25 + 0.75 * u_stir) * 24.0;\n  vec2 sq = (p - disp - pdisp) / 900.0;\n  float a = clamp((vn(s * 0.3 + vec2(0.17,0.53)) * 0.75 + vn(s * 0.7 + vec2(0.6,0.2)) * 0.25 - 0.25) / 0.5, 0.0, 1.0);\n  float lc = smoothstep(a * 0.6, a * 0.6 + 0.4, emerge);\n  float fx = vn(sq * 0.42 + vec2(t * 0.008, 0.0)) - 0.5;\n  float fy = vn(sq * 0.42 + vec2(0.5, 0.9) - vec2(0.0, t * 0.007)) - 0.5;\n  vec2 sp = sq * vec2(0.3, 0.16) + vec2(fx, fy) * 0.18;\n  float m = vn(sp + vec2(t * 0.0009, -t * 0.0013)) * 0.68\n    + vn(sp * 2.07 + vec2(0.31, 0.67 - t * 0.0021)) * 0.25\n    + vn(sp * 4.13 + vec2(0.83, 0.19)) * 0.07;\n  vec2 sd = (p - u_drop - vec2(150.0, 190.0)) / vec2(520.0, 430.0);\n  m += 0.17 * exp(-dot(sd, sd));\n  float pool = smoothstep(0.45, 0.75, m);\n  float body = 0.8 + 0.2 * vn(sq * 1.1 + vec2(fx, fy) * 0.8 + vec2(0.0, t * 0.004));\n  float silt = 0.035 + 0.085 * smoothstep(0.35, 0.8, vn(sq * 0.35 + vec2(fx, fy) + vec2(-t * 0.003, t * 0.002)));\n  float dens = (pool * body + silt) * pow(lc, 0.7);\n  vec2 rd = p - u_drop;\n  float near = exp(-dot(rd, rd) / (0.11 * 900.0 * 900.0));\n  float stir = clamp(length(disp + pdisp * 0.5) / (0.025 * U), 0.0, 1.0);\n  dens *= 0.62 + 0.58 * near + 0.30 * stir + 0.12 * near_ptr + 0.2 * u_stir * near + 0.68 * swell;\n  dens = clamp(dens + 0.04 * stir + 0.58 * bloom, 0.0, 1.0);\n  vec3 bg = vec3(10.0) / 255.0;\n  vec3 wine = vec3(28.0, 7.0, 11.0) / 255.0;\n  vec3 col = mix(bg, wine, dens);\n  col += vec3(28.0, 4.0, 8.0) / 255.0 * swell * smoothstep(0.05, 0.48, dens);\n  col += vec3(72.0, 10.0, 20.0) / 255.0 * bloom * (0.35 + 0.65 * smoothstep(0.08, 0.62, dens));\n  col += vec3(52.0, 8.0, 16.0) / 255.0 * near_ptr * (0.04 + 0.08 * u_stir);\n  float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));\n  col += (ign - 0.5) / 255.0 * smoothstep(0.0, 0.04, dens);\n  fragColor = vec4(col, 1.0);\n}"
 }

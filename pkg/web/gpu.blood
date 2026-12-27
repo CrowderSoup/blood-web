@@ -49,6 +49,8 @@ pub const GPU_OP_DRAW_FULLSCREEN: u8 = 23u8
 pub const GPU_OP_DELETE_PROGRAM: u8 = 24u8
 pub const GPU_OP_DELETE_BUFFER: u8 = 25u8
 pub const GPU_OP_DELETE_TEXTURE: u8 = 26u8
+pub const GPU_OP_UNIFORM_1FV: u8 = 27u8
+pub const GPU_OP_UNIFORM_4FV: u8 = 28u8
 
 /// Reusable batch encoder for `BWGL` v1 frames.
 pub struct GpuBuf {
@@ -333,5 +335,21 @@ pub fn GpuBuf.delete_buffer(mut b: GpuBuf, id: u32) {
 pub fn GpuBuf.delete_texture(mut b: GpuBuf, id: u32) {
     b.ops.push_byte(GPU_OP_DELETE_TEXTURE)
     b.push_var(id)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.uniform_1fv(mut b: GpuBuf, name: str, vals: [f32]) {
+    b.ops.push_byte(GPU_OP_UNIFORM_1FV)
+    b.push_str_ref(name)
+    b.push_var(vals.len().to_u32())
+    for i in 0..vals.len() { b.push_f32(vals[i]) }
+    b.count += 1u32
+}
+
+pub fn GpuBuf.uniform_4fv(mut b: GpuBuf, name: str, vals: [f32]) {
+    b.ops.push_byte(GPU_OP_UNIFORM_4FV)
+    b.push_str_ref(name)
+    b.push_var(vals.len().to_u32())
+    for i in 0..vals.len() { b.push_f32(vals[i]) }
     b.count += 1u32
 }

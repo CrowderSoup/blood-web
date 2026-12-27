@@ -28,6 +28,8 @@ const OP_DRAW_FULLSCREEN = 23;
 const OP_DELETE_PROGRAM = 24;
 const OP_DELETE_BUFFER = 25;
 const OP_DELETE_TEXTURE = 26;
+const OP_UNIFORM_1FV = 27;
+const OP_UNIFORM_4FV = 28;
 
 const BLEND_NONE = 0;
 const BLEND_ALPHA = 1;
@@ -380,6 +382,16 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       const id = u();
       const entry = st.textures.get(id);
       if (entry) { gl.deleteTexture(entry.tex); st.textures.delete(id); }
+    } else if (op === OP_UNIFORM_1FV) {
+      const name = strRef(), n = u(), vals = new Float32Array(n);
+      for (let k = 0; k < n; k++) vals[k] = f();
+      const e = currentEntry(st);
+      if (e) gl.uniform1fv(uniformLoc(e, name), vals);
+    } else if (op === OP_UNIFORM_4FV) {
+      const name = strRef(), n = u(), vals = new Float32Array(n);
+      for (let k = 0; k < n; k++) vals[k] = f();
+      const e = currentEntry(st);
+      if (e) gl.uniform4fv(uniformLoc(e, name), vals);
     } else {
       throw new Error("blood-gpu: unknown BWGL op " + op);
     }

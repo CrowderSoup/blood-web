@@ -141,6 +141,7 @@ pub struct Document {
     pub lang: str
     pub html_class: str
     pub body_class: str
+    pub body_style: str
     pub head: Head
     pub body_html: str
     pub tier: Tier
@@ -160,6 +161,7 @@ pub fn Document.from_view<Msg>(move head: Head, v: View<Msg>) -> Document {
         lang: "en",
         html_class: "",
         body_class: "",
+        body_style: "",
         head: move head,
         body_html: move body_html,
         tier: v.tier,
@@ -200,6 +202,11 @@ pub fn Document.render(d: Document) -> str {
     if !d.body_class.is_empty() {
         out.push_str(" class=\"")
         push_escaped(mut out, d.body_class)
+        out.push_byte('"')
+    }
+    if !d.body_style.is_empty() {
+        out.push_str(" style=\"")
+        push_escaped(mut out, d.body_style)
         out.push_byte('"')
     }
     out.push_str(">\n")

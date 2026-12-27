@@ -172,6 +172,7 @@ export function applyCanvas2d(canvas, bytes) {
       case 45: target = main; ctx = mainCtx; break;
       case 46: { // draw_offscreen(slot, dx, dy, dw, dh)
         const slot = u(), dx = f(), dy = f(), dw = f(), dh = f();
+        if (!slots) slots = offscreen.get(main);
         const c = slots && slots.get(slot);
         if (c) ctx.drawImage(c, dx, dy, dw, dh);
         break;
