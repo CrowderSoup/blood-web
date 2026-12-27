@@ -224,7 +224,12 @@ priv fn site_rewrite_css(css: str) -> str {
     let d = c.replace("url(./footer-signature.svg)", "url(../footer-signature.svg)")
     let e = d.replace("url(\"./footer-signature.svg\")", "url(\"../footer-signature.svg\")")
     let f = e.replace("url('./footer-signature.svg')", "url('../footer-signature.svg')")
-    f
+    let g = f.replace("url(/fonts/", "url(../fonts/")
+    let h = g.replace("url(\"/fonts/", "url(\"../fonts/")
+    let i = h.replace("url('/fonts/", "url('../fonts/")
+    let j = i.replace("url(/footer-signature.svg)", "url(../footer-signature.svg)")
+    let k = j.replace("url(\"/footer-signature.svg\")", "url(\"../footer-signature.svg\")")
+    k.replace("url('/footer-signature.svg')", "url('../footer-signature.svg')")
 }
 
 priv fn site_bundle_home_css(blood_repo: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
