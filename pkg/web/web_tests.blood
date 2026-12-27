@@ -293,3 +293,216 @@ test "View.island_of, island_client_only, and broadcast_sticky" {
     assert raw[16u64] == web.OP_CMD
     assert raw[17u64] == web.CMD_BROADCAST_STICKY
 }
+
+priv fn draw_rows(from: u64, to: u64, mut v: web.View<Msg>) {
+    v.ul { v =>
+        for i in from..to {
+            v.li { v =>
+                v.key("r-$i")
+                v.on_click(.Child(.Pick(i.to_u32())))
+                v.text("row $i")
+            }
+        }
+    }
+}
+
+priv fn draw_field(val: str, on: bool, mut v: web.View<Msg>) {
+    v.input { v => v.value_prop(val); v.checked_prop(on) }
+}
+
+priv fn draw_memo(extra: bool, mut v: web.View<Msg>) {
+    v.div { v =>
+        if extra { v.button { v => v.key("extra"); v.on_click(.Dec) } }
+        v.section { v =>
+            v.key("memo")
+            v.rev(7u64)
+            v.button { v => v.on_click(.Inc) }
+        }
+    }
+}
+
+priv fn step(mut n: i32, move msg: Msg, _ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    match msg {
+        .Inc => {
+            n += 1i32
+            cmds.raf(7u32)
+            if n < 3i32 { cmds.send(.Inc) }
+            true
+        }
+        .Dec => {
+            cmds.prevent_default()
+            cmds.send(.Child(.Pick(0u32)))
+            false
+        }
+        .Child(_) => false,
+    }
+}
+
+priv fn spin(mut n: i32, move _msg: Msg, _ev: web.Event, mut cmds: web.Cmds<Msg>) -> bool {
+    n += 1i32
+    cmds.send(.Inc)
+    true
+}
+
+priv fn boot(mut n: i32, mut cmds: web.Cmds<Msg>) {
+    n += 5i32
+    cmds.raf(1u32)
+}
+
+test "attr and prop_str refuse HTML sinks, handlers and unsafe URLs" {
+    let v = web.View.new<Msg>()
+    let _ = v.open("a")
+    v.prop_str("innerHTML", "<img>")
+    v.prop_str("OuterHTML", "<img>")
+    v.prop_str("srcdoc", "<p>x</p>")
+    v.prop_str("onclick", "alert(1)")
+    v.prop_str("ONCLICK", "alert(1)")
+    v.prop_str("href", "javascript:alert(1)")
+    v.prop_str("formAction", "Java\tScript:alert(1)")
+    v.prop_str("data", "data:text/html,x")
+    v.attr("formaction", "javascript:alert(1)")
+    v.attr("xlink:href", "javascript:alert(1)")
+    v.attr("background", "vbscript:x")
+    assert v.attrs.is_empty()
+    v.prop_str("value", "javascript:ok as text")
+    v.prop_str("href", "https://example.com")
+    v.prop_str("href", "/docs")
+    assert v.attrs.len() == 3u64
+    v.close()
+}
+
+test "controlled props are re-sent on update but not on resume_from" {
+    let rec = web.Reconciler.new<Msg>()
+    let ops = web.OpBuf.new()
+    let v0 = web.View.new<Msg>()
+    draw_field("abc", true, mut v0)
+    rec.mount(move v0, mut ops)
+    ops.clear()
+    let v1 = web.View.new<Msg>()
+    draw_field("abc", true, mut v1)
+    rec.update(move v1, mut ops)
+    assert ops.count == 2u32
+    assert ops.count_opcode(web.OP_SET_PROP_STR) == 1u32
+    assert ops.count_opcode(web.OP_SET_PROP_BOOL) == 1u32
+
+    ops.clear()
+    let ssr = web.View.new<Msg>()
+    draw_field("abc", true, mut ssr)
+    let next = web.View.new<Msg>()
+    draw_field("abc", false, mut next)
+    rec.resume_from(move ssr, move next, mut ops)
+    assert ops.count == 2u32
+    assert ops.count_opcode(web.OP_ADOPT) == 1u32
+    assert ops.count_opcode(web.OP_SET_PROP_BOOL) == 1u32
+}
+
+test "handler slots stay stable when keyed rows shift" {
+    let rec = web.Reconciler.new<Msg>()
+    let ops = web.OpBuf.new()
+    let v0 = web.View.new<Msg>()
+    draw_rows(0u64, 50u64, mut v0)
+    rec.mount(move v0, mut ops)
+    assert ops.count_opcode(web.OP_BIND_EVENT) == 50u32
+
+    // Remove the first row: one OP_REMOVE and nothing else.
+    ops.clear()
+    let v1 = web.View.new<Msg>()
+    draw_rows(1u64, 50u64, mut v1)
+    rec.update(move v1, mut ops)
+    assert ops.count == 1u32
+    assert ops.count_opcode(web.OP_BIND_EVENT) == 0u32
+    assert rec.binding_index(0u32).is_none()
+    assert rec.binding_index(999u32).is_none()
+    for i in 1u64..50u64 {
+        let idx = rec.binding_index(i.to_u32()) ?? 0u64
+        assert idx + 1u64 == i
+        assert rec.current.bindings[idx].msg == Msg.Child(.Pick(i.to_u32()))
+    }
+
+    // Drop row 1 and append row 50: the new row takes freed slot 0, not slot 1 freed by this batch.
+    ops.clear()
+    let v2 = web.View.new<Msg>()
+    draw_rows(2u64, 51u64, mut v2)
+    rec.update(move v2, mut ops)
+    assert ops.count_opcode(web.OP_BIND_EVENT) == 1u32
+    assert (rec.binding_index(0u32) ?? 0u64) == 48u64
+    assert rec.current.bindings[48u64].msg == Msg.Child(.Pick(50u32))
+    assert rec.binding_index(1u32).is_none()
+}
+
+test "memoized subtrees keep their handler slots" {
+    let rec = web.Reconciler.new<Msg>()
+    let ops = web.OpBuf.new()
+    let v0 = web.View.new<Msg>()
+    draw_memo(false, mut v0)
+    rec.mount(move v0, mut ops)
+    ops.clear()
+    let v1 = web.View.new<Msg>()
+    draw_memo(true, mut v1)
+    rec.update(move v1, mut ops)
+    assert ops.count_opcode(web.OP_BIND_EVENT) == 1u32
+    assert (rec.binding_index(0u32) ?? 9u64) == 1u64
+    assert rec.current.bindings[1u64].msg == Msg.Inc
+    assert (rec.binding_index(1u32) ?? 9u64) == 0u64
+}
+
+test "IslandHost dispatch drains Cmds.send and skips the diff when clean" {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let host = web.IslandHost.new<i32, Msg>(0i32)
+    let v0 = web.View.new<Msg>()
+    draw_counter(host.state, mut v0)
+    assert host.mount(move v0, mut buf) > 16u32
+
+    // .Inc chains two more .Inc messages: one text patch, every host command kept.
+    assert host.dispatch_msg(.Inc, web.Event.empty(), step, draw_counter, mut buf) > 16u32
+    assert host.state == 3i32
+    assert host.ops.count_opcode(web.OP_CMD) == 3u32
+    assert host.ops.count_opcode(web.OP_SET_TEXT) == 1u32
+    assert host.cmds.queued.is_empty()
+
+    // Slot 0 is .Dec: clean, so only the event control op goes out.
+    assert host.dispatch(0u32, "", step, draw_counter, mut buf) > 16u32
+    assert host.ops.count == 1u32
+    assert host.ops.count_opcode(web.OP_PREVENT_DEFAULT) == 1u32
+    assert host.dispatch(99u32, "", step, draw_counter, mut buf) == 0u32
+
+    // A self-sending loop stops at the drain limit.
+    host.state = 0i32
+    assert host.dispatch_msg(.Inc, web.Event.empty(), spin, draw_counter, mut buf) > 16u32
+    assert host.state == 65i32
+    assert host.cmds.queued.is_empty()
+}
+
+test "IslandHost.resume_with adopts the server tree before init changes state" {
+    let buf: [u8; 1024] = [0u8; 1024]
+    let host = web.IslandHost.new<i32, Msg>(0i32)
+    assert host.resume_with(boot, draw_counter, mut buf) > 16u32
+    assert host.state == 5i32
+    assert host.ops.count_opcode(web.OP_ADOPT) == 7u32
+    assert host.ops.count_opcode(web.OP_CREATE_EL) == 0u32
+    assert host.ops.count_opcode(web.OP_SET_TEXT) == 1u32
+    assert host.ops.count_opcode(web.OP_CMD) == 1u32
+}
+
+test "streaming chunks work under a strict CSP and escape hole ids" {
+    let fill = web.View.new<Msg>()
+    fill.span { v => v.text("42") }
+    let csp = web.stream_chunk_csp("stats", fill)
+    assert csp == "<template data-bw-fill=\"stats\"><span>42</span></template>\n"
+    let signed = web.stream_chunk_nonce("stats", fill, "abc")
+    assert signed.contains("<script nonce=\"abc\">window.__bw_swap&&__bw_swap(\"stats\")</script>")
+    assert web.stream_chunk_nonce("stats", fill, "") == csp
+    let hostile = web.stream_chunk("x\");alert(1);//</script>", fill)
+    assert hostile.contains("data-bw-fill=\"x&quot;);alert(1);//&lt;/script&gt;\"")
+    assert hostile.contains("__bw_swap(\"x\\\");alert(1);//\\u003c/script\\u003e\")")
+
+    let page = web.View.new<web.NoMsg>()
+    page.hole("stats", { v => v.text("loading") })
+    let h = web.Head.new("Stream")
+    h.strict_csp = true
+    let doc = web.Document.from_view(move h, page)
+    assert doc.tier is .Ops
+    let html = doc.render()
+    assert html.contains("<script type=\"module\" async src=\"/blood-dom.js\"></script>")
+    assert !html.contains("<script>")
+}

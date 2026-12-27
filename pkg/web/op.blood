@@ -91,6 +91,11 @@ pub const CMD_SET_DOC_ATTR: u8 = 24u8
 pub const CMD_LOAD_STYLE: u8 = 25u8
 pub const CMD_BOOT_ISLAND: u8 = 26u8
 pub const CMD_BROADCAST_STICKY: u8 = 27u8
+pub const CMD_FETCH_EX: u8 = 28u8
+pub const CMD_FETCH_ABORT: u8 = 29u8
+
+/// Encoder-only `HostCmd` kind (see `OpBuf.cmd_bytes`); it never reaches the wire.
+pub const CMD_BIN_PREFIX: u8 = 0u8
 
 pub const HOST_RAF: u8 = 1u8
 pub const HOST_TIMEOUT: u8 = 2u8
@@ -117,6 +122,7 @@ pub struct OpBuf {
     priv ops: std.bytes.Bytes
     priv strs: std.bytes.Bytes
     priv flags: u16
+    priv prefix_len: u32
     pub count: u32
 }
 
@@ -125,6 +131,7 @@ pub fn OpBuf.new() -> OpBuf {
         ops: std.bytes.Bytes.new(),
         strs: std.bytes.Bytes.new(),
         flags: 0u16,
+        prefix_len: 0u32,
         count: 0u32,
     }
 }
@@ -133,6 +140,7 @@ pub fn OpBuf.clear(mut b: OpBuf) {
     b.ops.clear()
     b.strs.clear()
     b.flags = 0u16
+    b.prefix_len = 0u32
     b.count = 0u32
 }
 
@@ -345,10 +353,18 @@ pub fn OpBuf.cmd_str(mut b: OpBuf, kind: u8, req_id: u32, payload: str) {
     b.count += 1u32
 }
 
+/// Appends a binary command. `CMD_BIN_PREFIX` writes no op: its bytes are joined to the front
+/// of the next `cmd_bytes` payload.
 pub fn OpBuf.cmd_bytes(mut b: OpBuf, kind: u8, req_id: u32, payload: [u8]) {
     b.flags = b.flags | FLAG_HAS_BIN_CMD
-    let off = b.strs.len().to_u32()
-    let len = payload.len().to_u32()
+    if kind == CMD_BIN_PREFIX {
+        b.strs.push_bytes(payload)
+        b.prefix_len += payload.len().to_u32()
+        return
+    }
+    let off = b.strs.len().to_u32() - b.prefix_len
+    let len = b.prefix_len + payload.len().to_u32()
+    b.prefix_len = 0u32
     b.strs.push_bytes(payload)
     b.ops.push_byte(OP_CMD)
     b.ops.push_byte(kind)
@@ -375,11 +391,9 @@ pub fn OpBuf.write_into(b: OpBuf, mut out: [u8]) -> u32 {
     out[7] = (b.flags >> 8u16).to_u8()
     put_u32_le(mut out, 8u64, ops_len.to_u32())
     put_u32_le(mut out, 12u64, str_len.to_u32())
-    let ov = b.ops.view_of()
-    for i in 0..ops_len { out[16u64 + i] = ov[i] }
-    let sv = b.strs.view_of()
     let base = 16u64 + ops_len
-    for i in 0..str_len { out[base + i] = sv[i] }
+    let _ = std.slice.copy_bytes(mut out[16u64..base], b.ops.view_of())
+    let _ = std.slice.copy_bytes(mut out[base..total], b.strs.view_of())
     total.to_u32()
 }
 

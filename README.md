@@ -3,65 +3,104 @@
 > [!WARNING]
 > This is experimental and very early — do not rely on it. It may change entirely or be removed without notice.
 
-Unified web framework for [Blood](https://github.com/anomalyco/blood) — one small kernel from a 0 KB static landing page to a fast client-side SPA.
+A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and islands in one language; each page ships only the runtime it uses, from **0 B of JS and WASM** up to a full client-side app.
 
-- **Design synthesis (20 tracks):** [`docs/research.md`](docs/research.md)
-- **Landing-page migration guide:** [`docs/migrating-a-landing-page.md`](docs/migrating-a-landing-page.md)
+- **No user-written JS or TS.** Apps are Blood only. The framework itself ships about 3,300 lines of dependency-free JS (six files in `js/`): a DOM patcher plus optional canvas, WebGL2, audio, and Worker adapters.
+- **Zero-import WASM.** Islands are freestanding `wasm32` with no host imports, no `wasm-bindgen`, and no Node, npm, or Vite in the build.
+- **Server HTML stays put.** Islands hydrate in place: the browser downloads the WASM, runs `init`, builds the view, and adopts the server's DOM nodes instead of recreating them.
 
-## Measured sizes (Dec 26, 2026)
+## What works today
 
-Built with `blood 0.0.23` (`--emit cdylib --target wasm32-unknown-unknown --opt z`), **zero host imports**, **zero `unsafe`**, and **no `wasm-opt`**:
+**Shipped and proven** by tests and the examples:
 
-| Artifact | Raw | Gzip (-9) | Brotli (-11) |
+| Feature | How |
+| --- | --- |
+| Static sites | `web_build.Site`: hashed assets, sitemap, `_headers`, build report |
+| Build-time SSR + in-place hydration | `View.island_of` renders an island with its own `draw`; the client adopts nodes by `data-b` and `<!--b:N-->` markers |
+| Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (copy, tabs, theme): `blood-dom.js`, **0 B WASM**. Tier 2: adds islands |
+| Many islands, one module | `bw_open_entry` picks the island; instances share the WASM |
+| Lazy loading | `.Load`, `.Idle`, `.Visible`, `.Interact`, and `.Manual` (booted by another island) |
+| Messages between islands | `broadcast`, and `broadcast_sticky` for islands that load later |
+| Browser graphics and audio | Canvas 2D, WebGL2, Web Audio, and `AudioWorklet` command buffers |
+| Edge handler | Cloudflare Worker adapter (`web.WorkerReq` / `WorkerAction`) |
+| Pure SPA | `bw_mount` with a keyed reconciler |
+
+**Early or partial.** These are helpers with unit tests. You bring the server:
+
+- `stream_chunk` and `Cell` holes for out-of-order streaming
+- `LiveSession` for server-driven UI over SSE
+- `Router` for matching URLs. There is no route derive, and apps handle history themselves (see `examples/crud`)
+
+**Not built:** `web.serve` or any other HTTP host, a dev server, and hot reload. Hydration is not resumability: every island runs `init` and builds its view once on load.
+
+## Measured sizes
+
+JS measured Dec 27, 2026:
+
+| File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
+| --- | --- | ---: | ---: | ---: |
+| `blood-dom.min.js` | Tier 1 and up | 27,750 B | 9,506 B | **8,579 B** |
+| `blood-canvas2d.min.js` | Canvas 2D | 5,308 B | 1,913 B | **1,711 B** |
+| `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
+| `blood-audio.min.js` | Web Audio | 8,306 B | 3,210 B | **2,936 B** |
+| `blood-worklet.min.js` | `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
+| `blood-worker.min.js` | Cloudflare Worker, never sent to browsers | 7,679 B | 2,894 B | **2,625 B** |
+
+WASM built with `blood 0.0.23` and `--opt z`, without `wasm-opt`:
+
+| Module | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` (full Tier 1 + Tier 2 + SSE runtime) | 9,742 B | 3,694 B (3.6 KiB) | **3,328 B (3.3 KiB)** |
-| `counter.wasm` (full keyed `Reconciler` + `IslandHost` + `std.hot`) | 57,259 B | 23,883 B (23.3 KiB) | **20,850 B (20.4 KiB)** |
-| `counter.wasm` (initial flat-diff Spike #1, `3ddf5a7`) | 38,593 B | 16,267 B (15.9 KiB) | **13,843 B (13.5 KiB)** |
-| `todo.wasm` (keyed list, `View.scope`, `form_parse`, events) | 74,540 B | 30,433 B (29.7 KiB) | **26,499 B (25.9 KiB)** |
+| `counter.wasm` | 71,551 B | 30,146 B | **25,747 B** |
+| `todo.wasm` (keyed list, forms, child component) | 88,421 B | 36,836 B | **31,396 B** |
+| `crud.wasm` (router, auth, forms, 1k-row list) | 157,151 B | 69,402 B | **59,943 B** |
 
-Example multi-page build (`examples/landing` → `target/landing-dist`):
+About 25 KB of Brotli is the floor for any island: it includes the allocator, the view builder, and the reconciler. For one tiny widget, hand-written JS is smaller. Islands on a page can share one module, so the floor is paid once.
+
+`examples/landing` shows the tiers on one site:
 
 | Route | Tier | JS | WASM |
 | --- | --- | --- | --- |
-| `/` | `1 (ops)` | `blood-dom.<hash>.js` (3.2 KiB br) | **0 B** |
-| `/demo` | `2 (wasm)` | `blood-dom.<hash>.js` (3.2 KiB br) | 2 lazy islands (`interact` + `visible`) |
-| `/privacy` | `0 (static)` | **0 B** (no `<script>` tag) | **0 B** |
-| `/404.html` | `0 (static)` | **0 B** (no `<script>` tag) | **0 B** |
+| `/privacy`, `/404.html` | 0 | **0 B** (no `<script>` tag) | **0 B** |
+| `/` | 1 | `blood-dom` | **0 B** |
+| `/demo` | 2 | `blood-dom` | 2 lazy islands |
 
-## Packages & layout
+## Layout
 
-- `pkg/web/` (`caps: []`, pure Blood, native + `wasm32`)
-  - `op.blood` — `BWOP` v1 binary DOM-patch encoder (LEB128 operands, UTF-8 string arena, SVG, props, `ADOPT`, `base64_encode`)
-  - `safe.blood` — sealed `SafeHtml`, `SafeUrl`, `Secret<T>`, HTML escaping, `escape_script_json`, safe attribute/URL checks (allows `:` in `data-*`)
-  - `view.blood` — `Tier`, `Cell<T, E>`, `CellScope`, `Event`, `Cmds<Msg>` (+ `Cmds.scope`), `IslandSpec`, `View<Msg>` (+ `View.scope`, `View.island`, `View.hole`, `View.cell`, `key`, `rev`)
-  - `html.blood` — HTML5 + SVG + attribute helpers, Tier 0 native browser helpers (`popover`, `command`), Tier 1 `ClientOp`s (`client_copy`, `client_tab`, `client_platform_tabs`, `client_theme_toggle`, `client_toggle_class`, `client_toggle_hidden`, `client_dialog_open`/`close`, `client_share`, `client_scroll_to`)
-  - `diff.blood` — `render_html` (`.Static` / `.Resumable`), `mount_ops`, `resume_ops`, keyed `Reconciler<Msg>` with `rev` subtree memoization
-  - `island.blood` — `IslandHost<State, Msg>` (`std.Storable` WASM host wrapper with retry-safe `flush`)
-  - `doc.blood` — full HTML5 `Document` & SEO `Head` (OG, Twitter, JSON-LD, font preloads, favicons, import maps, View Transitions, no-FOUC theme init, automatic Tier 0/1/2 script emission)
-  - `route.blood` — `Router` (static > `:param` > `*wildcard`, `base_path`), `join_base`, percent encode/decode, `form_parse`/`form_encode`, default-deny `check_csrf`
-  - `stream.blood` — out-of-order streaming SSR (`stream_chunk`), `LiveSession<State, Msg>`, SSE frames (`sse_bwop`, `sse_resync`, `sse_keepalive`), BLAKE3 `content_hash`/`etag`, `mime_type`, `cloudflare_headers`
-- `pkg/web_build/` (`caps: [.Fs, .Stdio]`) — pure Blood SSG (`Site`, plus `Site.for_subpath` for subfolders of an existing site): emits static build artifacts only (no deploy config) — BLAKE3 content-hashed assets, recursive `public/` copy, conditional `blood-dom.<hash>.js` emission, `sitemap.xml`, `robots.txt`, `_headers`, `build-manifest.json` (or `manifest_path` outside `out_dir`), and per-route `BuildReport` (tested in-memory with `std.sys.MemFs`).
-- `js/` — `blood-dom.js` (and `blood-dom.min.js`), `test.mjs` (headless E2E + size report), `serve.mjs` (local preview server).
-- `examples/` — `counter/` (Spike #1), `todo/` (Spike #2: one app across `service` load, SSG, no-JS form POST, streaming `Cell`, Live SSE, and WASM), `landing/` (Hex-style multi-page site).
+- `pkg/web/` (`caps: []`, no `unsafe`, native and `wasm32`)
+  - `view.blood`, `html.blood` — `View<Msg>`, HTML and SVG helpers, `Cell`, islands, Tier 1 client ops
+  - `diff.blood`, `op.blood` — HTML rendering, keyed `Reconciler<Msg>`, and the `BWOP` binary patch format
+  - `island.blood`, `cmd.blood` — `IslandHost<State, Msg>`, typed host commands (fetch, history, focus, timers), and event parsers
+  - `safe.blood`, `route.blood` — `SafeHtml`, `SafeUrl`, URL and attribute checks, `Router`, forms, and `check_csrf`
+  - `doc.blood`, `stream.blood`, `worker.blood` — documents and SEO, streaming and SSE helpers, Worker protocol
+  - `canvas2d.blood`, `gpu.blood`, `audio.blood` — command buffers for the matching `js/` files
+- `pkg/web_build/` — static site builder, plus `rewrite_css_urls` for bundled stylesheets
+- `js/` — the runtime, its tests, and `serve.mjs` for local previews
+- `examples/`
+  - `counter/`, `todo/` — small islands; `todo` runs one app as static HTML, a no-JS form post, Live SSE frames, and WASM
+  - `crud/` — client-side routes, an auth gate, validated forms, inline edit, load and retry, and 1,000 keyed rows
+  - `landing/` — multi-page site using all three tiers
+  - `blood-lang/` — port of blood-lang.org: 13 shared-module islands, WebGL2, audio, and a Worker
+
+More: [landing-page migration guide](docs/migrating-a-landing-page.md) and the [original design note](docs/research.md), which describes more than what shipped.
 
 ## Build & test
 
 ```sh
-# Check, lint, and run Blood unit & integration tests (17 tests)
 blood check --all-errors
 blood lint
 blood test --engine native
 
-# Build zero-import WASM islands
+# WASM islands
 mkdir -p target
-blood build counter.root -o target/counter.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
-blood build todo.root -o target/todo.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+for app in counter todo crud; do
+  blood build $app.root -o target/$app.wasm --emit cdylib --target wasm32-unknown-unknown --opt z
+done
 
-# Build example landing site -> target/landing-dist/ (or pass an optional output dir)
+# Example landing site -> target/landing-dist/
 blood build landing.main -o target/landing-build
 ./target/landing-build
 
-# Run JS/WASM E2E checks + size report (and optionally preview on 127.0.0.1)
+# Headless JS + WASM checks, size report, and a local preview
 bun js/test.mjs
 bun js/serve.mjs target/landing-dist 4173
 ```

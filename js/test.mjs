@@ -127,6 +127,8 @@ function bwopFrame(ops, arena = "") {
     if (op === 27) {
       opsBytes.push(ops[i++]);
       for (let k = 0; k < 3; k++) opsBytes.push(...encodeVarint(ops[i++]));
+    } else if (op === 9) {
+      opsBytes.push(...encodeVarint(ops[i++]), ops[i++], ...encodeVarint(ops[i++]));
     } else if (op === 13 || op === 3) {
       opsBytes.push(...encodeVarint(ops[i++]));
       if (op === 3) {
@@ -358,6 +360,39 @@ if (existsSync("js/blood-dom.min.js")) reportSize("blood-dom.min.js", "js/blood-
   console.log("PASS sticky broadcast retention + late-mount replay");
 }
 
+// 2d. createHost event delivery: enter/leave only on the target, click modifiers, stale slots
+{
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  const card = new FakeNode("div"); card.setAttribute("data-b", "1");
+  const kid = new FakeNode("span"); kid.setAttribute("data-b", "2");
+  card.appendChild(kid);
+  root.appendChild(card);
+  const got = [];
+  const host = createHost(root, (slot, kind, value) => got.push([slot, kind, kind === 1 ? value : ""]), doc);
+  host.apply(bwopFrame([13, 1, 13, 2, 9, 1, 13, 0, 9, 1, 14, 1, 9, 1, 1, 2]));
+  for (const [name, target] of [["pointerenter", card], ["pointerenter", kid], ["pointerleave", kid], ["pointerleave", card]]) root.dispatch(name, target);
+  root.dispatch("click", kid, { shiftKey: true, metaKey: true, button: 0 });
+  assert(JSON.stringify(got) === '[[0,13,""],[1,14,""],[2,1,"9,0"]]', `event delivery got ${JSON.stringify(got)}`);
+  assert(host.slotOf(card, 1) === 2 && host.slotOf(kid, 1) === undefined, "slotOf should report live bindings only");
+  host.apply(bwopFrame([12]));
+  assert(host.slotOf(card, 1) === undefined, "slotOf should forget nodes cleared from the root");
+  console.log("PASS createHost enter/leave targeting + click payload");
+}
+
+// 2e. Hydration mismatch warning
+{
+  const root = new FakeNode("div");
+  root.setAttribute("data-bw-island", "cart");
+  const el = new FakeNode("p"); el.setAttribute("data-b", "1");
+  root.appendChild(el);
+  const warnings = [];
+  const warn = console.warn;
+  console.warn = (msg) => warnings.push(msg);
+  try { createHost(root, () => {}, makeDoc()).apply(bwopFrame([13, 1, 13, 7, 13, 8])); } finally { console.warn = warn; }
+  assert(warnings.length === 1 && warnings[0].includes('"cart"') && warnings[0].includes("2 id(s): 7, 8"), `mismatch warning got ${JSON.stringify(warnings)}`);
+  console.log("PASS hydration mismatch warning");
+}
 // 3. Todo WASM: input, submit, toggle, keyed delete preserving DOM node identity, filter
 {
   const doc = makeDoc();

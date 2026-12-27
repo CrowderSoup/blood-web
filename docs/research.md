@@ -1,8 +1,22 @@
-# Blood Web Framework Research — Synthesis (20 DeepSeek Agents)
+# Blood Web Framework Research — Original Design Note
+
+> [!NOTE]
+> **Historical.** This is the design synthesis from December 25, 2026, written at the start of the project. The body below is unchanged, and several of its predictions did not happen. The [README](../README.md) describes the framework as it is.
+>
+> | This note says | What shipped |
+> | --- | --- |
+> | Resumable islands with no hydration pass | SSR with in-place hydration: the browser downloads the WASM, runs `init`, builds the view, and adopts the server's nodes by `data-b` and `<!--b:N-->` markers |
+> | `web.build`, `web.serve`, and `web.mount` hosts for one `App` | `web_build.Site` for static output and `bw_*` exports for islands and SPAs. No `web.serve`, no `App` type |
+> | One kernel covers every mode | Static, build-time SSR, islands, and SPA are proven. Streaming (`stream_chunk`, `Cell` holes) and Live (`LiveSession`) are helpers without a server |
+> | `Cell` scopes, live refresh, single-flight mutations | A three-state `Cell<T, E>` (`.Pending`, `.Ready`, `.Failed`) |
+> | Derives for routes, forms, RPC, and components | Hand-written `Router`, `form_parse`, `check_csrf`, and `View.scope` |
+> | Hot reload that keeps state | No dev server and no hot reload |
+> | A 3–5 KB gzip client runtime | `blood-dom.min.js` is about 9.5 KB gzip; optional canvas, WebGL2, audio, and Worker files add more |
+> | A BIR→JS backend if WASM exceeds 20–25 KB gzip | The counter is about 29 KB gzip. No JS backend was built |
 
 - **Date:** December 25, 2026
 - **Model:** `opencode/deepseek-v4.1-flash#high` (DeepSeek V4.1 Flash 1214)
-- **Result:** 20/20 tracks completed (694s wall time), all read-only. Raw reports and JSON live in `./tracks/`.
+- **Result:** 20/20 tracks completed (694s wall time), all read-only. The raw reports are not in this repository.
 
 ## Executive Verdict
 
@@ -132,23 +146,23 @@ And **three library-call hosts** (plus headless test host):
 
 ## All 20 Track Reports
 
-1. [01 — Blood Compiler, BIR, WASM, Comptime & Hot-Reload](tracks/01-blood-compiler-wasm.md)
-2. [02 — Blood Language Semantics & Constraints](tracks/02-blood-language-semantics.md)
-3. [03 — Existing HTTP, HTML, UI & Web Dogfooding](tracks/03-blood-existing-web-ui.md)
-4. [04 — Rust WASM + SSR (Leptos, Dioxus, etc.)](tracks/04-rust-wasm-frameworks.md)
-5. [05 — Hypermedia (Datastar, HTMX, Hotwire, templ, Zig)](tracks/05-hypermedia-datastar-htmx.md)
-6. [06 — FP / TEA (Lustre, Bonsai, Eliom, Laminar, Lamdera, Roc)](tracks/06-fp-tea-lustre-bonsai-laminar.md)
-7. [07 — Stateful Server UI (LiveView, Blazor Auto, Livewire, Inertia, Hologram)](tracks/07-liveview-blazor-auto.md)
-8. [08 — Tierless & Effect-Typed Languages](tracks/08-tierless-effects-languages.md)
-9. [09 — WASM vs WasmGC vs Compile-to-JS (Late 2026)](tracks/09-wasm-vs-js-2026.md)
-10. [10 — Resumability (Marko 6, Qwik v1/v2, JSAction)](tracks/10-resumability-qwik-marko6.md)
-11. [11 — Solid 2.0, Svelte 5/Kit 3, Vue Vapor, TanStack Start, Ripple](tracks/11-signals-solid-svelte-tanstack.md)
-12. [12 — RSC/PPR, Remix 3, Astro, Fresh, Waku, Vike](tracks/12-rsc-remix3-astro-ppr.md)
-13. [13 — Streaming SSR, Serialization & Single-Flight Mechanics](tracks/13-streaming-ssr-serialization.md)
-14. [14 — Local-First, Sync Engines & `pkg/bsqlite`](tracks/14-local-first-sync-bsqlite.md)
-15. [15 — UI/Reactivity Model Without First-Class Closures](tracks/15-ui-model-no-closures.md)
-16. [16 — Effects & Capabilities as the Universal Boundary](tracks/16-effects-as-boundary.md)
-17. [17 — Zero-Waste Client Execution Spectrum (JS/WASM/VM/Tiered)](tracks/17-execution-spectrum-js-wasm-vm.md)
-18. [18 — Authoring DSL, Routing, CSS, Forms & JS Interop](tracks/18-dsl-routing-css-interop.md)
-19. [19 — DOM Bridge, 2026 Browser Platform, HMR & Deployment](tracks/19-dom-bridge-platform-dx-deploy.md)
-20. [20 — Devil's Advocate, Graveyard Audit & Minimal Kernel](tracks/20-devils-advocate-minimal-kernel.md)
+1. 01 — Blood Compiler, BIR, WASM, Comptime & Hot-Reload
+2. 02 — Blood Language Semantics & Constraints
+3. 03 — Existing HTTP, HTML, UI & Web Dogfooding
+4. 04 — Rust WASM + SSR (Leptos, Dioxus, etc.)
+5. 05 — Hypermedia (Datastar, HTMX, Hotwire, templ, Zig)
+6. 06 — FP / TEA (Lustre, Bonsai, Eliom, Laminar, Lamdera, Roc)
+7. 07 — Stateful Server UI (LiveView, Blazor Auto, Livewire, Inertia, Hologram)
+8. 08 — Tierless & Effect-Typed Languages
+9. 09 — WASM vs WasmGC vs Compile-to-JS (Late 2026)
+10. 10 — Resumability (Marko 6, Qwik v1/v2, JSAction)
+11. 11 — Solid 2.0, Svelte 5/Kit 3, Vue Vapor, TanStack Start, Ripple
+12. 12 — RSC/PPR, Remix 3, Astro, Fresh, Waku, Vike
+13. 13 — Streaming SSR, Serialization & Single-Flight Mechanics
+14. 14 — Local-First, Sync Engines & `pkg/bsqlite`
+15. 15 — UI/Reactivity Model Without First-Class Closures
+16. 16 — Effects & Capabilities as the Universal Boundary
+17. 17 — Zero-Waste Client Execution Spectrum (JS/WASM/VM/Tiered)
+18. 18 — Authoring DSL, Routing, CSS, Forms & JS Interop
+19. 19 — DOM Bridge, 2026 Browser Platform, HMR & Deployment
+20. 20 — Devil's Advocate, Graveyard Audit & Minimal Kernel

@@ -7,17 +7,70 @@ pub fn stream_swap_script() -> str {
     "<script>window.__bw_swap=function(id){var h=document.querySelector('[data-bw-hole=\"'+id+'\"]'),t=document.querySelector('template[data-bw-fill=\"'+id+'\"]');if(h&&t){h.replaceWith(t.content);t.remove()}}</script>\n"
 }
 
-/// Emits one out-of-order streaming SSR chunk filling `hole_id`.
+/// Emits one out-of-order streaming SSR chunk filling `hole_id`, swapped in by an inline script.
+/// Under a strict CSP use `stream_chunk_csp` or `stream_chunk_nonce` instead.
 pub fn stream_chunk<Msg>(hole_id: str, v: View<Msg>) -> str {
     let out = std.bytes.Bytes.new()
+    stream_push_fill(mut out, hole_id, v)
+    out.push_str("<script>")
+    stream_push_swap(mut out, hole_id)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Emits one streaming chunk with no script at all; `blood-dom.js` swaps the template in when it
+/// arrives. `Document` loads `blood-dom.js` for `strict_csp` pages that have holes.
+pub fn stream_chunk_csp<Msg>(hole_id: str, v: View<Msg>) -> str {
+    let out = std.bytes.Bytes.new()
+    stream_push_fill(mut out, hole_id, v)
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Emits one streaming chunk whose inline swap script carries the page's CSP `nonce`.
+/// An empty `nonce` omits the script, like `stream_chunk_csp`.
+pub fn stream_chunk_nonce<Msg>(hole_id: str, v: View<Msg>, nonce: str) -> str {
+    if nonce.is_empty() { return stream_chunk_csp(hole_id, v) }
+    let out = std.bytes.Bytes.new()
+    stream_push_fill(mut out, hole_id, v)
+    out.push_str("<script")
+    doc_push_nonce(mut out, nonce)
+    out.push_byte('>')
+    stream_push_swap(mut out, hole_id)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn stream_push_fill<Msg>(mut out: std.bytes.Bytes, hole_id: str, v: View<Msg>) {
     out.push_str("<template data-bw-fill=\"")
     push_escaped(mut out, hole_id)
     out.push_str("\">")
     out.push_str(v.render_html(.Static))
-    out.push_str("</template><script>window.__bw_swap&&__bw_swap(\"")
-    out.push_str(escape_script_json(hole_id))
+    out.push_str("</template>")
+}
+
+priv fn stream_push_swap(mut out: std.bytes.Bytes, hole_id: str) {
+    out.push_str("window.__bw_swap&&__bw_swap(\"")
+    out.push_str(stream_escape_js_str(hole_id))
     out.push_str("\")</script>\n")
-    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Escapes `raw` for a double-quoted JS string inside `<script>`. `escape_script_json` leaves
+/// quotes and backslashes alone because it expects JSON that is already encoded.
+priv fn stream_escape_js_str(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b < 32u8 {
+            let one: [u8; 1] = [b]
+            out.push_str("\\u00")
+            out.push_str(hex_prefix(one, 1u64))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    escape_script_json(std.text.from_utf8_lossy(out.view_of()))
 }
 
 /// Formats a `BWOP` v1 batch as a Server-Sent Events `bw-op` frame (base64 payload, monotonic `seq`).

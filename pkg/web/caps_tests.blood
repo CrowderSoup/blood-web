@@ -140,3 +140,163 @@ test "WorkerReq.parse and WorkerAction.encode round-trip" {
     assert js.starts_with("REPLY 200\n")
     assert js.contains("{\"ok\":true}")
 }
+
+@derive(Copy, Eq, Show)
+enum Req { CopyReset, StarPoll, Row(u32) }
+
+test "HostEvent.decode covers every HOST_* kind" {
+    let frame = web.HostEvent.decode(web.HOST_RAF.to_u32(), 4u32, "1000,16,2,1280,800,40")
+    assert frame is web.HostEvent.Frame(id, fe) && id == 4u32 && fe.dt_ms == 16.0 && fe.vw == 1280.0
+    assert web.HostEvent.decode(web.HOST_TIMEOUT.to_u32(), 5u32, "") == web.HostEvent.Timeout(5u32)
+    let ok = web.HostEvent.decode(web.HOST_FETCH_OK.to_u32(), 6u32, "404\na\nb")
+    assert ok == web.HostEvent.FetchOk(6u32, web.FetchReply { status: 404u32, body: "a\nb" })
+    assert web.HostEvent.decode(web.HOST_FETCH_ERR.to_u32(), 6u32, "offline") == web.HostEvent.FetchErr(6u32, "offline")
+    let size = web.ResizeEvent { width: 320.0, height: 200.0, dpr: 2.0 }
+    assert web.HostEvent.decode(web.HOST_RESIZE.to_u32(), 1u32, "320,200,2") == web.HostEvent.Resize(1u32, size)
+    let seen = web.VisibleEvent { visible: true, ratio: 0.5 }
+    assert web.HostEvent.decode(web.HOST_VISIBLE.to_u32(), 2u32, "1,0.5") == web.HostEvent.Visible(2u32, seen)
+    assert web.HostEvent.decode(web.HOST_MEDIA.to_u32(), 3u32, "1") == web.HostEvent.Media(3u32, true)
+    assert web.HostEvent.decode(web.HOST_VISIBILITY_CHANGE.to_u32(), 4u32, "0") == web.HostEvent.Visibility(false)
+    assert web.HostEvent.decode(web.HOST_POPSTATE.to_u32(), 0u32, "/docs?q=1") == web.HostEvent.PopState("/docs?q=1")
+    assert web.HostEvent.decode(web.HOST_STORAGE.to_u32(), 7u32, "dark") == web.HostEvent.Storage(7u32, "dark")
+    let rect = web.Rect { left: 1.0, top: 2.0, width: 3.0, height: 4.0, dpr: 1.0 }
+    assert web.HostEvent.decode(web.HOST_MEASURE.to_u32(), 8u32, "1,2,3,4,1") == web.HostEvent.Measure(8u32, rect)
+    assert web.HostEvent.decode(web.HOST_FONTS_READY.to_u32(), 9u32, "1") == web.HostEvent.FontsReady(9u32)
+    assert web.HostEvent.decode(web.HOST_WINDOW_RESIZE.to_u32(), 0u32, "320,200,2") == web.HostEvent.WindowResize(size)
+    let key = web.HostEvent.decode(web.HOST_WINDOW_KEY.to_u32(), 6u32, "a\tKeyA\t2\t1")
+    assert key is web.HostEvent.WindowKey(id, ke) && id == 6u32 && ke.code == "KeyA" && ke.mods == web.MOD_CTRL && ke.repeat
+    let mute = web.HostEvent.decode(web.HOST_CUSTOM.to_u32(), 0u32, "mute\n1")
+    assert mute == web.HostEvent.Broadcast(web.BroadcastMsg { topic: "mute", data: "1" })
+    assert web.HostEvent.decode(web.HOST_GPU_CONTEXT_LOST.to_u32(), 0u32, "1") == web.HostEvent.GpuContextLost(0u32, true)
+    let scroll = web.HostEvent.decode(web.HOST_WINDOW_SCROLL.to_u32(), 0u32, "40,0,2000,800")
+    assert scroll is web.HostEvent.WindowScroll(se) && se.top == 40.0 && se.client_h == 800.0
+    assert web.HostEvent.decode(web.HOST_WINDOW_BLUR.to_u32(), 0u32, "") == web.HostEvent.WindowBlur
+    assert web.HostEvent.decode(web.HOST_AUDIO_MSG.to_u32(), 1u32, "ended") == web.HostEvent.Audio(1u32, "ended")
+    assert web.HostEvent.decode(0u32, 1u32, "x") == web.HostEvent.Unknown(0u32, 1u32, "x")
+    // 257 must not wrap around to HOST_RAF.
+    assert web.HostEvent.decode(257u32, 1u32, "x") == web.HostEvent.Unknown(257u32, 1u32, "x")
+}
+
+test "EffectTable frees once ids, keeps sub ids, and forgets cancelled ids" {
+    let reqs = web.EffectTable.new<Req>()
+    let reset = reqs.once(.CopyReset)
+    let poll = reqs.sub(.StarPoll)
+    let row = reqs.once(.Row(3u32))
+    assert reset != 0u32 && reset != poll && poll != row && reset != row
+    assert reqs.len() == 3u64
+
+    assert reqs.get(reset) == .Some(Req.CopyReset)
+    assert reqs.take(reset) == .Some(Req.CopyReset)
+    assert reqs.take(reset) == .None
+
+    assert reqs.take(poll) == .Some(Req.StarPoll)
+    assert reqs.take(poll) == .Some(Req.StarPoll)
+
+    assert reqs.cancel(row)
+    assert !reqs.cancel(row)
+    assert reqs.take(row) == .None
+
+    assert reqs.cancel(poll)
+    assert reqs.len() == 0u64
+    let again = reqs.once(.CopyReset)
+    assert again != reset && again != poll && again != row
+
+    // `replace` needs `std.Storable`, so this also proves the table can live in `std.hot`.
+    let moved = std.mem.replace(mut reqs, web.EffectTable.new<Req>())
+    assert moved.len() == 1u64 && reqs.len() == 0u64
+}
+
+test "Viewport folds only the events observed under its id" {
+    let cmds = web.Cmds.new<M>()
+    cmds.observe_viewport(9u32, "#cv", "")
+    assert cmds.host.len() == 4u64
+    assert cmds.host[0].req_id == 9u32 && cmds.host[1].req_id == 9u32
+    assert cmds.host[2].req_id == 9u32 && cmds.host[3].req_id == 9u32
+
+    let vp = web.Viewport.new()
+    assert !vp.is_active()
+    assert vp.apply(9u32, web.HostEvent.decode(web.HOST_VISIBLE.to_u32(), 9u32, "1,1"))
+    assert vp.apply(9u32, web.HostEvent.decode(web.HOST_RESIZE.to_u32(), 9u32, "640,480,2"))
+    assert vp.is_active() && vp.size.width == 640.0
+    assert !vp.apply(9u32, web.HostEvent.decode(web.HOST_MEDIA.to_u32(), 5u32, "1"))
+    assert !vp.reduced
+    assert vp.apply(9u32, web.HostEvent.decode(web.HOST_MEDIA.to_u32(), 9u32, "1"))
+    assert vp.reduced
+    assert vp.apply(9u32, web.HostEvent.decode(web.HOST_VISIBILITY_CHANGE.to_u32(), 9u32, "0"))
+    assert !vp.is_active()
+    assert !vp.apply(9u32, web.HostEvent.decode(web.HOST_TIMEOUT.to_u32(), 9u32, ""))
+}
+
+test "ClickEvent.parse defaults to a plain left click" {
+    assert web.ClickEvent.parse("").is_plain_left()
+    assert web.ClickEvent.parse("0,0").is_plain_left()
+    let meta = web.ClickEvent.parse("8,0")
+    assert meta.mods == web.MOD_META && !meta.is_plain_left()
+    let middle = web.ClickEvent.parse("0,1")
+    assert middle.button == 1u32 && !middle.is_plain_left()
+}
+
+test "Cmds.fetch and fetch_abort wire format" {
+    let req = web.FetchReq.new("POST", "/api/save")
+    req.header("content-type", "application/json")
+    req.header("x-note", "a\r\nx-evil: 1")
+    req.body = "{\"a\":1}\n\nrest"
+    let want = "POST\n/api/save\ncontent-type: application/json\nx-note: ax-evil: 1\n\n{\"a\":1}\n\nrest"
+    assert std.text.from_utf8_lossy(req.encode()) == want
+    assert std.text.from_utf8_lossy(web.FetchReq.new("GET", "/x").encode()) == "GET\n/x\n\n"
+
+    let cmds = web.Cmds.new<M>()
+    cmds.fetch(7u32, req)
+    cmds.fetch_abort(7u32)
+    assert cmds.host.len() == 2u64
+    let ops = web.OpBuf.new()
+    cmds.emit_into(mut ops)
+    let raw = ops.to_vec()
+    // flags (6..8) stay 0: both payloads are text. Ops start at 16: OP_CMD, kind, req_id, off, len.
+    assert raw[6u64] == 0u8
+    assert raw[16u64] == web.OP_CMD && raw[17u64] == web.CMD_FETCH_EX && raw[18u64] == 7u8
+    assert raw[19u64] == 0u8 && raw[20u64].to_u64() == want.len()
+    assert raw[21u64] == web.OP_CMD && raw[22u64] == web.CMD_FETCH_ABORT && raw[23u64] == 7u8
+    assert raw[25u64] == 0u8
+}
+
+test "owned canvas, gpu, and audio batches encode exactly like the borrowed forms" {
+    let data: Vec<u8> = [7u8, 0u8, 255u8, 10u8, 42u8]
+    let a = web.Cmds.new<M>()
+    a.set_title("before")
+    a.canvas2d_bytes("#cv", data)
+    a.gpu_bytes("#gl", data)
+    a.audio_bytes(data)
+    a.set_title("after")
+    let ops_a = web.OpBuf.new()
+    a.emit_into(mut ops_a)
+
+    let b = web.Cmds.new<M>()
+    b.set_title("before")
+    b.canvas2d_owned("#cv", data.clone())
+    b.gpu_owned("#gl", data.clone())
+    b.audio_owned(move data)
+    b.set_title("after")
+    let ops_b = web.OpBuf.new()
+    b.emit_into(mut ops_b)
+
+    assert ops_b.count == 5u32
+    assert ops_b.count_opcode(web.OP_CMD) == 5u32
+    let raw_a = ops_a.to_vec()
+    let raw_b = ops_b.to_vec()
+    assert raw_a.view_of().eq(raw_b.view_of())
+
+    let out: [u8; 256] = [0u8; 256]
+    let n = ops_b.write_into(mut out).to_u64()
+    assert n == raw_b.len()
+    assert out[0u64..n].eq(raw_b.view_of())
+}
+
+test "WorkerAction.ReplyBytes and Stream encoding" {
+    let png = web.WorkerAction.bytes(200u16, "image/png", [0u8, 255u8, 10u8, 128u8]).encode()
+    assert png == "REPLY_B64 200\nH:content-type:image/png\n\nAP8KgA=="
+
+    let sse = web.WorkerAction.sse(3u32, "data: hi\n\n", 250u32).encode()
+    assert sse.starts_with("STREAM 3 200 250\nH:content-type:text/event-stream\n")
+    assert sse.ends_with("\n\ndata: hi\n\n")
+}

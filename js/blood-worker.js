@@ -75,6 +75,13 @@ export function decodeWorkerAction(bytes) {
   if (kind === "REPLY") {
     return { kind, status: Number(tail) || 200, headers, body };
   }
+  if (kind === "REPLY_B64") {
+    return { kind: "REPLY", status: Number(tail) || 200, headers, body: Uint8Array.from(atob(body), (c) => c.charCodeAt(0)) };
+  }
+  if (kind === "STREAM") {
+    const p = tail.split(" ");
+    return { kind, reqId: Number(p[0]) >>> 0, status: Number(p[1]) || 200, delayMs: Number(p[2]) >>> 0, headers, body };
+  }
   if (kind === "REDIRECT") {
     const i = tail.indexOf(" ");
     const status = i === -1 ? Number(tail) || 302 : Number(tail.slice(0, i)) || 302;
@@ -208,20 +215,85 @@ function callResume(ex, handle, reqId, status, bodyBytes) {
   }
 }
 
+function closeHandle(ex, handle) {
+  if (typeof ex.bw_http_close === "function") ex.bw_http_close(handle);
+}
+
+// Runs FETCH steps until the handler returns an action the caller has to act on.
+async function settle(ex, handle, bytes, env, ctx, bodyText) {
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const action = decodeWorkerAction(bytes);
+    if (action.kind !== "FETCH") return action;
+    const res = await runFetchAction(action, env, ctx, bodyText);
+    bytes = callResume(ex, handle, action.reqId, res.status, te.encode(res.body));
+  }
+  throw new Error("blood-worker: too many fetch steps");
+}
+
+// Pulls one chunk per STREAM step. The handle stays open until the handler ends the stream with a
+// REPLY, a step fails, or the client disconnects.
+function streamBody(ex, handle, first, env, ctx, bodyText) {
+  const none = new Uint8Array(0);
+  let action = first;
+  let open = true;
+  let wake = null;
+  const close = () => {
+    if (!open) return;
+    open = false;
+    closeHandle(ex, handle);
+  };
+  const toBytes = (body) => (typeof body === "string" ? te.encode(body) : body);
+  return new ReadableStream({
+    start(ctl) {
+      const chunk = toBytes(first.body);
+      if (chunk.byteLength > 0) ctl.enqueue(chunk);
+    },
+    async pull(ctl) {
+      try {
+        // An empty chunk enqueues nothing, and the stream only pulls again after an enqueue.
+        for (;;) {
+          await new Promise((resolve) => { wake = resolve; setTimeout(resolve, action.delayMs); });
+          if (!open) return;
+          action = await settle(ex, handle, callResume(ex, handle, action.reqId, 200, none), env, ctx, bodyText);
+          if (!open) return;
+          if (action.kind !== "STREAM" && action.kind !== "REPLY") {
+            throw new Error(`blood-worker: ${action.kind} cannot follow STREAM`);
+          }
+          const chunk = toBytes(action.body);
+          if (chunk.byteLength > 0) ctl.enqueue(chunk);
+          if (action.kind === "REPLY") {
+            close();
+            ctl.close();
+            return;
+          }
+          if (chunk.byteLength > 0) return;
+        }
+      } catch (e) {
+        if (!open) return;
+        close();
+        throw e;
+      }
+    },
+    cancel() {
+      close();
+      wake?.();
+    },
+  }, { highWaterMark: 0 });
+}
+
 async function invoke(ex, inBuf, env, ctx, bodyText) {
   if (typeof ex.bw_http_start === "function" && typeof ex.bw_http_resume === "function") {
     const handle = ex.bw_http_start(inBuf.ptr, inBuf.len);
+    let streaming = false;
     try {
-      let bytes = callResume(ex, handle, 0, 0, new Uint8Array(0));
-      for (let step = 0; step < MAX_STEPS; step++) {
-        const action = decodeWorkerAction(bytes);
-        if (action.kind !== "FETCH") return action;
-        const res = await runFetchAction(action, env, ctx, bodyText);
-        bytes = callResume(ex, handle, action.reqId, res.status, te.encode(res.body));
+      const action = await settle(ex, handle, callResume(ex, handle, 0, 0, new Uint8Array(0)), env, ctx, bodyText);
+      if (action.kind === "STREAM") {
+        action.stream = streamBody(ex, handle, action, env, ctx, bodyText);
+        streaming = true;
       }
-      throw new Error("blood-worker: too many fetch steps");
+      return action;
     } finally {
-      if (typeof ex.bw_http_close === "function") ex.bw_http_close(handle);
+      if (!streaming) closeHandle(ex, handle);
     }
   }
   if (typeof ex.bw_http_handle === "function") {
@@ -235,6 +307,10 @@ async function materialize(action, request, env, bodyText) {
     const h = pairsToHeaders(action.headers);
     const noBody = action.status === 204 || action.status === 205 || action.status === 304 || action.status < 200;
     return new Response(noBody ? null : action.body, { status: action.status, headers: h });
+  }
+  if (action.kind === "STREAM") {
+    if (!action.stream) throw new Error("blood-worker: STREAM needs bw_http_start and bw_http_resume");
+    return new Response(action.stream, { status: action.status, headers: pairsToHeaders(action.headers) });
   }
   if (action.kind === "REDIRECT") {
     return new Response(null, { status: action.status, headers: { location: action.location } });

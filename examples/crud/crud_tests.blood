@@ -1,0 +1,273 @@
+/// Shares `namespace crud` so it can reach `priv` helpers such as `handle_post`.
+namespace crud
+
+priv fn boot(init_state: str) -> web.IslandHost<State, Msg> {
+    let h = web.IslandHost.new<State, Msg>(State.open(init_state))
+    init(mut h.state, mut h.cmds)
+    let v = web.View.new<Msg>()
+    draw(h.state, mut v)
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = h.mount(move v, mut buf)
+    h
+}
+
+priv fn send(mut h: web.IslandHost<State, Msg>, msg: Msg, value: str) {
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = h.dispatch_msg(msg, web.Event.text(web.EVENT_CLICK, value), on, draw, mut buf)
+}
+
+priv fn deliver(mut h: web.IslandHost<State, Msg>, kind: u8, req_id: u32, payload: str) {
+    let buf: [u8; 64] = [0u8; 64]
+    h.cmds.clear()
+    let dirty = notify(mut h.state, web.HostEvent.decode(kind.to_u32(), req_id, payload), mut h.cmds)
+    let _ = h.settle(dirty, on, draw, mut buf)
+}
+
+priv fn html(s: State) -> str {
+    let v = web.View.new<Msg>()
+    draw(s, mut v)
+    v.render_html(.Static)
+}
+
+priv fn repeat_x(count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count)
+    for _ in 0u64..count { out.push_byte('x') }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "routes parse, print back, and reject bad ids" {
+    assert route_of("/") == Route.List
+    assert route_of("/items/42?from=mail") == Route.Detail(42u64)
+    assert route_of("/new") == Route.New
+    assert route_of("/login") == Route.Login
+    assert route_of("/items/abc") == Route.NotFound
+    assert route_of("/items/0") == Route.NotFound
+    assert route_of("/items") == Route.NotFound
+    assert route_of("/items/1/extra") == Route.NotFound
+    assert route_of(route_path(.Detail(7u64))) == Route.Detail(7u64)
+    assert route_of(route_path(.NotFound)) == Route.NotFound
+
+    assert html(State.open("path=/nope&seed=3")).contains("Nothing lives at this address.")
+    assert html(State.open("path=/items/2&seed=3")).contains("<h2>Task 2</h2>")
+    assert html(State.open("path=/items/9&seed=3")).contains("deleted or never existed")
+}
+
+test "links navigate in-app, modified clicks do not, and popstate follows history" {
+    let h = boot("path=/&seed=3")
+    send(mut h, .Go(.Detail(2u64)), "0,0")
+    assert h.state.route == Route.Detail(2u64)
+    assert h.ops.count_opcode(web.OP_PREVENT_DEFAULT) == 1u32
+
+    // Ctrl+click is left to the browser: no route change and nothing sent back.
+    send(mut h, .Go(.List), "2,0")
+    assert h.state.route == Route.Detail(2u64)
+    assert h.ops.count == 0u32
+
+    deliver(mut h, web.HOST_POPSTATE, 1u32, "/")
+    assert h.state.route == Route.List
+}
+
+test "auth gate covers routes and every mutation" {
+    let h = boot("path=/new&seed=3")
+    assert h.state.route == Route.Login
+    assert !html(h.state).contains("Create task")
+
+    send(mut h, .SignIn, "user=++")
+    assert h.state.route == Route.Login && !h.state.errors.user.is_empty()
+    send(mut h, .SignIn, "user=dax")
+    assert h.state.route == Route.New && h.state.user == "dax"
+
+    send(mut h, .SignOut, "")
+    assert h.state.route == Route.Login && h.state.return_to == Route.New
+    deliver(mut h, web.HOST_POPSTATE, 1u32, "/new")
+    assert h.state.route == Route.Login
+
+    // Messages for buttons a signed-out page never draws still change nothing.
+    let anon = boot("path=/&seed=3")
+    assert !html(anon.state).contains("Delete")
+    send(mut anon, .Delete(1u64), "")
+    send(mut anon, .SetStatus(1u64, .Done), "")
+    send(mut anon, .EditStart(1u64), "")
+    send(mut anon, .Create, "title=Sneaky&priority=1")
+    assert anon.state.items.len() == 3u64
+    assert anon.state.items[0].rev == 1u64
+    assert anon.state.edit.id == 0u64
+    assert anon.state.route == Route.Login
+}
+
+test "create form reports errors, keeps input, and opens the new task" {
+    let h = boot("path=/new&seed=3&user=dax")
+    send(mut h, .DraftPriority, "9")
+    send(mut h, .Create, "title=+&priority=9")
+    assert h.state.items.len() == 3u64
+    assert !h.state.errors.title.is_empty() && !h.state.errors.priority.is_empty()
+    assert h.state.draft.priority == "9"
+    assert html(h.state).contains("Pick a priority from 1 to 5.")
+
+    send(mut h, .Create, "title=Write+docs+%26+tests&priority=2")
+    assert h.state.route == Route.Detail(4u64)
+    assert h.state.items[3].title == "Write docs & tests"
+    assert h.state.items[3].priority == 2u32
+    assert h.state.errors.is_empty() && h.state.draft.title.is_empty()
+    assert h.state.notice == "Created task 4."
+}
+
+test "rejected keystrokes keep the old value and write it back to the input" {
+    let h = boot("path=/new&seed=1&user=dax")
+    let longest = repeat_x(TITLE_MAX)
+    send(mut h, .DraftTitle, longest)
+    assert h.state.draft.title == longest
+    send(mut h, .DraftTitle, repeat_x(TITLE_MAX + 1u64))
+    assert h.state.draft.title == longest
+    assert !h.state.errors.title.is_empty()
+    // One write per controlled input: title and priority.
+    assert h.ops.count_opcode(web.OP_SET_PROP_STR) == 2u32
+
+    send(mut h, .DraftPriority, "3a")
+    assert h.state.draft.priority == "3"
+    assert h.ops.count_opcode(web.OP_SET_PROP_STR) == 2u32
+
+    // The limit counts characters: 80 two-byte letters fit.
+    assert title_error("é").is_empty()
+    assert char_count("héé") == 3u64
+}
+
+test "server post checks csrf, then the user, then the same validation" {
+    let s = State.open("path=/&seed=3")
+    let site = "https://tasks.test"
+    let good = PostReq { origin: "https://tasks.test", sec_fetch_site: "same-origin", user: "dax", body: "title=From+a+form&priority=1" }
+    let cross = PostReq { origin: "https://evil.test", sec_fetch_site: "cross-site", user: "dax", body: "title=x&priority=1" }
+    let bare = PostReq { origin: "", sec_fetch_site: "", user: "dax", body: "title=x&priority=1" }
+    let anon = PostReq { origin: "https://tasks.test", sec_fetch_site: "", user: "", body: "title=x&priority=1" }
+    let empty = PostReq { origin: "https://tasks.test", sec_fetch_site: "same-origin", user: "dax", body: "title=&priority=1" }
+    assert handle_post(mut s, cross, site) == PostOutcome.Forbidden
+    assert handle_post(mut s, bare, site) == PostOutcome.Forbidden
+    assert handle_post(mut s, anon, site) == PostOutcome.SignIn
+    assert handle_post(mut s, empty, site) == PostOutcome.Invalid
+    assert s.items.len() == 3u64
+    assert handle_post(mut s, good, site) == PostOutcome.Created(4u64)
+    assert s.items.len() == 4u64
+}
+
+test "load shows errors, retries, and ignores replies to older attempts" {
+    let h = boot("path=/&user=dax")
+    // Popstate subscription, page title, and the fetch.
+    assert h.ops.count_opcode(web.OP_CMD) == 3u32
+    assert html(h.state).contains("Loading tasks...")
+
+    // Creating now would be lost when the reply replaces the list, so it is refused.
+    send(mut h, .Create, "title=Too+early&priority=1")
+    assert h.state.items.is_empty() && !h.state.notice.is_empty()
+
+    deliver(mut h, web.HOST_FETCH_ERR, 1u32, "offline")
+    assert h.state.load is .Failed(_)
+    assert html(h.state).contains("Could not reach the server: offline")
+
+    send(mut h, .Retry, "")
+    assert h.state.load is .Pending
+    assert h.ops.count_opcode(web.OP_CMD) == 1u32
+    deliver(mut h, web.HOST_FETCH_OK, 1u32, "200\nid=1&title=Stale&priority=1&status=open")
+    assert h.state.load is .Pending && h.state.items.is_empty()
+
+    deliver(mut h, web.HOST_FETCH_OK, 2u32, "503\nbusy")
+    assert html(h.state).contains("The server answered 503.")
+    send(mut h, .Retry, "")
+    deliver(mut h, web.HOST_FETCH_OK, 3u32, "200\nid=4&title=&priority=1&status=open")
+    assert h.state.load is .Failed(_)
+
+    send(mut h, .Retry, "")
+    deliver(mut h, web.HOST_FETCH_OK, 4u32, "200\nid=4&title=Write+docs&priority=2&status=doing\nid=9&title=Ship&priority=1&status=done\n")
+    assert h.state.load is .Ready(n) && n == 2u64
+    assert h.state.items[0].status == Status.Doing
+    assert h.state.next_id == 10u64
+}
+
+test "inline edit commits on enter and blur, cancels on escape, and refuses blanks" {
+    let h = boot("path=/&seed=3&user=dax")
+    send(mut h, .EditStart(2u64), "0,0")
+    assert html(h.state).contains("id=\"title-2\"")
+
+    send(mut h, .EditInput, "Renamed")
+    send(mut h, .EditKey, "d\tKeyD\t0\t0")
+    assert h.state.items[1].title == "Task 2"
+    send(mut h, .EditKey, "Enter\tEnter\t0\t0")
+    assert h.state.items[1].title == "Renamed" && h.state.items[1].rev == 2u64
+    assert h.state.edit.id == 0u64
+    assert h.ops.count_opcode(web.OP_PREVENT_DEFAULT) == 1u32
+    // A blur that arrives after the editor closed does nothing.
+    send(mut h, .EditBlur, "")
+    assert h.state.items[1].rev == 2u64
+
+    send(mut h, .EditStart(1u64), "0,0")
+    send(mut h, .EditInput, "Discarded")
+    send(mut h, .EditKey, "Escape\tEscape\t0\t0")
+    assert h.state.items[0].title == "Task 1" && h.state.edit.id == 0u64
+
+    send(mut h, .EditStart(1u64), "0,0")
+    send(mut h, .EditInput, "  ")
+    send(mut h, .EditBlur, "")
+    assert h.state.edit.id == 1u64 && !h.state.edit.error.is_empty()
+    send(mut h, .EditInput, "Saved by blur")
+    send(mut h, .EditBlur, "")
+    assert h.state.items[0].title == "Saved by blur" && h.state.edit.id == 0u64
+}
+
+test "one thousand rows patch only the rows that changed" {
+    let h = boot("path=/&seed=1000&user=dax")
+
+    // Prepend: seven elements and four handlers for one row, placed with a single insert.
+    send(mut h, .Create, "title=Newest&priority=1")
+    assert h.state.items.len() == 1001u64
+    assert h.ops.count_opcode(web.OP_CREATE_EL) == 7u32
+    assert h.ops.count_opcode(web.OP_BIND_EVENT) == 4u32
+    assert h.ops.count_opcode(web.OP_INSERT_BEFORE) == 1u32
+    assert h.ops.count_opcode(web.OP_REMOVE) == 0u32
+
+    // Delete the first, a middle, and the last row on screen.
+    let doomed: [u64; 3] = [1001u64, 500u64, 1u64]
+    for k in 0..3 {
+        send(mut h, .Delete(doomed[k]), "")
+        assert h.ops.count_opcode(web.OP_REMOVE) == 1u32
+        assert h.ops.count_opcode(web.OP_CREATE_EL) == 0u32
+        assert h.ops.count_opcode(web.OP_BIND_EVENT) == 0u32
+        assert h.ops.count_opcode(web.OP_INSERT_BEFORE) == 0u32
+    }
+    assert h.state.items.len() == 998u64
+    assert find_item(h.state, 500u64).is_none()
+
+    // Task 2 starts in progress; its button label is the only row text that changes.
+    send(mut h, .SetStatus(2u64, .Done), "")
+    assert h.ops.count_opcode(web.OP_CREATE_EL) == 0u32
+    assert h.state.items[0].status == Status.Done
+}
+
+test "search, status filter, and sort combine" {
+    let s = State.open("path=/&seed=12")
+    assert s.items[visible(s)[0]].id == 12u64
+    s.query = " TASK 1"
+    // Tasks 1, 10, 11, and 12.
+    assert visible(s).len() == 4u64
+    s.filter = .Only(.Done)
+    assert visible(s).len() == 1u64
+    s.query = ""
+    s.filter = .All
+    s.sort = .Oldest
+    assert s.items[visible(s)[0]].id == 1u64
+    s.sort = .Priority
+    let ranked = visible(s)
+    assert ranked.len() == 12u64
+    assert s.items[ranked[0]].id == 11u64 && s.items[ranked[11]].id == 5u64
+    s.query = "nothing like this"
+    assert visible(s).is_empty()
+}
+
+test "server-rendered page is adopted without creating elements" {
+    let buf: [u8; 64] = [0u8; 64]
+    let h = web.IslandHost.new<State, Msg>(State.open("path=/items/2&seed=3&user=dax"))
+    let ssr = web.View.new<Msg>()
+    draw(h.state, mut ssr)
+    let nodes = ssr.nodes.len()
+    let _ = h.resume_with(init, draw, mut buf)
+    assert h.ops.count_opcode(web.OP_ADOPT).to_u64() == nodes
+    assert h.ops.count_opcode(web.OP_CREATE_EL) == 0u32
+}

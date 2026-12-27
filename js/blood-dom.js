@@ -8,6 +8,7 @@ const liveIslands = new Set();
 const instanceCache = new Map();
 const docBooters = new WeakMap();
 const docSticky = new WeakMap();
+const lanes = new WeakMap();
 
 // Host notification kinds (OP_CMD replies / subscriptions -> bw_notify).
 const HOST_RAF = 1;
@@ -37,6 +38,7 @@ const EVENTS = {
   17: "scroll", 18: "copy", 19: "select",
 };
 const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17]);
+const RAW_TEXT_TAG = /^(textarea|title|option|style|script)$/i;
 
 export function decodeBase64(b64) {
   const bin = atob(b64);
@@ -59,6 +61,7 @@ function modBits(ev) {
 
 function eventPayload(kind, ev, el) {
   const t = ev?.target;
+  if (kind === 1) return `${modBits(ev)},${num(ev?.button)}`;
   if (kind === 2 || kind === 4) {
     if (t && t.type === "checkbox") return t.checked ? "1" : "0";
     return t && typeof t.value === "string" ? t.value : "";
@@ -91,7 +94,7 @@ function eventPayload(kind, ev, el) {
 export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
   const nodes = new Map([[0, root]]);
   const listeners = new Map(); // nodeId -> Map(kind, slot)
-  const attached = new Set();
+  const attached = new Map(); // kind -> root listener
   let adoptMap = null;
   let adoptFallback = false;
 
@@ -152,6 +155,14 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
       el = root.querySelector(`[data-b="${id}"]`);
       if (el) adoptMap.set(id, el);
     }
+    if (!el) {
+      // Raw-text elements cannot hold a `b:` marker; their text is the only child, numbered right after them.
+      const par = adoptMap.get(id - 1);
+      if (par && RAW_TEXT_TAG.test(par.tagName || "")) {
+        el = par.firstChild || par.appendChild(doc.createTextNode(""));
+        adoptMap.set(id, el);
+      }
+    }
     return el;
   }
 
@@ -164,27 +175,38 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     for (let i = 0; i < kids.length; i++) dropSubtree(kids[i]);
   }
 
+  // The slot `el` is bound to right now, or undefined once a patch has unbound or removed it.
+  function slotOf(el, kind) {
+    const id = el.__bid;
+    return id !== undefined && nodes.get(id) === el ? listeners.get(id)?.get(kind) : undefined;
+  }
+
   function ensureDelegated(kind) {
     if (attached.has(kind)) return;
     const name = EVENTS[kind];
     if (!name) return;
-    attached.add(kind);
-    const capture = CAPTURE_EVENTS.has(kind);
-    root.addEventListener(name, (ev) => {
+    // Browsers send enter/leave to every entered or left element separately, so ancestors get their own event.
+    const targetOnly = kind === 13 || kind === 14;
+    const onRoot = (ev) => {
       let cur = ev.target;
       while (cur && cur !== root.parentNode) {
-        const id = cur.__bid;
-        if (id !== undefined) {
-          const m = listeners.get(id);
-          if (m && m.has(kind)) {
-            if (kind === 3 && ev.preventDefault) ev.preventDefault();
-            onEvent(m.get(kind), kind, eventPayload(kind, ev, cur), ev);
-            return;
-          }
+        const slot = slotOf(cur, kind);
+        if (slot !== undefined) {
+          if (kind === 3 && ev.preventDefault) ev.preventDefault();
+          onEvent(slot, kind, eventPayload(kind, ev, cur), ev, cur);
+          return;
         }
+        if (targetOnly) return;
         cur = cur.parentNode;
       }
-    }, capture);
+    };
+    attached.set(kind, onRoot);
+    root.addEventListener(name, onRoot, CAPTURE_EVENTS.has(kind));
+  }
+
+  function detach() {
+    for (const [kind, onRoot] of attached) root.removeEventListener?.(EVENTS[kind], onRoot, CAPTURE_EVENTS.has(kind));
+    attached.clear();
   }
 
   function apply(bytes, currentEvent) {
@@ -220,6 +242,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
 
     adoptMap = null;
     const cmds = [];
+    const missing = [];
     let count = 0;
     while (p < opsEnd) {
       const op = bytes[p++];
@@ -285,7 +308,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
         case 13: { // ADOPT
           const id = u();
           const el = adoptEl(id);
-          if (el) { el.__bid = id; nodes.set(id, el); }
+          if (el) { el.__bid = id; nodes.set(id, el); } else missing.push(id);
           break;
         }
         case 14: { // CREATE_SVG
@@ -355,12 +378,16 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
         }
         case 27: { // CMD
           const cmdKind = bytes[p++], reqId = u(), off = u(), len = u();
-          cmds.push([cmdKind, reqId, strBytes.slice(off, off + len)]);
+          cmds.push([cmdKind, reqId, strBytes.subarray(off, off + len)]);
           break;
         }
         default:
           throw new Error(`blood-dom: unknown op ${op}`);
       }
+    }
+    if (missing.length > 0) {
+      const ids = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ", …" : "");
+      console.warn(`blood-dom: island "${root.getAttribute?.("data-bw-island") || ""}" found no server-rendered node for ${missing.length} id(s): ${ids}. Updates to them will be lost.`);
     }
     if (onCmd) {
       for (let i = 0; i < cmds.length; i++) onCmd(cmds[i][0], cmds[i][1], cmds[i][2]);
@@ -368,7 +395,34 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     return count;
   }
 
-  return { apply, nodes };
+  return { apply, nodes, slotOf, detach };
+}
+
+// Runs one WASM call plus its patch at a time per instance. A patch reads its frame straight from WASM memory,
+// and patching can synchronously fire events (blur, focus) or notify islands that share the instance; those wait
+// here in order, so nothing overwrites or detaches the frame while it is being read. Tasks learn whether they waited.
+function laneFor(ex) {
+  let lane = lanes.get(ex);
+  if (!lane) {
+    const queue = [];
+    let busy = false;
+    lane = (task) => {
+      if (busy) { queue.push(task); return; }
+      busy = true;
+      try {
+        task(false);
+      } finally {
+        while (queue.length > 0) {
+          try { queue.shift()(true); } catch (err) {
+            if (typeof reportError === "function") reportError(err); else console.error(err);
+          }
+        }
+        busy = false;
+      }
+    };
+    lanes.set(ex, lane);
+  }
+  return lane;
 }
 
 const moduleCache = new Map();
@@ -397,7 +451,7 @@ async function acquireInstance(srcOrBytes) {
     const inst = await WebAssembly.instantiate(mod, {});
     const ex = inst.exports;
     if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
-    return { ex, shared: false };
+    return { ex, release() {} };
   }
   let entry = instanceCache.get(srcOrBytes);
   if (!entry) {
@@ -417,18 +471,24 @@ async function acquireInstance(srcOrBytes) {
     instanceCache.set(srcOrBytes, entry);
   }
   entry.refCount++;
-  try {
-    const rec = await entry.promise;
-    return { ex: rec.ex, shared: true, cacheKey: srcOrBytes, cacheEntry: entry };
-  } catch (err) {
+  const release = () => {
     entry.refCount--;
     if (entry.refCount <= 0 && instanceCache.get(srcOrBytes) === entry) instanceCache.delete(srcOrBytes);
+  };
+  try {
+    const rec = await entry.promise;
+    return { ex: rec.ex, release };
+  } catch (err) {
+    release();
     throw err;
   }
 }
 
-export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 4096 } = {}) {
-  const { ex, shared, cacheKey, cacheEntry } = await acquireInstance(srcOrBytes);
+// Resolves to null, leaving `root` untouched, when `signal` aborts before the module is ready.
+export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 4096, signal } = {}) {
+  const { ex, release } = await acquireInstance(srcOrBytes);
+  if (signal?.aborted) { release(); return null; }
+  const run = laneFor(ex);
   const d = doc || root.ownerDocument || (typeof document !== "undefined" ? document : undefined);
   const win = d?.defaultView || (typeof window !== "undefined" ? window : undefined);
 
@@ -478,9 +538,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   let lastRafTs = null;
   const rafIds = new Set();
   const timeoutIds = new Set();
+  const fetches = new Map(); // reqId -> AbortController
   const observers = new Set();
   const cleanups = [];
   const subs = new Set();
+  const gpuCanvases = new Map(); // selector -> WeakRef(canvas)
 
   const setT = (fn, ms) => (win && typeof win.setTimeout === "function" ? win.setTimeout(fn, ms) : setTimeout(fn, ms));
   const clrT = (id) => { if (win && typeof win.clearTimeout === "function") win.clearTimeout(id); else clearTimeout(id); };
@@ -545,14 +607,25 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     timeoutIds.add(id);
   }
 
-  function notify(kind, reqId, payload) {
-    if (closed || typeof ex.bw_notify !== "function") return;
-    const pLen = writeIn(payload ?? "");
-    const frame = callOut((p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c));
-    lastBytes = frame.byteLength;
-    if (lastBytes > 0) lastOps = host.apply(frame);
+  // Only call on the lane: `frame` is a live view of WASM memory.
+  // `lastOps`/`lastBytes` describe the call the page made, not follow-ups its patch queued.
+  function exchange(queued, payload, call, ev) {
+    const pLen = writeIn(payload);
+    const frame = callOut((p, c) => call(pLen, p, c));
+    if (!queued) lastBytes = frame.byteLength;
+    const ops = frame.byteLength > 0 ? host.apply(frame, ev) : 0;
+    if (!queued && frame.byteLength > 0) lastOps = ops;
   }
 
+  function notify(kind, reqId, payload) {
+    if (closed || typeof ex.bw_notify !== "function") return;
+    run((queued) => {
+      if (closed) return;
+      exchange(queued, payload ?? "", (pLen, p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c));
+    });
+  }
+
+  // `payload` is only valid during the call; anything that outlives it must copy.
   function onCmd(kind, reqId, payload) {
     if (closed) return;
     switch (kind) {
@@ -749,8 +822,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         const el = resolveEl(sel);
         const fn = getCaps()?.gpu;
         if (el && typeof fn === "function") {
+          const known = gpuCanvases.get(sel);
+          const replaced = known !== undefined && known.deref() !== el;
+          if (!known || replaced) gpuCanvases.set(sel, new WeakRef(el));
           const onContextEvent = (ev) => {
-            if (closed) return;
+            if (closed || gpuCanvases.get(sel)?.deref() !== el) return;
             let lost = true;
             if (typeof ev === "boolean") lost = ev;
             else if (ev === "0" || ev === "restored" || ev === "webglcontextrestored") lost = false;
@@ -761,6 +837,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
             notify(HOST_GPU_CONTEXT_LOST, reqId, lost ? "1" : "0");
           };
           fn(el, data, onContextEvent);
+          if (replaced) {
+            // A new canvas has an empty but working WebGL2 context: lost, then immediately restored.
+            onContextEvent(true);
+            onContextEvent(false);
+          }
         }
         return;
       }
@@ -914,18 +995,53 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         }
         return;
       }
+      case 28: { // CMD_FETCH_EX
+        const s = td.decode(payload);
+        const end = s.indexOf("\n\n");
+        const head = end < 0 ? s : s.slice(0, end);
+        const body = end < 0 ? "" : s.slice(end + 2);
+        const [method, url, ...lines] = head.split("\n");
+        const fetchFn = win?.fetch || (typeof fetch !== "undefined" ? fetch : undefined);
+        if (!fetchFn) { notify(HOST_FETCH_ERR, reqId, "fetch unavailable"); return; }
+        const m = (method || "GET").toUpperCase();
+        const ctl = typeof AbortController !== "undefined" ? new AbortController() : null;
+        if (ctl) fetches.set(reqId, ctl);
+        const done = (k, text) => {
+          if (ctl && fetches.get(reqId) === ctl) fetches.delete(reqId);
+          if (!closed && !(ctl && ctl.signal.aborted)) notify(k, reqId, text);
+        };
+        (async () => {
+          const headers = new Headers();
+          for (const l of lines) {
+            const i = l.indexOf(": ");
+            if (i > 0) headers.append(l.slice(0, i), l.slice(i + 2));
+          }
+          const init = { method: m, headers };
+          if (ctl) init.signal = ctl.signal;
+          if (body !== "" && m !== "GET" && m !== "HEAD") init.body = body;
+          const res = await fetchFn.call(win || globalThis, url, init);
+          return `${res.status}\n${await res.text()}`;
+        })().then((t) => done(HOST_FETCH_OK, t), (e) => done(HOST_FETCH_ERR, String(e?.message || e)));
+        return;
+      }
+      case 29: { // CMD_FETCH_ABORT
+        const ctl = fetches.get(reqId);
+        if (ctl) { fetches.delete(reqId); try { ctl.abort(); } catch {} }
+        return;
+      }
       default:
         return;
     }
   }
 
   let host;
-  host = createHost(root, (slot, _kind, payload, ev) => {
+  host = createHost(root, (_slot, kind, payload, ev, el) => {
     if (closed) return;
-    const pLen = writeIn(payload);
-    const frame = callOut((p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c));
-    lastBytes = frame.byteLength;
-    if (lastBytes > 0) lastOps = host.apply(frame, ev);
+    run((queued) => {
+      // A queued event's slot may since belong to another binding, so look it up again.
+      const slot = closed ? undefined : host.slotOf(el, kind);
+      if (slot !== undefined) exchange(queued, payload, (pLen, p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c), ev);
+    });
   }, d, onCmd);
 
   const live = { notify };
@@ -933,9 +1049,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 
   const sticky = docSticky.get(d || globalThis);
   const priorSticky = sticky && sticky.size > 0 ? [...sticky.values()] : null;
-  const initFrame = callOut((p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c)));
-  lastBytes = initFrame.byteLength;
-  lastOps = lastBytes > 0 ? host.apply(initFrame) : 0;
+  run((queued) => exchange(queued, "", (_pLen, p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c))));
   if (priorSticky && !closed) {
     for (const msg of priorSticky) {
       try { notify(HOST_CUSTOM, 0, msg); } catch {}
@@ -954,6 +1068,8 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       try { clrT(id); } catch {}
     }
     timeoutIds.clear();
+    for (const ctl of fetches.values()) { try { ctl.abort(); } catch {} }
+    fetches.clear();
     for (const ob of observers) {
       try { ob.disconnect?.(); } catch {}
     }
@@ -962,13 +1078,13 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       try { fn(); } catch {}
     }
     cleanups.length = 0;
-    try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
-    try { if (outPtr) ex.blood_free(outPtr, outCap); } catch {}
-    try { if (inPtr) ex.blood_free(inPtr, inCap); } catch {}
-    if (shared && cacheEntry) {
-      cacheEntry.refCount--;
-      if (cacheEntry.refCount <= 0 && instanceCache.get(cacheKey) === cacheEntry) instanceCache.delete(cacheKey);
-    }
+    host.detach();
+    run(() => {
+      try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
+      try { if (outPtr) ex.blood_free(outPtr, outCap); } catch {}
+      try { if (inPtr) ex.blood_free(inPtr, inCap); } catch {}
+    });
+    release();
   }
 
   return {
@@ -982,15 +1098,28 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 
 // Live server-driven mode: receives base64-encoded BWOP frames over SSE, POSTs events back.
 export function connectLive(streamUrl, eventUrl, root, { doc } = {}) {
-  const host = createHost(root, (slot, kind, value) => {
-    fetch(eventUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ slot, kind, value }),
-    }).catch(() => {});
+  const host = createHost(root, (_slot, kind, value, _ev, el) => {
+    // Wait out a patch in progress, then look the slot up: the patch may have rebound or removed `el`.
+    queueMicrotask(() => {
+      const slot = host.slotOf(el, kind);
+      if (slot === undefined) return;
+      fetch(eventUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slot, kind, value }),
+      }).catch(() => {});
+    });
   }, doc);
   const es = new EventSource(streamUrl);
-  es.addEventListener("bw-op", (e) => host.apply(decodeBase64(e.data)));
+  let seq = 0;
+  es.addEventListener("bw-op", (e) => {
+    const frame = decodeBase64(e.data);
+    const id = Number(e.lastEventId) || 0;
+    // Skip patches replayed after a reconnect. A full remount (CLEAR_ROOT first) or a new session (id 1) starts over.
+    if (id > 1 && id <= seq && frame[16] !== 12) return;
+    seq = id;
+    host.apply(frame);
+  });
   es.addEventListener("bw-resync", () => {
     fetch(`${eventUrl}?resync=1`, { method: "POST" }).catch(() => {});
   });
@@ -1111,60 +1240,158 @@ export function initClientOps(doc = document, win = window) {
 
 // ── Tier 2 lazy WASM island hydration + early-event replay ───────────────────
 
+// Boots every island in `doc` on its trigger, keeps up with islands added or removed later, and returns a dispose function.
 export function initIslands(doc = document, win = window) {
-  const booting = new WeakMap();
-  const boot = (el) => {
-    if (booting.has(el)) return booting.get(el);
-    const src = el.getAttribute("data-bw-src");
-    if (!src) return Promise.resolve(null);
-    const state = el.getAttribute("data-bw-state") || "";
-    const entry = el.getAttribute("data-bw-entry") || el.getAttribute("data-bw-island") || "";
-    const resume = el.getAttribute("data-bw-mode") !== "mount";
-    const p = mountWasm(src, el, { state, entry, resume, doc }).then((app) => {
-      el.setAttribute("data-bw-hydrated", "true");
-      return app;
-    });
-    booting.set(el, p);
-    return p;
+  const islands = new Map(); // el -> { ctl, app, booted, clicks, onClick }
+  const mounted = new WeakSet();
+
+  const track = (el) => {
+    let island = islands.get(el);
+    if (!island) {
+      island = { ctl: new AbortController(), app: null, booted: null, clicks: [], onClick: null };
+      islands.set(el, island);
+    }
+    return island;
   };
 
-  docBooters.set(doc, boot);
+  const boot = (el) => {
+    const src = el.getAttribute("data-bw-src");
+    if (!src) return Promise.resolve(null);
+    const island = track(el);
+    if (island.booted) return island.booted;
+    const { signal } = island.ctl;
+    const state = el.getAttribute("data-bw-state") || "";
+    const entry = el.getAttribute("data-bw-entry") || el.getAttribute("data-bw-island") || "";
+    // Server markup can be adopted once; an island put back after removal renders afresh.
+    const resume = el.getAttribute("data-bw-mode") !== "mount" && !mounted.has(el) && !el.hasAttribute("data-bw-hydrated");
+    island.booted = mountWasm(src, el, { state, entry, resume, doc, signal }).then((app) => {
+      if (!app) return null;
+      mounted.add(el);
+      if (signal.aborted) { app.close(); return null; }
+      island.app = app;
+      el.setAttribute("data-bw-hydrated", "true");
+      return app;
+    }).finally(() => replayClicks(el, island));
+    return island.booted;
+  };
 
-  for (const el of doc.querySelectorAll("[data-bw-island]")) {
+  // Queues every click on `el` until it has booted.
+  const holdClicks = (el) => {
+    const island = track(el);
+    if (island.onClick) return;
+    island.onClick = (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      island.clicks.push([ev.target, ev]);
+      boot(el);
+    };
+    el.addEventListener("click", island.onClick, true);
+  };
+
+  const replayClicks = (el, island) => {
+    if (island.onClick) el.removeEventListener("click", island.onClick, true);
+    if (island.ctl.signal.aborted) return;
+    for (const [target, ev] of island.clicks.splice(0)) {
+      target.dispatchEvent(new win.MouseEvent("click", ev || { bubbles: true, cancelable: true, composed: true }));
+    }
+  };
+
+  const wire = (el) => {
+    if (islands.has(el) || !el.getAttribute("data-bw-src")) return;
+    const { signal } = track(el).ctl;
     const on = el.getAttribute("data-bw-on") || "visible";
     if (on === "manual") {
       // Deferred until the host requests boot via CMD_BOOT_ISLAND.
     } else if (on === "load") {
       boot(el);
     } else if (on === "idle") {
-      if (win.requestIdleCallback) win.requestIdleCallback(() => boot(el), { timeout: 1500 }); else setTimeout(() => boot(el), 200);
+      if (win.requestIdleCallback) {
+        const id = win.requestIdleCallback(() => boot(el), { timeout: 1500 });
+        signal.addEventListener("abort", () => win.cancelIdleCallback(id));
+      } else {
+        const id = setTimeout(() => boot(el), 200);
+        signal.addEventListener("abort", () => clearTimeout(id));
+      }
     } else if (on === "visible" && typeof win.IntersectionObserver !== "undefined") {
       const io = new win.IntersectionObserver((entries) => {
         if (entries.some((e) => e.isIntersecting)) { io.disconnect(); boot(el); }
       }, { rootMargin: "200px" });
       io.observe(el);
+      signal.addEventListener("abort", () => io.disconnect());
     } else if (on === "interact") {
       const prefetch = () => { const s = el.getAttribute("data-bw-src"); if (s) loadModule(s).catch(() => {}); };
-      el.addEventListener("pointerenter", prefetch, { once: true });
-      const once = (ev) => {
-        if (el.hasAttribute("data-bw-hydrated")) return;
-        const target = ev.target;
-        el.removeEventListener("click", once, true);
-        boot(el).then(() => target?.click?.());
-      };
-      el.addEventListener("click", once, true);
+      el.addEventListener("pointerenter", prefetch, { once: true, signal });
+      holdClicks(el);
     } else {
       boot(el);
     }
+  };
+
+  const drop = (el) => {
+    const island = islands.get(el);
+    islands.delete(el);
+    island.ctl.abort();
+    if (island.onClick) el.removeEventListener("click", island.onClick, true);
+    island.app?.close();
+    el.removeAttribute("data-bw-hydrated");
+  };
+
+  docBooters.set(doc, boot);
+  for (const el of doc.querySelectorAll("[data-bw-island]")) wire(el);
+
+  let mo = null;
+  if (typeof win.MutationObserver !== "undefined") {
+    mo = new win.MutationObserver((records) => {
+      for (const el of islands.keys()) if (!el.isConnected) drop(el);
+      for (const rec of records) {
+        for (const n of rec.addedNodes) {
+          if (n.nodeType !== 1 || !n.isConnected) continue;
+          if (n.hasAttribute("data-bw-island")) wire(n);
+          for (const el of n.querySelectorAll("[data-bw-island]")) wire(el);
+        }
+      }
+    });
+    mo.observe(doc.documentElement || doc.body, { childList: true, subtree: true });
   }
 
-  // Replay any clicks captured before blood-dom.js finished loading.
+  // Replay any clicks captured before blood-dom.js finished loading, ahead of clicks made while the island boots.
   win.__bw_ready = true;
   const q = win.__bw_q || [];
   win.__bw_q = [];
   for (const [el, target] of q) {
-    boot(el).then(() => target?.click?.());
+    if (!islands.has(el)) continue;
+    holdClicks(el);
+    islands.get(el).clicks.push([target]);
+    boot(el);
   }
+
+  return () => {
+    mo?.disconnect();
+    for (const el of islands.keys()) drop(el);
+    if (docBooters.get(doc) === boot) docBooters.delete(doc);
+  };
+}
+
+// Swaps streamed `<template data-bw-fill>` chunks into their holes without inline scripts, so it works under a strict CSP.
+function fillHoles(doc, win) {
+  const sweep = () => {
+    let swapped;
+    do {
+      swapped = false;
+      for (const t of doc.querySelectorAll("template[data-bw-fill]")) {
+        // The parser may still be filling a template that has nothing after it yet.
+        if (doc.readyState === "loading" && !t.nextSibling) continue;
+        const id = t.getAttribute("data-bw-fill");
+        const hole = [...doc.querySelectorAll("[data-bw-hole]")].find((h) => h.getAttribute("data-bw-hole") === id);
+        if (hole) { hole.replaceWith(t.content); t.remove(); swapped = true; }
+      }
+    } while (swapped);
+    if (doc.readyState !== "loading" && !doc.querySelector("[data-bw-hole]")) mo?.disconnect();
+  };
+  const mo = typeof win.MutationObserver !== "undefined" ? new win.MutationObserver(sweep) : null;
+  mo?.observe(doc.documentElement, { childList: true, subtree: true });
+  if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", sweep, { once: true });
+  sweep();
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {
@@ -1183,6 +1410,7 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
       }
     }
   } catch {}
+  fillHoles(document, window);
   const start = () => { initClientOps(document, window); initIslands(document, window); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

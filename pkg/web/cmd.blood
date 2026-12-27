@@ -53,6 +53,59 @@ pub fn Cmds.fetch_req<Msg>(mut c: Cmds<Msg>, req_id: u32, method: str, url: str,
     c.push_host_str(CMD_FETCH, req_id, payload)
 }
 
+/// HTTP request for `Cmds.fetch`. Replies arrive as `HostEvent.FetchOk` / `FetchErr`.
+pub struct FetchReq {
+    pub method: str
+    pub url: str
+    pub headers: Vec<Header>
+    pub body: str
+}
+
+pub fn FetchReq.new(method: str, url: str) -> FetchReq {
+    FetchReq { method: method.clone(), url: url.clone(), headers: [], body: "" }
+}
+
+pub fn FetchReq.header(mut r: FetchReq, name: str, value: str) {
+    r.headers.push(Header.new(name, value))
+}
+
+/// Drops CR/LF so a header value or URL cannot inject extra lines into the framing.
+priv fn cmd_push_line(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c != '\n' && c != '\r' { out.push_byte(c) }
+    }
+}
+
+/// `CMD_FETCH_EX` payload (UTF-8): `method\nurl\n`, one `name: value\n` per header,
+/// an empty line (`\n`), then the raw body.
+pub fn FetchReq.encode(r: FetchReq) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(r.method.len() + r.url.len() + r.body.len() + 3u64)
+    cmd_push_line(mut out, r.method)
+    out.push_byte('\n')
+    cmd_push_line(mut out, r.url)
+    out.push_byte('\n')
+    for i in 0..r.headers.len() {
+        cmd_push_line(mut out, r.headers[i].name)
+        out.push_str(": ")
+        cmd_push_line(mut out, r.headers[i].value)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    out.push_str(r.body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Sends a request with headers. `fetch_abort(req_id)` cancels it while it is in flight.
+pub fn Cmds.fetch<Msg>(mut c: Cmds<Msg>, req_id: u32, req: FetchReq) {
+    c.host.push(HostCmd { kind: CMD_FETCH_EX, req_id, payload: req.encode(), is_bin: false })
+}
+
+/// Aborts the in-flight `fetch` with this `req_id`; an aborted request sends no reply.
+pub fn Cmds.fetch_abort<Msg>(mut c: Cmds<Msg>, req_id: u32) {
+    c.push_host_str(CMD_FETCH_ABORT, req_id, "")
+}
+
 pub fn Cmds.push_state<Msg>(mut c: Cmds<Msg>, url: str) {
     c.push_host_str(CMD_PUSH_STATE, 0u32, url)
 }
@@ -164,32 +217,65 @@ pub fn Cmds.boot_island<Msg>(mut c: Cmds<Msg>, name: str, msg: str) {
     c.push_host_str(CMD_BOOT_ISLAND, 0u32, payload)
 }
 
-pub fn Cmds.canvas2d_bytes<Msg>(mut c: Cmds<Msg>, selector: str, bwc2: [u8]) {
-    let out = std.bytes.Bytes.with_capacity(2u64 + selector.len() + bwc2.len())
+priv fn cmd_sel_prefix(selector: str, spare: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(2u64 + selector.len() + spare)
     out.push_u16_le(selector.len().to_u16())
     out.push_str(selector)
+    out
+}
+
+/// Queues the selector prefix and the moved data as two `HostCmd`s that `OpBuf.cmd_bytes`
+/// joins into one `OP_CMD`, so a large batch is never copied just to put a selector before it.
+priv fn Cmds.push_sel_owned<Msg>(mut c: Cmds<Msg>, kind: u8, selector: str, move data: Vec<u8>) {
+    let prefix = cmd_sel_prefix(selector, 0u64)
+    c.push_host_bin(CMD_BIN_PREFIX, 0u32, std.bytes.Bytes.into_vec(move prefix))
+    c.push_host_bin(kind, 0u32, move data)
+}
+
+pub fn Cmds.canvas2d_bytes<Msg>(mut c: Cmds<Msg>, selector: str, bwc2: [u8]) {
+    let out = cmd_sel_prefix(selector, bwc2.len())
     out.push_bytes(bwc2)
     c.push_host_bin(CMD_CANVAS2D, 0u32, std.bytes.Bytes.into_vec(move out))
 }
 
+/// Like `canvas2d_bytes`, but takes ownership of the batch instead of copying it.
+pub fn Cmds.canvas2d_owned<Msg>(mut c: Cmds<Msg>, selector: str, move bwc2: Vec<u8>) {
+    c.push_sel_owned(CMD_CANVAS2D, selector, move bwc2)
+}
+
 pub fn Cmds.gpu_bytes<Msg>(mut c: Cmds<Msg>, selector: str, bwgl: [u8]) {
-    let out = std.bytes.Bytes.with_capacity(2u64 + selector.len() + bwgl.len())
-    out.push_u16_le(selector.len().to_u16())
-    out.push_str(selector)
+    let out = cmd_sel_prefix(selector, bwgl.len())
     out.push_bytes(bwgl)
     c.push_host_bin(CMD_GPU, 0u32, std.bytes.Bytes.into_vec(move out))
 }
 
+/// Like `gpu_bytes`, but takes ownership of the batch instead of copying it.
+pub fn Cmds.gpu_owned<Msg>(mut c: Cmds<Msg>, selector: str, move bwgl: Vec<u8>) {
+    c.push_sel_owned(CMD_GPU, selector, move bwgl)
+}
+
 pub fn Cmds.audio_bytes<Msg>(mut c: Cmds<Msg>, bwau: [u8]) {
-    let out = std.bytes.Bytes.with_capacity(bwau.len())
-    out.push_bytes(bwau)
-    c.push_host_bin(CMD_AUDIO, 0u32, std.bytes.Bytes.into_vec(move out))
+    c.audio_bytes_req(0u32, bwau)
 }
 
 pub fn Cmds.audio_bytes_req<Msg>(mut c: Cmds<Msg>, req_id: u32, bwau: [u8]) {
     let out = std.bytes.Bytes.with_capacity(bwau.len())
     out.push_bytes(bwau)
     c.push_host_bin(CMD_AUDIO, req_id, std.bytes.Bytes.into_vec(move out))
+}
+
+/// Like `audio_bytes`, but takes ownership of the batch instead of copying it.
+pub fn Cmds.audio_owned<Msg>(mut c: Cmds<Msg>, move bwau: Vec<u8>) {
+    c.push_host_bin(CMD_AUDIO, 0u32, move bwau)
+}
+
+/// Observes everything a `Viewport` tracks under one `req_id`: the size of `size_sel`, the
+/// visibility of `visible_sel` (`""` is the island root), reduced motion, and tab visibility.
+pub fn Cmds.observe_viewport<Msg>(mut c: Cmds<Msg>, req_id: u32, size_sel: str, visible_sel: str) {
+    c.observe_resize(req_id, size_sel)
+    c.observe_visible(req_id, visible_sel)
+    c.match_media(req_id, "(prefers-reduced-motion: reduce)")
+    c.subscribe(req_id, "visibility")
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +347,27 @@ pub fn KeyEvent.parse(s: str) -> KeyEvent {
         mods: if n > 2u64 { cmd_u32(p[2]) } else { 0u32 },
         repeat: if n > 3u64 { p[3] == "1" } else { false },
     }
+}
+
+/// Click payload: `mods,button` (an empty payload is a plain left click)
+@derive(Copy, Eq, Show)
+pub struct ClickEvent {
+    pub mods: u32
+    pub button: u32
+}
+
+pub fn ClickEvent.parse(s: str) -> ClickEvent {
+    let p = s.split(",")
+    let n = p.len()
+    ClickEvent {
+        mods: if n > 0u64 { cmd_u32(p[0]) } else { 0u32 },
+        button: if n > 1u64 { cmd_u32(p[1]) } else { 0u32 },
+    }
+}
+
+/// True when a link click should navigate in-app instead of opening a tab, window, or download.
+pub fn ClickEvent.is_plain_left(e: ClickEvent) -> bool {
+    e.button == 0u32 && e.mods == 0u32
 }
 
 /// Wheel payload: `deltaX,deltaY,deltaMode,mods`
@@ -406,3 +513,191 @@ pub fn BroadcastMsg.parse(s: str) -> BroadcastMsg {
     let (head, tail) = cmd_first_nl(s)
     BroadcastMsg { topic: head, data: tail }
 }
+
+// ---------------------------------------------------------------------------
+// Typed host events and effect ids
+// ---------------------------------------------------------------------------
+
+/// A decoded `bw_notify` call. The leading `u32` is the `req_id` passed to the `Cmds` builder.
+@derive(Eq, Show)
+pub enum HostEvent {
+    Frame(u32, FrameEvent)
+    Timeout(u32)
+    FetchOk(u32, FetchReply)
+    FetchErr(u32, str)
+    Resize(u32, ResizeEvent)
+    Visible(u32, VisibleEvent)
+    /// Whether the media query matches.
+    Media(u32, bool)
+    /// `true` while the tab is visible.
+    Visibility(bool)
+    PopState(str)
+    Storage(u32, str)
+    Measure(u32, Rect)
+    FontsReady(u32)
+    WindowResize(ResizeEvent)
+    /// `req_id` tells a `keydown` subscription from a `keyup` one.
+    WindowKey(u32, KeyEvent)
+    WindowBlur
+    WindowScroll(ScrollEvent)
+    Broadcast(BroadcastMsg)
+    /// `true` when the context was lost, `false` when it was restored.
+    GpuContextLost(u32, bool)
+    Audio(u32, str)
+    /// `kind`, `req_id`, and raw payload of a notification this build does not know.
+    Unknown(u32, u32, str)
+}
+
+pub fn HostEvent.decode(kind: u32, req_id: u32, payload: str) -> HostEvent {
+    if kind > 255u32 { return HostEvent.Unknown(kind, req_id, payload.clone()) }
+    match kind.to_u8() {
+        HOST_RAF => HostEvent.Frame(req_id, FrameEvent.parse(payload)),
+        HOST_TIMEOUT => HostEvent.Timeout(req_id),
+        HOST_FETCH_OK => HostEvent.FetchOk(req_id, FetchReply.parse(payload)),
+        HOST_FETCH_ERR => HostEvent.FetchErr(req_id, payload.clone()),
+        HOST_RESIZE => HostEvent.Resize(req_id, ResizeEvent.parse(payload)),
+        HOST_VISIBLE => HostEvent.Visible(req_id, VisibleEvent.parse(payload)),
+        HOST_MEDIA => HostEvent.Media(req_id, payload == "1"),
+        HOST_VISIBILITY_CHANGE => HostEvent.Visibility(payload != "0"),
+        HOST_POPSTATE => HostEvent.PopState(payload.clone()),
+        HOST_STORAGE => HostEvent.Storage(req_id, payload.clone()),
+        HOST_MEASURE => HostEvent.Measure(req_id, Rect.parse(payload)),
+        HOST_FONTS_READY => HostEvent.FontsReady(req_id),
+        HOST_WINDOW_RESIZE => HostEvent.WindowResize(ResizeEvent.parse(payload)),
+        HOST_WINDOW_KEY => HostEvent.WindowKey(req_id, KeyEvent.parse(payload)),
+        HOST_CUSTOM => HostEvent.Broadcast(BroadcastMsg.parse(payload)),
+        HOST_GPU_CONTEXT_LOST => HostEvent.GpuContextLost(req_id, payload != "0"),
+        HOST_WINDOW_SCROLL => HostEvent.WindowScroll(ScrollEvent.parse(payload)),
+        HOST_WINDOW_BLUR => HostEvent.WindowBlur,
+        HOST_AUDIO_MSG => HostEvent.Audio(req_id, payload.clone()),
+        _ => HostEvent.Unknown(kind, req_id, payload.clone()),
+    }
+}
+
+/// One live `req_id` in an `EffectTable`.
+pub struct EffectEntry<Tag> {
+    pub req_id: u32
+    pub tag: Tag
+    pub persistent: bool
+}
+
+/// Allocates `req_id`s and maps each reply back to an app-defined `Tag`, so reducers match on
+/// `Req.CopyReset` instead of a magic number. Plain data: it can live in island state.
+/// Ids start at 1; `0` is what the host sends for events no request asked for.
+pub struct EffectTable<Tag> {
+    priv entries: Vec<EffectEntry<Tag>>
+    priv next: u32
+}
+
+pub fn EffectTable.new<Tag>() -> EffectTable<Tag> {
+    EffectTable { entries: [], next: 1u32 }
+}
+
+pub fn EffectTable.len<Tag>(t: EffectTable<Tag>) -> u64 { t.entries.len() }
+
+pub fn EffectTable.is_live<Tag>(t: EffectTable<Tag>, req_id: u32) -> bool {
+    for i in 0..t.entries.len() {
+        if t.entries[i].req_id == req_id { return true }
+    }
+    false
+}
+
+priv fn effect_id_after(id: u32) -> u32 {
+    if id == std.u32.MAX { 1u32 } else { id + 1u32 }
+}
+
+priv fn EffectTable.add<Tag>(mut t: EffectTable<Tag>, move tag: Tag, persistent: bool) -> u32 {
+    let id = t.next
+    // After `u32` wraps, skip ids still held by long-lived subscriptions.
+    while t.is_live(id) { id = effect_id_after(id) }
+    t.next = effect_id_after(id)
+    t.entries.push(EffectEntry { req_id: id, tag: move tag, persistent })
+    id
+}
+
+/// Id for an effect with one reply (`raf`, `timeout`, `fetch`, `measure`); `take` frees it.
+pub fn EffectTable.once<Tag>(mut t: EffectTable<Tag>, move tag: Tag) -> u32 {
+    t.add(move tag, false)
+}
+
+/// Id for a subscription (`observe_*`, `match_media`, `subscribe`), live until `cancel`.
+pub fn EffectTable.sub<Tag>(mut t: EffectTable<Tag>, move tag: Tag) -> u32 {
+    t.add(move tag, true)
+}
+
+/// Tag for `req_id`, leaving the entry in place.
+pub fn EffectTable.get<Tag: Copy>(t: EffectTable<Tag>, req_id: u32) -> Option<Tag> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].req_id == req_id { return .Some(t.entries[i].tag) }
+    }
+    .None
+}
+
+/// Tag for an arriving reply: frees a `once` id and keeps a `sub` id.
+/// `.None` means the effect was cancelled or already answered, so the reply is stale.
+pub fn EffectTable.take<Tag: Copy>(mut t: EffectTable<Tag>, req_id: u32) -> Option<Tag> {
+    for i in 0..t.entries.len() {
+        if t.entries[i].req_id == req_id {
+            let tag: Tag = t.entries[i].tag
+            if !t.entries[i].persistent { let _ = t.entries.swap_remove(i) ?? break }
+            return .Some(tag)
+        }
+    }
+    .None
+}
+
+/// Forgets `req_id` so later replies are ignored. Returns whether it was live.
+/// The browser-side effect still runs; use `Cmds.fetch_abort` to stop a fetch.
+pub fn EffectTable.cancel<Tag>(mut t: EffectTable<Tag>, req_id: u32) -> bool {
+    for i in 0..t.entries.len() {
+        if t.entries[i].req_id == req_id {
+            let _ = t.entries.swap_remove(i) ?? break
+            return true
+        }
+    }
+    false
+}
+
+/// Size, visibility, and motion preference of an animated island, fed by `Cmds.observe_viewport`.
+@derive(Copy, Eq, Show)
+pub struct Viewport {
+    pub size: ResizeEvent
+    pub visible: bool
+    pub hidden: bool
+    pub reduced: bool
+}
+
+pub fn Viewport.new() -> Viewport {
+    Viewport {
+        size: ResizeEvent { width: 0.0, height: 0.0, dpr: 1.0 },
+        visible: false,
+        hidden: false,
+        reduced: false,
+    }
+}
+
+/// Folds `ev` into the viewport. Returns `false`, unchanged, for events observed under another id.
+pub fn Viewport.apply(mut v: Viewport, req_id: u32, ev: HostEvent) -> bool {
+    match ev {
+        .Resize(id, size) if id == req_id => {
+            v.size = size
+            true
+        }
+        .Visible(id, seen) if id == req_id => {
+            v.visible = seen.visible
+            true
+        }
+        .Media(id, matches) if id == req_id => {
+            v.reduced = matches
+            true
+        }
+        .Visibility(shown) => {
+            v.hidden = !shown
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Whether drawing is worthwhile: on screen in a visible tab.
+pub fn Viewport.is_active(v: Viewport) -> bool { v.visible && !v.hidden }

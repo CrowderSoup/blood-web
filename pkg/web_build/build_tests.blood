@@ -392,3 +392,30 @@ test "Site.for_subpath, manifest_path, and base_path warnings" {
         assert rep4.warnings.is_empty()
     }
 }
+
+test "rewrite_css_urls rebases matching url() targets only" {
+    let from = "./fonts/"
+    let to = "../fonts/"
+    assert web_build.rewrite_css_urls("a{src:url(./fonts/a.woff2)}", from, to) == "a{src:url(../fonts/a.woff2)}"
+    assert web_build.rewrite_css_urls("a{src:url('./fonts/a.woff2')}", from, to) == "a{src:url('../fonts/a.woff2')}"
+    assert web_build.rewrite_css_urls("a{src:url(\"./fonts/a.woff2\")}", from, to) == "a{src:url(\"../fonts/a.woff2\")}"
+    assert web_build.rewrite_css_urls("a{src:URL( \"./fonts/a b).woff2\" )}", from, to) == "a{src:URL( \"../fonts/a b).woff2\" )}"
+    assert web_build.rewrite_css_urls("url(/fonts/a),url(./fonts/b)", "/fonts/", to) == "url(../fonts/a),url(./fonts/b)"
+
+    // Rewriting twice is a no-op, and non-ASCII text survives.
+    let once = web_build.rewrite_css_urls("/* é */ i{background:url( ./fonts/é.svg )}", from, to)
+    assert once == "/* é */ i{background:url( ../fonts/é.svg )}"
+    assert web_build.rewrite_css_urls(once, from, to) == once
+
+    // External and fragment targets stay put even when the prefix would match them.
+    let external = "url(//cdn.test/a) url(#ink) url(data:image/png;base64,AA==) url('HTTPS://x.test/a') url(http://x.test/a)"
+    assert web_build.rewrite_css_urls(external, "", "/base/") == external
+    assert web_build.rewrite_css_urls("url(//cdn.test/a)", "/", "/base/") == "url(//cdn.test/a)"
+
+    // Comments, strings, other functions, and truncated input are copied through.
+    let inert = "/* don't url(./fonts/a) */ b{content:\"url(./fonts/a)\"} my-url(./fonts/a)"
+    assert web_build.rewrite_css_urls(inert, from, to) == inert
+    assert web_build.rewrite_css_urls("a{src:url('./fonts/a", from, to) == "a{src:url('../fonts/a"
+    assert web_build.rewrite_css_urls("a{src:url(", from, to) == "a{src:url("
+    assert web_build.rewrite_css_urls("a{src:url(\"", from, to) == "a{src:url(\""
+}

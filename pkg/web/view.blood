@@ -289,8 +289,11 @@ pub fn View.key<Msg>(mut v: View<Msg>, k: str) {
     }
 }
 
-/// Sets a revision stamp on the currently open element. When `rev != 0` and matches
-/// the previous frame's `rev` on the matched node, `Reconciler` skips the entire subtree.
+/// Sets a revision stamp on the currently open element. When `r != 0` equals the matched node's
+/// previous stamp, `Reconciler` skips attribute, text and child diffing for the whole subtree.
+/// The subtree is still drawn into the `View`, and its DOM IDs, handler slots and `Msg`s are still
+/// carried over. Change `r` whenever the content changes. Controlled props inside a skipped subtree
+/// are not re-sent, so leave `rev` off rows whose reducer can reject an edit.
 pub fn View.rev<Msg>(mut v: View<Msg>, r: u64) {
     let id = v.current_parent()
     if id == ROOT_ID { return }
@@ -300,10 +303,18 @@ pub fn View.rev<Msg>(mut v: View<Msg>, r: u64) {
     }
 }
 
-/// Sets an attribute on the currently open element (refuses `on*`, `srcdoc`, and unsafe URLs).
+/// Shared by `attr` and `prop_str`: refuses `on*`, `srcdoc`, raw-HTML sinks and unsafe URLs.
+/// Trusted markup goes through `View.raw_html` with a `SafeHtml`.
+priv fn view_is_safe_field(name: str, val: str) -> bool {
+    if eq_ci(name, "innerHTML") || eq_ci(name, "outerHTML") { return false }
+    if (eq_ci(name, "data") || eq_ci(name, "background")) && !is_safe_url(val) { return false }
+    is_safe_attr(name, val)
+}
+
+/// Sets an attribute on the currently open element (see `view_is_safe_field` for what is refused).
 pub fn View.attr<Msg>(mut v: View<Msg>, name: str, val: str) {
     let node = v.current_parent()
-    if node == ROOT_ID || !is_safe_attr(name, val) { return }
+    if node == ROOT_ID || !view_is_safe_field(name, val) { return }
     v.attrs.push(Attr { node, name: name.clone(), val: val.clone() })
 }
 
@@ -316,9 +327,12 @@ pub fn View.bool_attr<Msg>(mut v: View<Msg>, name: str, on: bool) {
 }
 
 /// Sets a live DOM string property (e.g. `value` on `<input>`) while also emitting it in SSR HTML.
+/// Applies the same name and URL checks as `attr`.
+/// `value` is controlled: every update writes it back over what the user typed, so pair it with
+/// `on_input`, or use `attr("value", ...)` for an initial value only.
 pub fn View.prop_str<Msg>(mut v: View<Msg>, name: str, val: str) {
     let node = v.current_parent()
-    if node == ROOT_ID || !is_safe_attr_name(name) { return }
+    if node == ROOT_ID || !view_is_safe_field(name, val) { return }
     v.attrs.push(Attr { node, name: name.clone(), val: val.clone(), is_prop: true })
 }
 
