@@ -36,7 +36,7 @@ pub fn verify_new(init: str) -> VerifyState {
         sig_in: 1.0, sig_out: 1.0, stop_in: 0.0, stop_out: stop_out,
         body_x: body_x, body_y: 4.0 * inner_x - 8.0 * jet, body_vx: 0.0, body_vy: 0.0,
         body_roll: 0.28 + 0.99 * jet, body_spin: 0.0, body_age: 0.0,
-        muted: true, visible: true, hidden: false, reduced: false,
+        muted: false, visible: true, hidden: false, reduced: false,
         animating: true, raf_on: false, plate_ready: false,
         w: 858.0, h: 302.62, dpr: 1.0,
         kawaii: false, dance: DanceClock.new(), dancing: false, df: kw_rest_frame(),

@@ -66,7 +66,7 @@ pub fn derives_new(init: str) -> DerivesState {
         hdrag: false, drag_step: 0.0, gstep: 0.0, chart: 0u32, pid: 0u32,
         cache: 0u32, planet_ver: 0u32, art_angle: 0.0, art_res: 0u32,
         pw: 400.0, ph: 244.0, dpr: 1.0,
-        visible: true, hidden: false, reduced: false, muted: true,
+        visible: true, hidden: false, reduced: false, muted: false,
         kawaii: false, dance: DanceClock.new(), dancing: false, df: kw_rest_frame(), raf_on: false,
     }
 }

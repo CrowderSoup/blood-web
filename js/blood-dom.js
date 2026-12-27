@@ -1074,7 +1074,7 @@ export function initIslands(doc = document, win = window) {
     } else if (on === "load") {
       boot(el);
     } else if (on === "idle") {
-      (win.requestIdleCallback || ((fn) => setTimeout(fn, 200)))(() => boot(el));
+      if (win.requestIdleCallback) win.requestIdleCallback(() => boot(el), { timeout: 1500 }); else setTimeout(() => boot(el), 200);
     } else if (on === "visible" && typeof win.IntersectionObserver !== "undefined") {
       const io = new win.IntersectionObserver((entries) => {
         if (entries.some((e) => e.isIntersecting)) { io.disconnect(); boot(el); }

@@ -17,7 +17,7 @@ priv struct DiffIndex {
 pub fn View.render_html<Msg>(v: View<Msg>, mode: HtmlMode) -> str {
     let out = std.bytes.Bytes.new()
     let idx = diff_build_index(v)
-    render_children_idx(v, idx, ROOT_ID, "", mode, mut out)
+    render_children_idx(v, idx, ROOT_ID, "", false, mode, mut out)
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -552,6 +552,7 @@ priv fn render_children_idx<Msg>(
     idx: DiffIndex,
     parent: u32,
     parent_tag: str,
+    in_svg: bool,
     mode: HtmlMode,
     mut out: std.bytes.Bytes,
 ) {
@@ -559,14 +560,29 @@ priv fn render_children_idx<Msg>(
     while ci != idx.none {
         let n = v.nodes[ci]
         match n.kind {
-            .RawHtml => out.push_str(n.value),
-            .Text => {
-                if mode is .Resumable && !is_raw_text_tag(parent_tag) {
+            .RawHtml => {
+                if mode is .Resumable && !in_svg {
                     out.push_str("<span data-b=\"")
                     out.push_u64(n.id.to_u64())
                     out.push_str("\">")
-                    push_escaped(mut out, n.value)
+                    out.push_str(n.value)
                     out.push_str("</span>")
+                } else {
+                    out.push_str(n.value)
+                }
+            }
+            .Text => {
+                if mode is .Resumable && !is_raw_text_tag(parent_tag) {
+                    let tag = if in_svg { "tspan" } else { "span" }
+                    out.push_byte('<')
+                    out.push_str(tag)
+                    out.push_str(" data-b=\"")
+                    out.push_u64(n.id.to_u64())
+                    if in_svg { out.push_str("\">") } else { out.push_str("\" style=\"display:contents\">") }
+                    push_escaped(mut out, n.value)
+                    out.push_str("</")
+                    out.push_str(tag)
+                    out.push_byte('>')
                 } else {
                     push_escaped(mut out, n.value)
                 }
@@ -598,7 +614,8 @@ priv fn render_children_idx<Msg>(
                 }
                 out.push_byte('>')
                 if !is_void_tag(n.value) {
-                    render_children_idx(v, idx, n.id, n.value, mode, mut out)
+                    let child_svg = in_svg || (n.kind is .Svg)
+                    render_children_idx(v, idx, n.id, n.value, child_svg, mode, mut out)
                     out.push_str("</")
                     out.push_str(n.value)
                     out.push_byte('>')
