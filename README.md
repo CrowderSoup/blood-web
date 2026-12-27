@@ -1,5 +1,8 @@
 # blood-web
 
+> [!WARNING]
+> This is experimental and very early — do not rely on it. It may change entirely or be removed without notice.
+
 Unified web framework for [Blood](https://github.com/anomalyco/blood) — one small kernel from a 0 KB static landing page to a fast client-side SPA.
 
 - **Design synthesis (20 tracks):** [`docs/research.md`](docs/research.md)
