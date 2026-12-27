@@ -30,7 +30,7 @@ pub fn View.mount_ops<Msg>(v: View<Msg>, mut ops: OpBuf) {
     }
     for i in 0..v.attrs.len() {
         let a = v.attrs[i]
-        emit_attr(a, a.node, mut ops)
+        if !a.is_prop { emit_attr(a, a.node, mut ops) }
     }
     for i in 0..v.bindings.len() {
         let b = v.bindings[i]
@@ -40,15 +40,43 @@ pub fn View.mount_ops<Msg>(v: View<Msg>, mut ops: OpBuf) {
         let n = v.nodes[i]
         ops.append(n.parent, n.id)
     }
+    // Emit live DOM props after appending children so `<select>.value` sees its `<option>`s.
+    for i in 0..v.attrs.len() {
+        let a = v.attrs[i]
+        if a.is_prop { emit_attr(a, a.node, mut ops) }
+    }
 }
 
 /// Emits a `BWOP` v1 resume batch adopting SSR-rendered `[data-b]` nodes without recreating them.
+/// Descendants of `ignore_children` elements are left unadopted for external JS widgets.
 pub fn View.resume_ops<Msg>(v: View<Msg>, mut ops: OpBuf) {
+    let max_id: u64 = 0u64
     for i in 0..v.nodes.len() {
-        ops.adopt(v.nodes[i].id)
+        let id = v.nodes[i].id.to_u64()
+        if id > max_id { max_id = id }
+    }
+    let skip_kids: Vec<bool> = Vec.with_capacity<bool>(max_id + 1u64)
+    let skipped: Vec<bool> = Vec.with_capacity<bool>(max_id + 1u64)
+    for _ in 0..(max_id + 1u64) {
+        skip_kids.push(false)
+        skipped.push(false)
+    }
+    for i in 0..v.nodes.len() {
+        let n = v.nodes[i]
+        let id = n.id.to_u64()
+        let pid = n.parent.to_u64()
+        if pid <= max_id && skip_kids[pid] {
+            skipped[id] = true
+            skip_kids[id] = true
+        } else {
+            ops.adopt(n.id)
+            if n.ignore_children { skip_kids[id] = true }
+        }
     }
     for i in 0..v.bindings.len() {
         let b = v.bindings[i]
+        let nid = b.node.to_u64()
+        if nid <= max_id && skipped[nid] { continue }
         ops.bind_event(b.node, b.kind, i.to_u32())
     }
 }
@@ -339,7 +367,7 @@ priv fn create_subtree<Msg>(next: View<Msg>, idx: DiffIndex, ni: u64, mut st: Di
     emit_create_node(n, did, mut ops)
     let ai: u64 = idx.first_attr[n.id.to_u64()]
     while ai != idx.none {
-        emit_attr(next.attrs[ai], did, mut ops)
+        if !next.attrs[ai].is_prop { emit_attr(next.attrs[ai], did, mut ops) }
         ai = idx.next_attr[ai]
     }
     let bi: u64 = idx.first_bind[n.id.to_u64()]
@@ -356,6 +384,11 @@ priv fn create_subtree<Msg>(next: View<Msg>, idx: DiffIndex, ni: u64, mut st: Di
             ops.append(did, cdid)
             ci = idx.next_sib[ci]
         }
+    }
+    let pi: u64 = idx.first_attr[n.id.to_u64()]
+    while pi != idx.none {
+        if next.attrs[pi].is_prop { emit_attr(next.attrs[pi], did, mut ops) }
+        pi = idx.next_attr[pi]
     }
     did
 }
@@ -608,7 +641,9 @@ priv fn reconcile_children<Msg>(
                 .Element | .Svg => {
                     diff_node_attrs(prev, pidx, pn.id, next, nidx, nn.id, did, st.sync_controlled, mut ops)
                     diff_node_bindings(prev, pidx, prev_slots, pn.id, next, nidx, nn.id, did, mut st, mut ops)
-                    reconcile_children(prev, pidx, prev_ids, prev_slots, next, nidx, mut st, pn.id, nn.id, did, mut ops)
+                    if !nn.ignore_children {
+                        reconcile_children(prev, pidx, prev_ids, prev_slots, next, nidx, mut st, pn.id, nn.id, did, mut ops)
+                    }
                 }
             }
         } else {
@@ -702,7 +737,8 @@ priv fn render_children_idx<Msg>(
                 out.push_byte('>')
                 if !is_void_tag(n.value) {
                     let child_svg = in_svg || (n.kind is .Svg)
-                    render_children_idx(v, idx, n.id, n.value, child_svg, mode, mut out)
+                    let child_mode = if n.ignore_children { HtmlMode.Static } else { mode }
+                    render_children_idx(v, idx, n.id, n.value, child_svg, child_mode, mut out)
                     out.push_str("</")
                     out.push_str(n.value)
                     out.push_byte('>')

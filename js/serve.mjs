@@ -1,6 +1,6 @@
 // Tiny zero-dependency static preview server for `web_build` output directories.
-// Usage: bun js/serve.mjs [dir] [port]
-import { realpathSync, statSync } from "node:fs";
+// Usage: bun js/serve.mjs [dir] [port] [--dev] [--isolated]
+import { realpathSync, statSync, watch } from "node:fs";
 import { extname, join, resolve, sep } from "node:path";
 
 const MIME = {
@@ -20,10 +20,16 @@ const MIME = {
   ".ico": "image/x-icon",
   ".woff": "font/woff",
   ".woff2": "font/woff2",
+  ".mp3": "audio/mpeg",
+  ".ogg": "audio/ogg",
   ".xml": "application/xml; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
 };
+
+const DEV_EVENTS_PATH = "/__bw_dev/events";
+const DEV_SCRIPT = `<script>(()=>{const es=new EventSource("${DEV_EVENTS_PATH}");es.addEventListener("css",e=>{const rel="/"+String(e.data||"").replace(/^\\/+/, "");const t=String(Date.now());for(const el of document.querySelectorAll('link[rel~="stylesheet"][href]')){const u=new URL(el.getAttribute("href"),location.href);if(u.origin===location.origin&&u.pathname===rel){u.searchParams.set("t",t);el.setAttribute("href",u.pathname+u.search+u.hash);}}});es.addEventListener("reload",()=>location.reload());})();</script>`;
+const encoder = new TextEncoder();
 
 const DOS_DEVICE_RE = /^(?:con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])$/i;
 const BAD_SEG_CHAR_RE = /[\x00-\x1f\x7f\\/:*?"<>|]/;
@@ -121,24 +127,109 @@ function tryRealFile(candidate, realRoot) {
   return { kind: "forbidden" };
 }
 
-function notFoundResponse(realRoot) {
+function injectDevScript(html) {
+  const idx = html.toLowerCase().lastIndexOf("</body>");
+  return idx === -1 ? html + DEV_SCRIPT : html.slice(0, idx) + DEV_SCRIPT + html.slice(idx);
+}
+
+async function notFoundResponse(realRoot, extraHeaders, dev) {
   const nf = tryRealFile(join(realRoot, "404.html"), realRoot);
   if (nf.kind === "file") {
-    return new Response(Bun.file(nf.path), {
+    const body = dev ? injectDevScript(await Bun.file(nf.path).text()) : Bun.file(nf.path);
+    return new Response(body, {
       status: 404,
       headers: {
         "Content-Type": MIME[".html"],
         "X-Content-Type-Options": "nosniff",
+        ...extraHeaders,
       },
     });
   }
   return new Response("not found", {
     status: 404,
-    headers: { "X-Content-Type-Options": "nosniff" },
+    headers: { "X-Content-Type-Options": "nosniff", ...extraHeaders },
   });
 }
 
-export function startServer(dir = "target/landing-dist", port = 4173) {
+function createDevHub(realRoot) {
+  const clients = new Set();
+  const pendingCss = new Set();
+  let pendingReload = false;
+  let timer = null;
+
+  const broadcast = (event, data) => {
+    const chunk = encoder.encode(`event: ${event}\ndata: ${data}\n\n`);
+    for (const ctrl of clients) {
+      try {
+        ctrl.enqueue(chunk);
+      } catch {
+        clients.delete(ctrl);
+      }
+    }
+  };
+
+  const flush = () => {
+    timer = null;
+    if (pendingReload) {
+      pendingReload = false;
+      pendingCss.clear();
+      broadcast("reload", "reload");
+      return;
+    }
+    for (const rel of pendingCss) broadcast("css", rel);
+    pendingCss.clear();
+  };
+
+  const watcher = watch(realRoot, { recursive: true }, (_event, filename) => {
+    const rel = typeof filename === "string" ? filename.replaceAll("\\", "/").replace(/^(?:\.\/|\/)+/, "") : "";
+    if (rel && extname(rel).toLowerCase() === ".css") {
+      pendingCss.add(rel);
+    } else {
+      pendingReload = true;
+    }
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(flush, 80);
+  });
+
+  return {
+    subscribe(req, extraHeaders) {
+      let ctrl;
+      const cleanup = () => {
+        if (!ctrl) return;
+        clients.delete(ctrl);
+        try { ctrl.close(); } catch {}
+        ctrl = null;
+      };
+      const stream = new ReadableStream({
+        start(c) {
+          ctrl = c;
+          clients.add(c);
+          c.enqueue(encoder.encode(": connected\n\n"));
+          req.signal?.addEventListener("abort", cleanup, { once: true });
+        },
+        cancel: cleanup,
+      });
+      return new Response(stream, {
+        headers: {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Connection": "keep-alive",
+          "X-Content-Type-Options": "nosniff",
+          ...extraHeaders,
+        },
+      });
+    },
+    close() {
+      if (timer) { clearTimeout(timer); timer = null; }
+      watcher.close();
+      for (const ctrl of clients) {
+        try { ctrl.close(); } catch {}
+      }
+      clients.clear();
+    },
+  };
+}
+
+export function startServer(dir = "target/landing-dist", port = 4173, opts = {}) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`invalid port: ${port}`);
   }
@@ -147,35 +238,96 @@ export function startServer(dir = "target/landing-dist", port = 4173) {
     throw new Error(`not a directory: ${dir}`);
   }
 
-  return Bun.serve({
+  const dev = Boolean(opts.dev);
+  const isolated = Boolean(opts.isolated);
+  const extraHeaders = {};
+  if (dev) extraHeaders["Cache-Control"] = "no-store";
+  if (isolated) {
+    extraHeaders["Cross-Origin-Opener-Policy"] = "same-origin";
+    extraHeaders["Cross-Origin-Embedder-Policy"] = "require-corp";
+  }
+  const hasExtra = dev || isolated;
+  const hub = dev ? createDevHub(realRoot) : null;
+
+  const serveOpts = {
     port,
     hostname: "127.0.0.1",
-    fetch(req) {
+    async fetch(req) {
+      if (hub && req.method === "GET" && extractRawPath(req.url) === DEV_EVENTS_PATH) {
+        return hub.subscribe(req, extraHeaders);
+      }
+
       const checked = resolveSafePath(realRoot, req.url);
-      if (checked.status === 400) return new Response("bad request", { status: 400 });
-      if (checked.status !== 200 || !checked.path) return new Response("forbidden", { status: 403 });
+      if (checked.status === 400) {
+        return new Response("bad request", hasExtra ? { status: 400, headers: extraHeaders } : { status: 400 });
+      }
+      if (checked.status !== 200 || !checked.path) {
+        return new Response("forbidden", hasExtra ? { status: 403, headers: extraHeaders } : { status: 403 });
+      }
 
       let hit = tryRealFile(checked.path, realRoot);
       if (hit.kind === "dir") {
         hit = tryRealFile(join(hit.path, "index.html"), realRoot);
       }
-      if (hit.kind === "forbidden") return new Response("forbidden", { status: 403 });
-      if (hit.kind !== "file") return notFoundResponse(realRoot);
+      if (hit.kind === "forbidden") {
+        return new Response("forbidden", hasExtra ? { status: 403, headers: extraHeaders } : { status: 403 });
+      }
+      if (hit.kind !== "file") return notFoundResponse(realRoot, extraHeaders, dev);
 
       const ct = MIME[extname(hit.path).toLowerCase()] || "application/octet-stream";
-      return new Response(Bun.file(hit.path), {
+      const body = dev && ct.startsWith("text/html")
+        ? injectDevScript(await Bun.file(hit.path).text())
+        : Bun.file(hit.path);
+      return new Response(body, {
         headers: {
           "Content-Type": ct,
           "X-Content-Type-Options": "nosniff",
+          ...extraHeaders,
         },
       });
     },
-  });
+  };
+  if (dev) serveOpts.idleTimeout = 0;
+
+  let server;
+  try {
+    server = Bun.serve(serveOpts);
+  } catch (err) {
+    hub?.close();
+    throw err;
+  }
+
+  if (hub) {
+    const origStop = server.stop.bind(server);
+    server.stop = (closeActive) => {
+      hub.close();
+      return origStop(closeActive);
+    };
+  }
+  return server;
 }
 
 if (import.meta.main) {
-  const dir = process.argv[2] || "target/landing-dist";
-  const port = process.argv[3] !== undefined ? Number(process.argv[3]) : 4173;
-  const server = startServer(dir, port);
-  console.log(`serving ${realpathSync(resolve(dir))} at http://127.0.0.1:${server.port}`);
+  let dev = false;
+  let isolated = false;
+  const positional = [];
+  for (const arg of process.argv.slice(2)) {
+    if (arg === "--dev") dev = true;
+    else if (arg === "--isolated") isolated = true;
+    else positional.push(arg);
+  }
+  const dir = positional[0] || "target/landing-dist";
+  const port = positional[1] !== undefined ? Number(positional[1]) : 4173;
+  const server = startServer(dir, port, { dev, isolated });
+  if (dev) {
+    const shutdown = () => {
+      server.stop(true);
+      process.exit(0);
+    };
+    process.once("SIGINT", shutdown);
+    process.once("SIGTERM", shutdown);
+  }
+  const flags = [dev && "dev", isolated && "isolated"].filter(Boolean);
+  const suffix = flags.length ? ` (${flags.join(", ")})` : "";
+  console.log(`serving ${realpathSync(resolve(dir))} at http://127.0.0.1:${server.port}${suffix}`);
 }

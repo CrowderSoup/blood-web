@@ -15,6 +15,7 @@ pub const WIRE_VERSION: u16 = 1u16
 pub const ROOT_ID: u32 = 0u32
 
 pub const FLAG_HAS_BIN_CMD: u16 = 1u16
+pub const FLAG_NON_ASCII: u16 = 2u16
 
 pub const OP_CREATE_EL: u8 = 1u8
 pub const OP_CREATE_TEXT: u8 = 2u8
@@ -43,6 +44,8 @@ pub const OP_RELEASE_POINTER_CAPTURE: u8 = 24u8
 pub const OP_PREVENT_DEFAULT: u8 = 25u8
 pub const OP_STOP_PROPAGATION: u8 = 26u8
 pub const OP_CMD: u8 = 27u8
+pub const OP_DEF_TEMPLATE: u8 = 28u8
+pub const OP_CLONE_TEMPLATE: u8 = 29u8
 
 pub const EVENT_CLICK: u8 = 1u8
 pub const EVENT_INPUT: u8 = 2u8
@@ -93,6 +96,7 @@ pub const CMD_BOOT_ISLAND: u8 = 26u8
 pub const CMD_BROADCAST_STICKY: u8 = 27u8
 pub const CMD_FETCH_EX: u8 = 28u8
 pub const CMD_FETCH_ABORT: u8 = 29u8
+pub const CMD_PORT: u8 = 30u8
 
 /// Encoder-only `HostCmd` kind (see `OpBuf.cmd_bytes`); it never reaches the wire.
 pub const CMD_BIN_PREFIX: u8 = 0u8
@@ -116,6 +120,7 @@ pub const HOST_GPU_CONTEXT_LOST: u8 = 16u8
 pub const HOST_WINDOW_SCROLL: u8 = 17u8
 pub const HOST_WINDOW_BLUR: u8 = 18u8
 pub const HOST_AUDIO_MSG: u8 = 19u8
+pub const HOST_PORT: u8 = 20u8
 
 /// Reusable batch encoder for `BWOP` v1 frames.
 pub struct OpBuf {
@@ -161,10 +166,18 @@ priv fn OpBuf.push_var(mut b: OpBuf, val: u32) {
 
 priv fn OpBuf.push_str_ref(mut b: OpBuf, s: str) {
     let off = b.strs.len().to_u32()
-    let len = s.len().to_u32()
+    let slen = s.len()
+    if (b.flags & FLAG_NON_ASCII) == 0u16 {
+        for i in 0..slen {
+            if s.byte(i) >= 0x80u8 {
+                b.flags = b.flags | FLAG_NON_ASCII
+                break
+            }
+        }
+    }
     b.strs.push_str(s)
     b.push_var(off)
-    b.push_var(len)
+    b.push_var(slen.to_u32())
 }
 
 pub fn OpBuf.create_el(mut b: OpBuf, id: u32, tag: str) {
@@ -353,6 +366,33 @@ pub fn OpBuf.cmd_str(mut b: OpBuf, kind: u8, req_id: u32, payload: str) {
     b.count += 1u32
 }
 
+/// Defines a reusable static HTML template (cloned later via `clone_template`).
+pub fn OpBuf.def_template(mut b: OpBuf, tpl_id: u32, html: str) {
+    b.ops.push_byte(OP_DEF_TEMPLATE)
+    b.push_var(tpl_id)
+    b.push_str_ref(html)
+    b.count += 1u32
+}
+
+/// Clones a previously defined template and registers `slots` in the host's DOM ID table.
+/// Entry 0 should be the cloned root with an empty `path` (`depth = 0`).
+pub fn OpBuf.clone_template(mut b: OpBuf, tpl_id: u32, slots: [TplSlot]) {
+    b.ops.push_byte(OP_CLONE_TEMPLATE)
+    b.push_var(tpl_id)
+    let count = slots.len()
+    b.push_var(count.to_u32())
+    for i in 0..count {
+        let slot = slots[i]
+        b.push_var(slot.did)
+        let depth = if slot.path.len() > 255u64 { 255u64 } else { slot.path.len() }
+        b.ops.push_byte(depth.to_u8())
+        for j in 0..depth {
+            b.push_var(slot.path[j])
+        }
+    }
+    b.count += 1u32
+}
+
 /// Appends a binary command. `CMD_BIN_PREFIX` writes no op: its bytes are joined to the front
 /// of the next `cmd_bytes` payload.
 pub fn OpBuf.cmd_bytes(mut b: OpBuf, kind: u8, req_id: u32, payload: [u8]) {
@@ -429,7 +469,7 @@ pub fn OpBuf.count_opcode(b: OpBuf, want: u8) -> u32 {
         p += 1u64
         if op == want { hits += 1u32 }
         let nvars: u64 = match op {
-            1u8 | 2u8 | 3u8 | 5u8 | 14u8 | 16u8 | 17u8 => 3u64,
+            1u8 | 2u8 | 3u8 | 5u8 | 14u8 | 16u8 | 17u8 | 28u8 => 3u64,
             4u8 | 15u8 => 5u64,
             6u8 => 2u64,
             7u8 => 3u64,
@@ -444,6 +484,7 @@ pub fn OpBuf.count_opcode(b: OpBuf, want: u8) -> u32 {
             23u8 | 24u8 => 2u64,
             25u8 | 26u8 => 0u64,
             27u8 => { p = p + 1u64; 3u64 }
+            29u8 => { p = skip_clone_template(ov, p); 0u64 }
             _ => 0u64,
         }
         for _ in 0..nvars { p = skip_var(ov, p) }
@@ -455,6 +496,27 @@ priv fn skip_var(ov: [u8], start: u64) -> u64 {
     let p: u64 = start
     while p < ov.len() && (ov[p] & 128u8) != 0u8 { p += 1u64 }
     if p < ov.len() { p + 1u64 } else { p }
+}
+
+priv fn skip_clone_template(ov: [u8], start: u64) -> u64 {
+    let p = skip_var(ov, start)
+    let count: u64 = 0u64
+    let shift: u64 = 0u64
+    while p < ov.len() {
+        let byte = ov[p]
+        p += 1u64
+        count = count | ((byte & 127u8).to_u64() << shift)
+        if (byte & 128u8) == 0u8 { break }
+        shift += 7u64
+    }
+    for _ in 0..count {
+        p = skip_var(ov, p)
+        if p >= ov.len() { break }
+        let depth = ov[p].to_u64()
+        p += 1u64
+        for _ in 0..depth { p = skip_var(ov, p) }
+    }
+    p
 }
 
 priv fn put_u32_le(mut out: [u8], at: u64, v: u32) {

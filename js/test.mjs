@@ -393,6 +393,240 @@ if (existsSync("js/blood-dom.min.js")) reportSize("blood-dom.min.js", "js/blood-
   assert(warnings.length === 1 && warnings[0].includes('"cart"') && warnings[0].includes("2 id(s): 7, 8"), `mismatch warning got ${JSON.stringify(warnings)}`);
   console.log("PASS hydration mismatch warning");
 }
+
+// Helper for arbitrary BWOP frames with explicit flags.
+function makeFrame(ops, flags = 0) {
+  const te = new TextEncoder();
+  const out = [], arena = [];
+  for (const [op, ...args] of ops) {
+    out.push(op);
+    for (const a of args) {
+      if (typeof a === "number") out.push(...encodeVarint(a));
+      else if (a && a.u8 !== undefined) out.push(a.u8);
+      else {
+        const raw = typeof a === "string" ? te.encode(a) : a;
+        out.push(...encodeVarint(arena.length), ...encodeVarint(raw.length));
+        arena.push(...raw);
+      }
+    }
+  }
+  const f = new Uint8Array(16 + out.length + arena.length);
+  const dv = new DataView(f.buffer);
+  dv.setUint32(0, 0x504f5742, true);
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, flags, true);
+  dv.setUint32(8, out.length, true);
+  dv.setUint32(12, arena.length, true);
+  f.set(out, 16);
+  f.set(arena, 16 + out.length);
+  return f;
+}
+
+// 2f. String decoding: FLAG_NON_ASCII (2), short-ASCII fallback, BOM preservation
+{
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  const host = createHost(root, () => {}, doc);
+  const origDecode = TextDecoder.prototype.decode;
+  const decodedLens = [];
+  TextDecoder.prototype.decode = function (input, ...rest) {
+    decodedLens.push(input?.byteLength ?? 0);
+    return origDecode.call(this, input, ...rest);
+  };
+  try {
+    // flags=2 (FLAG_NON_ASCII): short ASCII "div", "hello-16-chars!!" skip TextDecoder completely;
+    // BOM-prefixed UTF-8 string and non-ASCII string go through TextDecoder without stripping BOM.
+    const f = makeFrame([
+      [1, 1, "div"],
+      [2, 2, "0123456789abcdef"],
+      [2, 3, "\uFEFFhi"],
+      [2, 4, "café"],
+      [6, 1, 2], [6, 1, 3], [6, 1, 4], [6, 0, 1],
+    ], 2);
+    host.apply(f);
+    assert(host.nodes.get(2).textContent === "0123456789abcdef", "short ASCII 16-byte decode");
+    assert(host.nodes.get(3).textContent === "\uFEFFhi", `BOM stripped: ${JSON.stringify(host.nodes.get(3).textContent)}`);
+    assert(host.nodes.get(4).textContent === "café", "UTF-8 decode");
+    // Only the two non-ASCII strings (5 bytes each: 3+2 and 3+2) should have called TextDecoder.decode.
+    assert(JSON.stringify(decodedLens) === "[5,5]", `expected [5,5] decode calls, got ${JSON.stringify(decodedLens)}`);
+
+    // Also verify BOM preserved when flags=0 (no FLAG_NON_ASCII hint).
+    host.apply(makeFrame([[3, 3, "\uFEFFok"]], 0));
+    assert(host.nodes.get(3).textContent === "\uFEFFok", "BOM preserved with flags=0");
+  } finally {
+    TextDecoder.prototype.decode = origDecode;
+  }
+  console.log("PASS string decoding (FLAG_NON_ASCII, short-ASCII fast path, BOM preserved)");
+}
+
+// 2g. data-bw-hook lifecycle (mounted / updated / destroyed / ctx.push / CMD_PORT)
+{
+  const log = [];
+  const win = {
+    __bw_hooks: {
+      chart: {
+        mounted(el, ctx) { log.push(`mount:${el.getAttribute("data-v")}`); ctx.push("ready", "1"); },
+        updated(el) { log.push(`update:${el.getAttribute("data-v")}:${el.value}:${el.checked}`); },
+        destroyed(el) { log.push(`destroy:${el.getAttribute("id")}`); },
+        onPort(_el, data) { log.push(`port:${data}`); },
+      },
+    },
+  };
+  const doc = makeDoc();
+  doc.defaultView = win;
+  const root = new FakeNode("div");
+  const pushed = [];
+  const host = createHost(root, () => {}, doc, null, (k, r, p) => pushed.push([k, r, p]));
+  // Create element with id, data-v, data-bw-hook -> mounted once (not updated in same frame).
+  host.apply(makeFrame([
+    [1, 1, "div"],
+    [4, 1, "id", "c1"],
+    [4, 1, "data-v", "a"],
+    [4, 1, "data-bw-hook", "chart"],
+    [6, 0, 1],
+  ]));
+  const el = host.nodes.get(1);
+  el.id = "c1";
+  // Multiple attr/prop updates in one frame -> single updated() call; re-setting same hook name doesn't remount.
+  host.apply(makeFrame([
+    [4, 1, "data-bw-hook", "chart"],
+    [4, 1, "data-v", "b"],
+    [15, 1, "value", "v2"],
+    [11, 1, "checked", { u8: 1 }],
+  ]));
+  // Remove -> destroyed() called and removed from activeHooks.
+  host.apply(makeFrame([[8, 1]]));
+  assert(!host.activeHooks.has(el), "hook should be removed on REMOVE");
+  // Mount another and verify detach() destroys it.
+  host.apply(makeFrame([[1, 2, "div"], [4, 2, "id", "c2"], [4, 2, "data-v", "z"], [4, 2, "data-bw-hook", "chart"], [6, 0, 2]]));
+  host.detach();
+  assert(
+    JSON.stringify(log) === '["mount:a","update:b:v2:true","destroy:c1","mount:z","destroy:c2"]',
+    `hook lifecycle got ${JSON.stringify(log)}`,
+  );
+  assert(pushed.length === 2 && pushed[0][0] === 20 && pushed[0][2] === "\nready\n1", `hook push got ${JSON.stringify(pushed)}`);
+  console.log("PASS data-bw-hook lifecycle (mounted/updated/destroyed/push)");
+}
+
+// 2h. on_scroll target-only + KeyEvent isComposing (element + CMD_SUBSCRIBE)
+{
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  const outer = new FakeNode("div"); outer.setAttribute("data-b", "1"); outer.scrollTop = 10; outer.scrollHeight = 100; outer.clientHeight = 50;
+  const inner = new FakeNode("div"); inner.setAttribute("data-b", "2"); inner.scrollTop = 25; inner.scrollHeight = 200; inner.clientHeight = 40;
+  outer.appendChild(inner);
+  root.appendChild(outer);
+  const got = [];
+  const host = createHost(root, (slot, kind, value) => got.push([slot, kind, value]), doc);
+  host.apply(makeFrame([
+    [13, 1], [13, 2],
+    [9, 1, { u8: 17 }, 0], // scroll on outer
+    [9, 1, { u8: 5 }, 1],  // keydown on outer
+    [9, 1, { u8: 8 }, 2],  // keyup on outer
+  ]));
+  root.dispatch("scroll", inner);
+  root.dispatch("scroll", outer);
+  root.dispatch("keydown", outer, { key: "Enter", code: "Enter", isComposing: true });
+  root.dispatch("keyup", outer, { key: "a", code: "KeyA", shiftKey: true, repeat: true, isComposing: false });
+  assert(
+    JSON.stringify(got) === '[[0,17,"10,0,100,50"],[1,5,"Enter\\tEnter\\t0\\t0\\t1"],[2,8,"a\\tKeyA\\t1\\t1\\t0"]]',
+    `scroll/key got ${JSON.stringify(got)}`,
+  );
+
+  // CMD_SUBSCRIBE keydown -> HOST_WINDOW_KEY includes isComposing 5th field.
+  const winHandlers = new Map();
+  const doc2 = makeDoc();
+  doc2.defaultView = {
+    addEventListener(n, fn) { winHandlers.set(n, fn); },
+    removeEventListener(n) { winHandlers.delete(n); },
+  };
+  const root2 = new FakeNode("div");
+  const app = await mountWasm(await WebAssembly.compile(stickyWasm()), root2, { doc: doc2 });
+  app.host.apply(makeFrame([[27, { u8: 22 }, 0, "keydown"]]));
+  winHandlers.get("keydown")({ key: "Process", code: "KeyK", isComposing: true });
+  assert(root2.textContent === "Process\tKeyK\t0\t0\t1", `window key got ${JSON.stringify(root2.textContent)}`);
+  app.close();
+  console.log("PASS on_scroll target-only + KeyEvent isComposing");
+}
+
+// 2i. loadModule retries after a failed WASM fetch
+{
+  const origFetch = globalThis.fetch;
+  const url = "https://blood-web.invalid/retry-test.wasm";
+  let calls = 0;
+  const wasmBytes = stickyWasm();
+  globalThis.fetch = async (u, ...rest) => {
+    if (u === url) {
+      calls++;
+      if (calls === 1) throw new Error("transient network error");
+      return new Response(wasmBytes, { headers: { "content-type": "application/wasm" } });
+    }
+    return origFetch(u, ...rest);
+  };
+  try {
+    let failed = false;
+    try {
+      await mountWasm(url, new FakeNode("div"), { doc: makeDoc() });
+    } catch {
+      failed = true;
+    }
+    assert(failed && calls === 1, "first mountWasm should fail");
+    const app = await mountWasm(url, new FakeNode("div"), { doc: makeDoc() });
+    assert(calls === 2, `expected retry fetch (calls=2), got ${calls}`);
+    app.close();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  console.log("PASS loadModule retry after failed fetch");
+}
+
+// 2j. Readable WASM trap diagnostics via __blood_last_trap_ptr
+{
+  const emptyMod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
+  const origInst = WebAssembly.instantiate;
+  const origErr = console.error;
+  const logged = [];
+  console.error = (...a) => logged.push(String(a[0]));
+  WebAssembly.instantiate = async (m, imports) => {
+    if (m !== emptyMod) return origInst.call(WebAssembly, m, imports);
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const fnBytes = new TextEncoder().encode("app.boom");
+    new Uint8Array(memory.buffer, 128, fnBytes.length).set(fnBytes);
+    const dv = new DataView(memory.buffer, 64, 16);
+    dv.setUint32(0, 4, true); // bounds_check
+    dv.setInt32(4, 42, true);
+    dv.setUint32(8, 128, true);
+    dv.setUint32(12, fnBytes.length, true);
+    let top = 1024;
+    return {
+      exports: {
+        memory,
+        __blood_last_trap_ptr: () => 64,
+        blood_alloc(n) { const p = top; top += (n + 15) & ~15; return p; },
+        blood_free() {},
+        bw_open: () => 1,
+        bw_mount: () => { throw new WebAssembly.RuntimeError("unreachable"); },
+      },
+    };
+  };
+  try {
+    const root = new FakeNode("div");
+    root.setAttribute("data-bw-island", "demo");
+    let caught = null;
+    try {
+      await mountWasm(emptyMod, root, { doc: makeDoc() });
+    } catch (e) {
+      caught = e;
+    }
+    assert(caught && caught.message.includes("[demo:bw_mount]") && caught.message.includes("bounds_check (kind=4)") && caught.message.includes("expr=42") && caught.message.includes("in app.boom"), `trap msg got ${caught?.message}`);
+    assert(caught.cause instanceof WebAssembly.RuntimeError, "trap error should preserve cause");
+    assert(logged.length === 1 && logged[0] === caught.message, "trap should log via console.error");
+  } finally {
+    WebAssembly.instantiate = origInst;
+    console.error = origErr;
+  }
+  console.log("PASS readable WASM trap diagnostics");
+}
 // 3. Todo WASM: input, submit, toggle, keyed delete preserving DOM node identity, filter
 {
   const doc = makeDoc();

@@ -110,6 +110,12 @@ pub fn Cmds.push_state<Msg>(mut c: Cmds<Msg>, url: str) {
     c.push_host_str(CMD_PUSH_STATE, 0u32, url)
 }
 
+/// Prevents the browser's default link navigation and pushes `path` onto history.
+pub fn Cmds.navigate<Msg>(mut c: Cmds<Msg>, path: str) {
+    c.prevent_default()
+    c.push_state(path)
+}
+
 pub fn Cmds.replace_state<Msg>(mut c: Cmds<Msg>, url: str) {
     c.push_host_str(CMD_REPLACE_STATE, 0u32, url)
 }
@@ -215,6 +221,12 @@ pub fn Cmds.unload_style<Msg>(mut c: Cmds<Msg>, id: str) {
 pub fn Cmds.boot_island<Msg>(mut c: Cmds<Msg>, name: str, msg: str) {
     let payload = "$name\n$msg"
     c.push_host_str(CMD_BOOT_ISLAND, 0u32, payload)
+}
+
+/// Sends `data` to the port identified by `target_id`.
+pub fn Cmds.port<Msg>(mut c: Cmds<Msg>, target_id: str, data: str) {
+    let payload = "$target_id\n$data"
+    c.push_host_str(CMD_PORT, 0u32, payload)
 }
 
 priv fn cmd_sel_prefix(selector: str, spare: u64) -> std.bytes.Bytes {
@@ -329,13 +341,14 @@ pub fn PointerEvent.parse(s: str) -> PointerEvent {
     }
 }
 
-/// Key payload: `key\tcode\tmods\trepeat`
+/// Key payload: `key\tcode\tmods\trepeat\tcomposing`
 @derive(Eq, Show)
 pub struct KeyEvent {
     pub key: str
     pub code: str
     pub mods: u32
     pub repeat: bool
+    pub composing: bool
 }
 
 pub fn KeyEvent.parse(s: str) -> KeyEvent {
@@ -346,6 +359,7 @@ pub fn KeyEvent.parse(s: str) -> KeyEvent {
         code: if n > 1u64 { p[1].clone() } else { "" },
         mods: if n > 2u64 { cmd_u32(p[2]) } else { 0u32 },
         repeat: if n > 3u64 { p[3] == "1" } else { false },
+        composing: if n > 4u64 { p[4] == "1" } else { false },
     }
 }
 
@@ -514,6 +528,20 @@ pub fn BroadcastMsg.parse(s: str) -> BroadcastMsg {
     BroadcastMsg { topic: head, data: tail }
 }
 
+/// Port payload: `id\nevent\ndata` (split on the first two newlines; `data` may contain newlines)
+@derive(Eq, Show)
+pub struct PortEvent {
+    pub id: str
+    pub event: str
+    pub data: str
+}
+
+pub fn PortEvent.parse(s: str) -> PortEvent {
+    let (id, rest) = cmd_first_nl(s)
+    let (event, data) = cmd_first_nl(rest)
+    PortEvent { id, event, data }
+}
+
 // ---------------------------------------------------------------------------
 // Typed host events and effect ids
 // ---------------------------------------------------------------------------
@@ -544,6 +572,7 @@ pub enum HostEvent {
     /// `true` when the context was lost, `false` when it was restored.
     GpuContextLost(u32, bool)
     Audio(u32, str)
+    Port(PortEvent)
     /// `kind`, `req_id`, and raw payload of a notification this build does not know.
     Unknown(u32, u32, str)
 }
@@ -570,6 +599,7 @@ pub fn HostEvent.decode(kind: u32, req_id: u32, payload: str) -> HostEvent {
         HOST_WINDOW_SCROLL => HostEvent.WindowScroll(ScrollEvent.parse(payload)),
         HOST_WINDOW_BLUR => HostEvent.WindowBlur,
         HOST_AUDIO_MSG => HostEvent.Audio(req_id, payload.clone()),
+        HOST_PORT => HostEvent.Port(PortEvent.parse(payload)),
         _ => HostEvent.Unknown(kind, req_id, payload.clone()),
     }
 }

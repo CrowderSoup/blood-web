@@ -115,9 +115,11 @@ const routes = {
   "/blank": () => html(page("")),
   "/interact": () => html(page(
     `<div data-bw-island="counter" data-bw-src="/counter.wasm?delay=600" data-bw-on="interact" data-bw-state="7">${counterSsr(7)}</div>${RUNTIME}`)),
+  "/slow-load": () => html(page(
+    `<div data-bw-island="counter" data-bw-src="/counter.wasm?delay=600" data-bw-on="load" data-bw-state="7">${counterSsr(7)}<a id="nav" href="#changelog">changelog</a></div>${RUNTIME}`)),
   // Mirrors Document.render: the inline early-click queue, then a runtime that arrives late.
   "/early": () => html(page(
-    `<div data-bw-island="early" data-bw-src="/fake.wasm?delay=500" data-bw-on="interact"><a id="a" href="#gone" data-b="1">a</a><svg id="b" width="40" height="40" data-b="2"><rect width="40" height="40"/></svg></div><script type="module" src="/early.js"></script><script type="module" src="/blood-dom.js?delay=400"></script>`,
+    `<div data-bw-island="early" data-bw-src="/fake.wasm?delay=500" data-bw-on="interact"><input id="a" type="checkbox" data-b="1"><svg id="b" width="40" height="40" data-b="2"><rect width="40" height="40"/></svg></div><script type="module" src="/early.js"></script><script type="module" src="/blood-dom.js?delay=400"></script>`,
     `<script>window.__bw_q=[];document.addEventListener('click',function(e){if(window.__bw_ready)return;var el=e.target&&e.target.closest&&e.target.closest('[data-bw-island]');if(el)window.__bw_q.push([el,e.target])},true)</script>`)),
   "/early.js": () => new Response(
     `import { islands, ADOPT, bind } from "/harness.js"; window.log = []; islands.early = { resume: () => [[ADOPT, 1], [ADOPT, 2], bind(1, 1, 0), bind(2, 1, 1)], event: (slot, value) => { log.push(slot + ":" + value); } };`,
@@ -349,7 +351,7 @@ const tests = [
     await p.until(`window.__bw_ready === true`, "runtime");
     await p.click("#a", 8);
     await p.click("#b");
-    eq(await p.evaluate(`[location.hash, log.length]`), ["", 0], "default action held while booting");
+    eq(await p.evaluate(`[document.querySelector("#a").checked, log.length]`), [false, 0], "default action held while booting");
     await p.until(`document.querySelector("[data-bw-hydrated]") !== null`, "hydration");
     eq(await p.evaluate(`log`), ["1:0,0", "0:1,0", "1:0,0"], "replay order");
   }],
@@ -543,6 +545,106 @@ const tests = [
     eq(await p.evaluate(`seen.includes("abxy") && !seen.some((s) => s.includes("xx"))`), true, "replayed id 3 applied once");
     eq(liveLog.slice(0, 3), [null, "3", "4"], "Last-Event-ID");
     await p.evaluate("live.close()");
+  }],
+
+  ["slow-loading data-bw-on=load island replays button clicks and lets plain links navigate", "/slow-load", async (p) => {
+    await p.until(`window.__bw_ready === true`, "runtime");
+    await p.click("#inc");
+    await p.click("#nav");
+    eq(await p.evaluate(`[document.querySelector("[data-bw-hydrated]") === null, document.querySelector("span").textContent, location.hash]`), [true, "7", "#changelog"], "while loading");
+    await p.until(`document.querySelector("[data-bw-hydrated]") !== null`, "hydration");
+    eq(await p.evaluate(`document.querySelector("span").textContent`), "8", "replayed click after hydration");
+  }],
+
+  ["OP_DEF_TEMPLATE and OP_CLONE_TEMPLATE clone subtrees, bind paths, and survive CLEAR_ROOT", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { SET_TEXT, APPEND, CLEAR, u8 } = h;
+      const root = document.body.appendChild(h.div());
+      const host = dom.createHost(root, () => {});
+      host.apply(h.frame([
+        [28, 1, '<li class="row"><span>a</span><b><i>x</i></b></li>'],
+        [29, 1, 3, 10, u8(0), 11, u8(1), 0, 12, u8(2), 1, 0],
+        [SET_TEXT, 11, "one"],
+        [SET_TEXT, 12, "1"],
+        [APPEND, 0, 10],
+        [29, 1, 2, 20, u8(0), 21, u8(1), 0],
+        [SET_TEXT, 21, "two"],
+        [APPEND, 0, 20],
+      ]));
+      const first = root.innerHTML;
+      const distinct = host.nodes.get(10) !== host.nodes.get(20);
+      host.apply(h.frame([
+        [CLEAR],
+        [29, 1, 2, 30, u8(0), 31, u8(1), 0],
+        [SET_TEXT, 31, "three"],
+        [APPEND, 0, 30],
+      ]));
+      const afterClear = root.innerHTML;
+      return { first, distinct, afterClear, errors: h.errors };
+    });
+    eq(r, {
+      first: '<li class="row"><span>one</span><b><i>1</i></b></li><li class="row"><span>two</span><b><i>x</i></b></li>',
+      distinct: true,
+      afterClear: '<li class="row"><span>three</span><b><i>x</i></b></li>',
+      errors: [],
+    }, "template cloning");
+  }],
+
+  ["data-bw-hook lifecycle, CMD_PORT (onPort + bw-port CustomEvent), and HOST_PORT push", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, ATTR, APPEND, REMOVE, cmd } = h;
+      const log = [];
+      window.__bw_hooks = {
+        widget: {
+          mounted(el, ctx) {
+            el.addEventListener("bw-port", (e) => log.push("ev:" + e.detail));
+            log.push("mount:" + el.dataset.v);
+            ctx.push("hi", "42");
+          },
+          updated(el) { log.push("update:" + el.dataset.v); },
+          onPort(_el, data) { log.push("port:" + data); },
+          destroyed() { log.push("destroy"); },
+        },
+      };
+      h.islands.x = {
+        mount: () => [
+          [EL, 1, "div"], [ATTR, 1, "id", "w1"], [ATTR, 1, "data-v", "1"], [ATTR, 1, "data-bw-hook", "widget"],
+          [APPEND, 0, 1],
+          cmd(30, 0, "w1\nhello"),
+        ],
+        notify: (kind, payload) => {
+          log.push(`notify:${kind}:${payload.replace(/\n/g, "|")}`);
+          return [[ATTR, 1, "data-v", "2"]];
+        },
+      };
+      const root = document.body.appendChild(h.div());
+      const app = await dom.mountWasm(h.mod, root, { entry: "x" });
+      app.host.apply(h.frame([[REMOVE, 1]]));
+      app.close();
+      return { log, errors: h.errors };
+    });
+    eq(r, {
+      log: ["mount:1", "port:hello", "ev:hello", "notify:20:w1|hi|42", "update:2", "destroy"],
+      errors: [],
+    }, "hook + port");
+  }],
+
+  ["on_scroll fires only for the scrolling element, not an ancestor scroller", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { ADOPT, bind } = h;
+      const root = document.body.appendChild(h.div(
+        '<div id="outer" data-b="1" style="height:60px;overflow:auto"><div id="inner" data-b="2" style="height:40px;overflow:auto"><div style="height:200px"></div></div><div style="height:200px"></div></div>'));
+      const got = [];
+      const host = dom.createHost(root, (slot, kind) => got.push([slot, kind]));
+      host.apply(h.frame([[ADOPT, 1], [ADOPT, 2], bind(1, 17, 0)]));
+      root.querySelector("#inner").scrollTop = 30;
+      await h.frameTick();
+      const afterInner = got.slice();
+      root.querySelector("#outer").scrollTop = 20;
+      await h.frameTick();
+      return { afterInner, afterOuter: got, errors: h.errors };
+    });
+    eq(r, { afterInner: [], afterOuter: [[0, 17]], errors: [] }, "scroll target-only");
   }],
 ];
 

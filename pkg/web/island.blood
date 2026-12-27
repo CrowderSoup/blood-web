@@ -78,6 +78,20 @@ pub fn IslandHost.binding_at<State, Msg: Copy + std.Storable>(h: IslandHost<Stat
     .Some((b.msg, b.kind))
 }
 
+/// Mounts a fresh tree after running `init` to update state and queue startup commands.
+pub fn IslandHost.mount_with<State: std.Storable, Msg: std.Storable>(
+    mut h: IslandHost<State, Msg>,
+    init: fn(mut State, mut Cmds<Msg>) -> (),
+    draw: fn(State, mut View<Msg>) -> (),
+    mut out: [u8],
+) -> u32 {
+    h.cmds.clear()
+    init(mut h.state, mut h.cmds)
+    let v = View.new<Msg>()
+    draw(h.state, mut v)
+    h.mount(move v, mut out)
+}
+
 /// Resumes over server-rendered HTML when `init` may change the state. Adopts the tree as the server
 /// drew it (before `init`), runs `init`, then patches whatever it changed in the same batch.
 pub fn IslandHost.resume_with<State: std.Storable, Msg: std.Storable>(

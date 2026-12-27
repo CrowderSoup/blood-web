@@ -2,13 +2,15 @@
 // Tier 1 declarative ClientOps, Tier 2 lazy zero-import WASM islands, and Live SSE client.
 const MAGIC = 0x504f5742; // "BWOP" LE
 const SVG_NS = "http://www.w3.org/2000/svg";
-const td = new TextDecoder("utf-8");
+const td = new TextDecoder("utf-8", { ignoreBOM: true });
 const te = new TextEncoder();
 const liveIslands = new Set();
 const instanceCache = new Map();
+const hookModuleCache = new Map();
 const docBooters = new WeakMap();
 const docSticky = new WeakMap();
 const lanes = new WeakMap();
+let earlyClickOff = null;
 
 // Host notification kinds (OP_CMD replies / subscriptions -> bw_notify).
 const HOST_RAF = 1;
@@ -30,6 +32,49 @@ const HOST_GPU_CONTEXT_LOST = 16;
 const HOST_WINDOW_SCROLL = 17;
 const HOST_WINDOW_BLUR = 18;
 const HOST_AUDIO_MSG = 19;
+const HOST_PORT = 20;
+
+const TRAP_NAMES = [
+  "", "integer_overflow", "division_by_zero", "shift_out_of_bounds", "bounds_check",
+  "requires_violation", "ensures_violation", "arena_out_of_memory", "step_budget_exceeded",
+  "assertion_failed", "utf8_boundary", "heap_budget_exceeded", "callback_off_thread",
+  "host_memory_limit", "host_depth_limit", "buffer_copy_budget_exceeded", "host_step_limit",
+  "empty_read", "use_after_free", "double_free", "change_under_view", "deadlock",
+];
+
+function callWasm(ex, label, fn) {
+  try {
+    return fn();
+  } catch (err) {
+    if (typeof ex?.__blood_last_trap_ptr === "function" && ex.memory) {
+      const ptr = ex.__blood_last_trap_ptr() >>> 0;
+      const buf = ex.memory.buffer;
+      if (ptr && ptr + 16 <= buf.byteLength) {
+        const dv = new DataView(buf, ptr, 16);
+        const kind = dv.getUint32(0, true);
+        const exprId = dv.getInt32(4, true);
+        const fnWord = dv.getUint32(8, true);
+        const fnLen = dv.getUint32(12, true);
+        if (kind || exprId || fnWord || fnLen) {
+          const name = kind === 255 ? "unhandled_fail" : (TRAP_NAMES[kind] || `unknown_${kind}`);
+          const fnName = fnLen > 0 && fnWord + fnLen <= buf.byteLength
+            ? td.decode(new Uint8Array(buf, fnWord, fnLen))
+            : "";
+          const where = fnName ? ` in ${fnName}` : fnWord ? ` (fn #${fnWord})` : "";
+          const msg = `blood-dom: WASM trap [${label}] ${name} (kind=${kind}) expr=${exprId}${where}`;
+          console.error(msg, err);
+          throw new Error(msg, { cause: err });
+        }
+      }
+    }
+    throw err;
+  }
+}
+
+function isPlainLink(el, target) {
+  const a = target?.closest?.("a[href]");
+  return !!(a && (a === el || el.contains?.(a)));
+}
 
 const EVENTS = {
   1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur",
@@ -67,7 +112,7 @@ function eventPayload(kind, ev, el) {
     return t && typeof t.value === "string" ? t.value : "";
   }
   if (kind === 5 || kind === 8) {
-    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}`;
+    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${ev?.isComposing ? 1 : 0}`;
   }
   if (kind === 3 && t && typeof FormData !== "undefined" && t.tagName === "FORM") {
     try { return new URLSearchParams(new FormData(t)).toString(); } catch { return ""; }
@@ -91,12 +136,70 @@ function eventPayload(kind, ev, el) {
   return "";
 }
 
-export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
+export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNotify) {
   const nodes = new Map([[0, root]]);
   const listeners = new Map(); // nodeId -> Map(kind, slot)
   const attached = new Map(); // kind -> root listener
+  const templates = new Map(); // tplId -> prototype Node
+  const activeHooks = new Map(); // el -> { name, hook, ctx, mounted, dead }
   let adoptMap = null;
   let adoptFallback = false;
+
+  function destroyHook(el) {
+    const rec = activeHooks.get(el);
+    if (!rec) return;
+    rec.dead = true;
+    activeHooks.delete(el);
+    if (rec.mounted) rec.hook?.destroyed?.(el, rec.ctx);
+  }
+
+  function destroyAllHooks() {
+    if (activeHooks.size === 0) return;
+    for (const el of [...activeHooks.keys()]) destroyHook(el);
+  }
+
+  function mountHook(el) {
+    const name = el.getAttribute?.("data-bw-hook");
+    const prev = activeHooks.get(el);
+    if (!name) { if (prev) destroyHook(el); return false; }
+    if (prev && prev.name === name && !prev.dead) return false;
+    if (prev) destroyHook(el);
+    const ctx = {
+      push(event, data = "") {
+        onNotify?.(HOST_PORT, 0, `${el.id || ""}\n${event}\n${data}`);
+      },
+    };
+    const rec = { name, hook: null, ctx, mounted: false, dead: false };
+    activeHooks.set(el, rec);
+    const win = doc?.defaultView || (typeof window !== "undefined" ? window : undefined);
+    const sync = win?.__bw_hooks?.[name];
+    if (sync) {
+      rec.hook = sync;
+      rec.mounted = true;
+      sync.mounted?.(el, ctx);
+      return true;
+    }
+    const src = el.getAttribute?.("data-bw-hook-src");
+    if (!src) { activeHooks.delete(el); return false; }
+    let p = hookModuleCache.get(src);
+    if (!p) {
+      p = import(src);
+      p.catch(() => { if (hookModuleCache.get(src) === p) hookModuleCache.delete(src); });
+      hookModuleCache.set(src, p);
+    }
+    p.then((mod) => {
+      if (rec.dead || activeHooks.get(el) !== rec) return;
+      const h = mod?.default || mod?.[name] || mod;
+      if (!h) { activeHooks.delete(el); return; }
+      rec.hook = h;
+      rec.mounted = true;
+      h.mounted?.(el, ctx);
+    }).catch((err) => {
+      if (activeHooks.get(el) === rec) activeHooks.delete(el);
+      console.error(`blood-dom: failed to load hook "${name}" from ${src}`, err);
+    });
+    return true;
+  }
 
   function adoptEl(id) {
     if (!adoptMap) {
@@ -167,6 +270,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
   }
 
   function dropSubtree(n) {
+    destroyHook(n);
     if (n.__bid !== undefined) {
       nodes.delete(n.__bid);
       listeners.delete(n.__bid);
@@ -185,8 +289,8 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     if (attached.has(kind)) return;
     const name = EVENTS[kind];
     if (!name) return;
-    // Browsers send enter/leave to every entered or left element separately, so ancestors get their own event.
-    const targetOnly = kind === 13 || kind === 14;
+    // Browsers send enter/leave/scroll to each element separately, so ancestors must not receive a child's event.
+    const targetOnly = kind === 13 || kind === 14 || kind === 17;
     const onRoot = (ev) => {
       let cur = ev.target;
       while (cur && cur !== root.parentNode) {
@@ -205,6 +309,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
   }
 
   function detach() {
+    destroyAllHooks();
     for (const [kind, onRoot] of attached) root.removeEventListener?.(EVENTS[kind], onRoot, CAPTURE_EVENTS.has(kind));
     attached.clear();
   }
@@ -223,13 +328,23 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     if (opsEnd + strLen > bytes.byteLength) throw new Error("blood-dom: truncated frame");
     const strBytes = bytes.subarray(opsEnd, opsEnd + strLen);
     let asciiAll = null;
-    if ((flags & 1) === 0 && strLen > 0) {
+    if ((flags & 3) === 0 && strLen > 0) {
       const all = td.decode(strBytes);
       if (all.length === strLen) asciiAll = all;
     }
     const str = (off, len) => {
       if (len === 0) return "";
       if (asciiAll !== null) return asciiAll.slice(off, off + len);
+      if (len <= 16) {
+        let s = "";
+        let ascii = true;
+        for (let i = 0; i < len; i++) {
+          const b = strBytes[off + i];
+          if (b >= 0x80) { ascii = false; break; }
+          s += String.fromCharCode(b);
+        }
+        if (ascii) return s;
+      }
       return td.decode(strBytes.subarray(off, off + len));
     };
 
@@ -243,6 +358,9 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
     adoptMap = null;
     const cmds = [];
     const missing = [];
+    const hookPending = new Set();
+    const hookDirty = new Set();
+    const markDirty = (el) => { if (activeHooks.get(el)?.mounted) hookDirty.add(el); };
     let count = 0;
     while (p < opsEnd) {
       const op = bytes[p++];
@@ -262,11 +380,19 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
         }
         case 4: { // SET_ATTR
           const n = nodes.get(u()), k = str(u(), u()), v = str(u(), u());
-          if (n) n.setAttribute(k, v); break;
+          if (n) {
+            n.setAttribute(k, v);
+            if (k === "data-bw-hook") hookPending.add(n); else markDirty(n);
+          }
+          break;
         }
         case 5: { // REMOVE_ATTR
           const n = nodes.get(u()), k = str(u(), u());
-          if (n) n.removeAttribute(k); break;
+          if (n) {
+            n.removeAttribute(k);
+            if (k === "data-bw-hook") hookPending.add(n); else markDirty(n);
+          }
+          break;
         }
         case 6: { // APPEND
           const par = nodes.get(u()), ch = nodes.get(u());
@@ -299,16 +425,22 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
         }
         case 11: { // SET_PROP_BOOL
           const n = nodes.get(u()), k = str(u(), u()), v = bytes[p++] !== 0;
-          if (n && n[k] !== v) n[k] = v; break;
+          if (n) { if (n[k] !== v) n[k] = v; markDirty(n); }
+          break;
         }
         case 12: { // CLEAR_ROOT
+          destroyAllHooks();
+          hookPending.clear(); hookDirty.clear();
           root.textContent = "";
           nodes.clear(); nodes.set(0, root); listeners.clear(); adoptMap = null; break;
         }
         case 13: { // ADOPT
           const id = u();
           const el = adoptEl(id);
-          if (el) { el.__bid = id; nodes.set(id, el); } else missing.push(id);
+          if (el) {
+            el.__bid = id; nodes.set(id, el);
+            if (el.getAttribute?.("data-bw-hook")) hookPending.add(el);
+          } else missing.push(id);
           break;
         }
         case 14: { // CREATE_SVG
@@ -317,7 +449,8 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
         }
         case 15: { // SET_PROP_STR
           const n = nodes.get(u()), k = str(u(), u()), v = str(u(), u());
-          if (n && n[k] !== v) n[k] = v; break;
+          if (n) { if (n[k] !== v) n[k] = v; markDirty(n); }
+          break;
         }
         case 16: { // SET_HTML_TRUSTED
           const n = nodes.get(u()), html = str(u(), u());
@@ -381,6 +514,34 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
           cmds.push([cmdKind, reqId, strBytes.subarray(off, off + len)]);
           break;
         }
+        case 28: { // DEF_TEMPLATE
+          const id = u(), html = str(u(), u());
+          const t = doc.createElement("template");
+          t.innerHTML = html;
+          templates.set(id, t.content ? t.content.firstChild : t.firstChild);
+          break;
+        }
+        case 29: { // CLONE_TEMPLATE
+          const id = u(), n = u();
+          const proto = templates.get(id);
+          const clone = proto ? proto.cloneNode(true) : null;
+          for (let i = 0; i < n; i++) {
+            const did = u(), depth = bytes[p++];
+            let cur = clone;
+            for (let d = 0; d < depth; d++) {
+              const idx = u();
+              cur = cur ? (cur.childNodes || cur.children)?.[idx] : null;
+            }
+            if (cur) { cur.__bid = did; nodes.set(did, cur); }
+          }
+          if (clone) {
+            if (clone.getAttribute?.("data-bw-hook")) hookPending.add(clone);
+            if (typeof clone.querySelectorAll === "function") {
+              for (const h of clone.querySelectorAll("[data-bw-hook]")) hookPending.add(h);
+            }
+          }
+          break;
+        }
         default:
           throw new Error(`blood-dom: unknown op ${op}`);
       }
@@ -389,13 +550,21 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
       const ids = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ", …" : "");
       console.warn(`blood-dom: island "${root.getAttribute?.("data-bw-island") || ""}" found no server-rendered node for ${missing.length} id(s): ${ids}. Updates to them will be lost.`);
     }
+    for (const el of hookPending) {
+      if (el.__bid !== undefined && nodes.get(el.__bid) !== el) continue;
+      if (mountHook(el)) hookDirty.delete(el);
+    }
+    for (const el of hookDirty) {
+      const rec = activeHooks.get(el);
+      if (rec?.mounted && !rec.dead) rec.hook?.updated?.(el, rec.ctx);
+    }
     if (onCmd) {
       for (let i = 0; i < cmds.length; i++) onCmd(cmds[i][0], cmds[i][1], cmds[i][2]);
     }
     return count;
   }
 
-  return { apply, nodes, slotOf, detach };
+  return { apply, nodes, slotOf, detach, activeHooks };
 }
 
 // Runs one WASM call plus its patch at a time per instance. A patch reads its frame straight from WASM memory,
@@ -432,13 +601,17 @@ async function loadModule(srcOrBytes) {
     return srcOrBytes instanceof WebAssembly.Module ? srcOrBytes : WebAssembly.compile(srcOrBytes);
   }
   if (!moduleCache.has(srcOrBytes)) {
-    moduleCache.set(srcOrBytes, (async () => {
+    const p = (async () => {
       const res = await fetch(srcOrBytes);
       if (WebAssembly.compileStreaming) {
         try { return await WebAssembly.compileStreaming(res.clone()); } catch {}
       }
       return WebAssembly.compile(await res.arrayBuffer());
-    })());
+    })();
+    p.catch(() => {
+      if (moduleCache.get(srcOrBytes) === p) moduleCache.delete(srcOrBytes);
+    });
+    moduleCache.set(srcOrBytes, p);
   }
   return moduleCache.get(srcOrBytes);
 }
@@ -525,11 +698,14 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     new Uint8Array(ex.memory.buffer, inPtr + entryBytes.byteLength, stateBytes.byteLength).set(stateBytes);
   }
 
+  const islandLabel = root.getAttribute?.("data-bw-island") || String(entry || "island");
   let handle;
   if (typeof ex.bw_open_entry === "function") {
-    handle = ex.bw_open_entry(inPtr, entryBytes.byteLength, inPtr + entryBytes.byteLength, stateBytes.byteLength);
+    handle = callWasm(ex, `${islandLabel}:bw_open_entry`, () =>
+      ex.bw_open_entry(inPtr, entryBytes.byteLength, inPtr + entryBytes.byteLength, stateBytes.byteLength));
   } else {
-    handle = ex.bw_open(inPtr + entryBytes.byteLength, stateBytes.byteLength);
+    handle = callWasm(ex, `${islandLabel}:bw_open`, () =>
+      ex.bw_open(inPtr + entryBytes.byteLength, stateBytes.byteLength));
   }
 
   let closed = false;
@@ -548,13 +724,15 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const clrT = (id) => { if (win && typeof win.clearTimeout === "function") win.clearTimeout(id); else clearTimeout(id); };
   const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
 
-  function callOut(fn) {
-    let need = fn(outPtr, outCap) >>> 0;
+  function callOut(fn, opName) {
+    let need = callWasm(ex, `${islandLabel}:${opName}`, () => fn(outPtr, outCap)) >>> 0;
     if (need > outCap) {
       ex.blood_free(outPtr, outCap);
       outCap = Math.max(need, outCap * 2);
       outPtr = ex.blood_alloc(outCap, 16) >>> 0;
-      need = (ex.bw_flush ? ex.bw_flush(handle, outPtr, outCap) : fn(outPtr, outCap)) >>> 0;
+      need = (ex.bw_flush
+        ? callWasm(ex, `${islandLabel}:bw_flush`, () => ex.bw_flush(handle, outPtr, outCap))
+        : callWasm(ex, `${islandLabel}:${opName}`, () => fn(outPtr, outCap))) >>> 0;
     }
     return new Uint8Array(ex.memory.buffer, outPtr, need);
   }
@@ -609,9 +787,9 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 
   // Only call on the lane: `frame` is a live view of WASM memory.
   // `lastOps`/`lastBytes` describe the call the page made, not follow-ups its patch queued.
-  function exchange(queued, payload, call, ev) {
+  function exchange(queued, payload, call, ev, opName) {
     const pLen = writeIn(payload);
-    const frame = callOut((p, c) => call(pLen, p, c));
+    const frame = callOut((p, c) => call(pLen, p, c), opName);
     if (!queued) lastBytes = frame.byteLength;
     const ops = frame.byteLength > 0 ? host.apply(frame, ev) : 0;
     if (!queued && frame.byteLength > 0) lastOps = ops;
@@ -621,7 +799,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     if (closed || typeof ex.bw_notify !== "function") return;
     run((queued) => {
       if (closed) return;
-      exchange(queued, payload ?? "", (pLen, p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c));
+      exchange(queued, payload ?? "", (pLen, p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c), undefined, "bw_notify");
     });
   }
 
@@ -894,7 +1072,7 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         } else if (type === "keydown" || type === "keyup") {
           addWinListener(type, (ev) => {
             if (closed) return;
-            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}`);
+            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}\t${ev?.isComposing ? 1 : 0}`);
           }, type === "keyup" ? { capture: true } : undefined);
         } else if (type === "blur") {
           addWinListener("blur", () => {
@@ -1029,6 +1207,21 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         if (ctl) { fetches.delete(reqId); try { ctl.abort(); } catch {} }
         return;
       }
+      case 30: { // CMD_PORT
+        const s = td.decode(payload);
+        const i = s.indexOf("\n");
+        const targetId = i < 0 ? s : s.slice(0, i);
+        const data = i < 0 ? "" : s.slice(i + 1);
+        const el = d?.getElementById?.(targetId) || resolveEl(targetId);
+        if (el) {
+          const rec = host.activeHooks.get(el);
+          if (rec?.mounted && !rec.dead) rec.hook?.onPort?.(el, data, rec.ctx);
+          if (typeof CustomEvent === "function") {
+            el.dispatchEvent?.(new CustomEvent("bw-port", { detail: data }));
+          }
+        }
+        return;
+      }
       default:
         return;
     }
@@ -1040,16 +1233,16 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
     run((queued) => {
       // A queued event's slot may since belong to another binding, so look it up again.
       const slot = closed ? undefined : host.slotOf(el, kind);
-      if (slot !== undefined) exchange(queued, payload, (pLen, p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c), ev);
+      if (slot !== undefined) exchange(queued, payload, (pLen, p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c), ev, "bw_event");
     });
-  }, d, onCmd);
+  }, d, onCmd, notify);
 
   const live = { notify };
   liveIslands.add(live);
 
   const sticky = docSticky.get(d || globalThis);
   const priorSticky = sticky && sticky.size > 0 ? [...sticky.values()] : null;
-  run((queued) => exchange(queued, "", (_pLen, p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c))));
+  run((queued) => exchange(queued, "", (_pLen, p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c)), undefined, resume ? "bw_resume" : "bw_mount"));
   if (priorSticky && !closed) {
     for (const msg of priorSticky) {
       try { notify(HOST_CUSTOM, 0, msg); } catch {}
@@ -1275,11 +1468,12 @@ export function initIslands(doc = document, win = window) {
     return island.booted;
   };
 
-  // Queues every click on `el` until it has booted.
+  // Queues every non-link click on `el` until it has booted.
   const holdClicks = (el) => {
     const island = track(el);
     if (island.onClick) return;
     island.onClick = (ev) => {
+      if (isPlainLink(el, ev.target)) return;
       ev.preventDefault();
       ev.stopPropagation();
       island.clicks.push([ev.target, ev]);
@@ -1289,7 +1483,10 @@ export function initIslands(doc = document, win = window) {
   };
 
   const replayClicks = (el, island) => {
-    if (island.onClick) el.removeEventListener("click", island.onClick, true);
+    if (island.onClick) {
+      el.removeEventListener("click", island.onClick, true);
+      island.onClick = null;
+    }
     if (island.ctl.signal.aborted) return;
     for (const [target, ev] of island.clicks.splice(0)) {
       target.dispatchEvent(new win.MouseEvent("click", ev || { bubbles: true, cancelable: true, composed: true }));
@@ -1302,7 +1499,10 @@ export function initIslands(doc = document, win = window) {
     const on = el.getAttribute("data-bw-on") || "visible";
     if (on === "manual") {
       // Deferred until the host requests boot via CMD_BOOT_ISLAND.
-    } else if (on === "load") {
+      return;
+    }
+    if (!el.hasAttribute("data-bw-hydrated")) holdClicks(el);
+    if (on === "load") {
       boot(el);
     } else if (on === "idle") {
       if (win.requestIdleCallback) {
@@ -1321,7 +1521,6 @@ export function initIslands(doc = document, win = window) {
     } else if (on === "interact") {
       const prefetch = () => { const s = el.getAttribute("data-bw-src"); if (s) loadModule(s).catch(() => {}); };
       el.addEventListener("pointerenter", prefetch, { once: true, signal });
-      holdClicks(el);
     } else {
       boot(el);
     }
@@ -1355,6 +1554,10 @@ export function initIslands(doc = document, win = window) {
   }
 
   // Replay any clicks captured before blood-dom.js finished loading, ahead of clicks made while the island boots.
+  if (earlyClickOff && typeof document !== "undefined" && doc === document) {
+    earlyClickOff();
+    earlyClickOff = null;
+  }
   win.__bw_ready = true;
   const q = win.__bw_q || [];
   win.__bw_q = [];
@@ -1410,6 +1613,19 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
       }
     }
   } catch {}
+  if (document.readyState === "loading" && !window.__bw_ready && !window.__bw_q) {
+    window.__bw_q = [];
+    const onEarly = (ev) => {
+      if (window.__bw_ready) return;
+      const el = ev.target?.closest?.('[data-bw-island]:not([data-bw-on="manual"]):not([data-bw-hydrated])');
+      if (!el || isPlainLink(el, ev.target)) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      window.__bw_q.push([el, ev.target]);
+    };
+    document.addEventListener("click", onEarly, true);
+    earlyClickOff = () => document.removeEventListener("click", onEarly, true);
+  }
   fillHoles(document, window);
   const start = () => { initClientOps(document, window); initIslands(document, window); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });

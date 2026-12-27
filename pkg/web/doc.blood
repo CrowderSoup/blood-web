@@ -367,7 +367,7 @@ priv fn render_head(h: Head, tier: Tier, has_holes: bool, mut out: std.bytes.Byt
         // JSAction-style early-click queue so clicks on lazy islands before blood-dom.js loads are replayed.
         out.push_str("<script")
         doc_push_nonce(mut out, h.nonce)
-        out.push_str(">window.__bw_q=[];document.addEventListener('click',function(e){if(window.__bw_ready)return;var el=e.target&&e.target.closest&&e.target.closest('[data-bw-island]');if(el)window.__bw_q.push([el,e.target])},true)</script>\n")
+        out.push_str(">window.__bw_q=[];document.addEventListener('click',function(e){if(window.__bw_ready)return;var el=e.target&&e.target.closest&&e.target.closest('[data-bw-island]');if(el){if(e.target.closest('a[href]'))return;e.preventDefault();window.__bw_q.push([el,e.target])}},true)</script>\n")
     }
 }
 

@@ -42,6 +42,10 @@ pub enum Cell<T, E> {
     Failed(E)
 }
 
+pub fn Cell.is_pending<T, E>(c: Cell<T, E>) -> bool { c is .Pending }
+pub fn Cell.is_ready<T, E>(c: Cell<T, E>) -> bool { c is .Ready(_) }
+pub fn Cell.is_failed<T, E>(c: Cell<T, E>) -> bool { c is .Failed(_) }
+
 /// Event payload delivered alongside a `Msg` (e.g. input `.value`, key name, or form body).
 @derive(Eq, Show)
 pub struct Event {
@@ -187,6 +191,8 @@ pub struct Node {
     pub key: str = ""
     /// Optional revision stamp (non-zero skips diffing the subtree when unchanged).
     pub rev: u64 = 0u64
+    /// When true, `Reconciler` diffs this element's own attrs/props/bindings but skips its children.
+    pub ignore_children: bool = false
 }
 
 /// HTML rendering policy: `Static` omits all hydration markers (0 KB pages);
@@ -303,6 +309,34 @@ pub fn View.rev<Msg>(mut v: View<Msg>, r: u64) {
     }
 }
 
+/// Marks the currently open element as an opaque JS-widget host (`data-b-ignore=""`).
+/// Its own attributes, properties, and event bindings continue to be diffed, while its
+/// children are left untouched during reconciliation and unadopted during `resume_ops`.
+pub fn View.ignore_children<Msg>(mut v: View<Msg>) {
+    let id = v.current_parent()
+    if id == ROOT_ID { return }
+    let idx = (id - 1u32).to_u64()
+    if idx < v.nodes.len() && v.nodes[idx].id == id {
+        v.nodes[idx].ignore_children = true
+    }
+    v.attr("data-b-ignore", "")
+}
+
+/// Attaches a named client-side JS lifecycle hook (`data-bw-hook`) to the currently open element.
+pub fn View.hook<Msg>(mut v: View<Msg>, name: str) {
+    v.attr("data-bw-hook", name)
+}
+
+/// Attaches a named client-side JS lifecycle hook (`data-bw-hook`) and its ES module URL
+/// (`data-bw-hook-src`), sanitized through `SafeUrl.parse`. Unsafe URLs are omitted.
+pub fn View.hook_src<Msg>(mut v: View<Msg>, name: str, src: str) {
+    v.attr("data-bw-hook", name)
+    match SafeUrl.parse(src) {
+        .Some(u) => v.attr("data-bw-hook-src", u.as_str().to_owned()),
+        .None => (),
+    }
+}
+
 /// Shared by `attr` and `prop_str`: refuses `on*`, `srcdoc`, raw-HTML sinks and unsafe URLs.
 /// Trusted markup goes through `View.raw_html` with a `SafeHtml`.
 priv fn view_is_safe_field(name: str, val: str) -> bool {
@@ -409,6 +443,7 @@ pub fn View.scope<Msg, Child>(
             value: n.value.clone(),
             key: n.key.clone(),
             rev: n.rev,
+            ignore_children: n.ignore_children,
         })
     }
     for i in 0..sub.attrs.len() {
@@ -518,6 +553,22 @@ pub fn View.cell<Msg: std.Storable, T, E>(
 ) {
     match c {
         .Pending => v.hole(hole_id, on_pending),
+        .Ready(val) => on_ready(val, mut v),
+        .Failed(err) => on_failed(err, mut v),
+    }
+}
+
+/// Renders a `Cell<T, E>` inline without setting `has_holes` or emitting a `data-bw-hole` wrapper
+/// (for SPAs and client-side islands that do not use out-of-order streaming SSR).
+pub fn View.cell_inline<Msg: std.Storable, T, E>(
+    mut v: View<Msg>,
+    c: Cell<T, E>,
+    on_pending: (mut View<Msg>) -> (),
+    on_ready: (T, mut View<Msg>) -> (),
+    on_failed: (E, mut View<Msg>) -> (),
+) {
+    match c {
+        .Pending => on_pending(mut v),
         .Ready(val) => on_ready(val, mut v),
         .Failed(err) => on_failed(err, mut v),
     }

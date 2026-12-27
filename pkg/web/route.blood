@@ -258,3 +258,44 @@ pub fn check_csrf(origin: str, sec_fetch_site: str, allowed_origin: str) -> bool
     }
     !orig.is_empty() && !allow.is_empty() && orig == allow
 }
+
+/// Result of classifying a link click for client-side routing (Elm `Browser.application` model).
+@derive(Eq, Show)
+pub enum UrlRequest {
+    /// Same-origin path (including optional `?query` and `#hash`) suitable for `cmds.navigate`.
+    Internal(str)
+    /// Different origin or explicit external URL; let the browser navigate normally.
+    External(str)
+    /// Modified/non-left click, fragment-only `#...`, or non-HTTP scheme (`mailto:`, `tel:`, `javascript:`).
+    Ignore
+}
+
+/// Classifies a click on an `<a href>` against `origin` (e.g. `"https://example.com"`).
+pub fn classify_link_click(href: str, click: ClickEvent, origin: str) -> UrlRequest {
+    if !click.is_plain_left() || href.is_empty() || href.starts_with("#") {
+        return .Ignore
+    }
+    if href.starts_with("//") { return .External(href.clone()) }
+    if href.starts_with("/") { return .Internal(href.clone()) }
+    if href.starts_with("http://") || href.starts_with("https://") {
+        let olen = origin.len()
+        if !origin.is_empty() && href.starts_with(origin) {
+            if href.len() == olen { return .Internal("/") }
+            let next = href.byte(olen)
+            if next == '/' {
+                return .Internal(href[olen..href.len()].clone())
+            }
+            if next == '?' || next == '#' {
+                let rest = href[olen..href.len()]
+                return .Internal("/$rest")
+            }
+        }
+        return .External(href.clone())
+    }
+    for i in 0..href.len() {
+        let b = href.byte(i)
+        if b == ':' { return .Ignore }
+        if b == '/' || b == '?' || b == '#' { break }
+    }
+    .Internal(href.clone())
+}
