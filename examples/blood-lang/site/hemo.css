@@ -1,12 +1,12 @@
-@font-face{font-family:"HemoFredoka";src:url("/fonts/hemo/fredoka-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoFredoka";src:url("/fonts/hemo/fredoka-600.woff2") format("woff2");font-weight:600;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoFredoka";src:url("/fonts/hemo/fredoka-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoMPlus";src:url("/fonts/hemo/mplus-rounded-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoMPlus";src:url("/fonts/hemo/mplus-rounded-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoMPlus";src:url("/fonts/hemo/mplus-rounded-800.woff2") format("woff2");font-weight:800;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoMono";src:url("/fonts/hemo/jbmono-400.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoMono";src:url("/fonts/hemo/jbmono-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap;}
-@font-face{font-family:"HemoMono";src:url("/fonts/hemo/jbmono-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoFredoka";src:url("../fonts/hemo/fredoka-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoFredoka";src:url("../fonts/hemo/fredoka-600.woff2") format("woff2");font-weight:600;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoFredoka";src:url("../fonts/hemo/fredoka-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoMPlus";src:url("../fonts/hemo/mplus-rounded-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoMPlus";src:url("../fonts/hemo/mplus-rounded-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoMPlus";src:url("../fonts/hemo/mplus-rounded-800.woff2") format("woff2");font-weight:800;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoMono";src:url("../fonts/hemo/jbmono-400.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoMono";src:url("../fonts/hemo/jbmono-500.woff2") format("woff2");font-weight:500;font-style:normal;font-display:swap;}
+@font-face{font-family:"HemoMono";src:url("../fonts/hemo/jbmono-700.woff2") format("woff2");font-weight:700;font-style:normal;font-display:swap;}
 /* ═════════ MIDNIGHT COTTON-CANDY KAWAII MODE · Hemo-chan the Blood God ═════════ */
 html[data-hemo-mode="1"] {
   --hm-display: "HemoFredoka", "HemoMPlus", ui-rounded, "SF Pro Rounded", "Hiragino Maru Gothic ProN", sans-serif;

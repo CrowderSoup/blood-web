@@ -50,9 +50,9 @@ pub fn HemoKawaii.prefetch<M>(mut k: HemoKawaii, mut cmds: web.Cmds<M>) {
     cmds.load_style(HK_STYLE_ID, k.css_href)
     let a = web.AudioBuf.new()
     for i in 0..7u64 {
-        a.load_url(HK_SAMPLE_TAP_BASE + i.to_u32(), "/audio/hemo/tap-0${i + 1u64}.mp3")
+        a.load_url(HK_SAMPLE_TAP_BASE + i.to_u32(), "./audio/hemo/tap-0${i + 1u64}.mp3")
     }
-    a.load_url(HK_SAMPLE_NEATO, "/audio/blood-is-neato.mp3")
+    a.load_url(HK_SAMPLE_NEATO, "./audio/blood-is-neato.mp3")
     let ab = a.to_vec()
     cmds.audio_bytes(ab.view_of())
 }
@@ -354,7 +354,7 @@ pub fn HemoKawaii.draw_lockup<M: Copy + std.Storable>(
             v.span { v =>
                 if k.boing_idx == 0i32 { v.class("hm-kana-slot hm-boing") } else { v.class("hm-kana-slot") }
                 v.on_click(on_letter(0u32))
-                v.img("/stickers/hemo/kana.webp", "", { v =>
+                v.img("./stickers/hemo/kana.webp", "", { v =>
                     v.class("hm-kana-img")
                     v.attr("draggable", "false")
                     v.attr("decoding", "sync")
@@ -368,7 +368,7 @@ pub fn HemoKawaii.draw_lockup<M: Copy + std.Storable>(
                         if k.boing_idx == spec.idx.to_i32() { v.class("hm-ch hm-boing") } else { v.class("hm-ch") }
                         v.style_attr("--del:${spec.del};--bob:${spec.bob};--rot:${spec.rot};--ty:${spec.ty};--ml:${spec.ml};--zi:${spec.zi};--wob:${spec.wob}")
                         v.on_click(on_letter(spec.idx))
-                        v.img("/stickers/hemo/${spec.id}.webp", "", { v =>
+                        v.img("./stickers/hemo/${spec.id}.webp", "", { v =>
                             v.class("hm-ch-img")
                             v.attr("draggable", "false")
                             v.attr("decoding", "sync")
