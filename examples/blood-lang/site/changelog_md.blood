@@ -66,7 +66,7 @@ priv fn cl_md_render_lines(mut out: std.bytes.Bytes, lines: Vec<str>, from: u64)
             while i < n && lines[i].trim().starts_with(">") {
                 let q = lines[i].trim()
                 if q.len() > 1u64 { qlines.push(std.text.trim_start(q[1u64..q.len()]).clone()) }
-                else { qlines.push("".clone()) }
+                else { qlines.push("") }
                 i += 1u64
             }
             let kind = if qlines.len() > 0u64 { cl_md_alert_kind(qlines[0]) } else { "" }

@@ -175,7 +175,7 @@ priv fn cl_trim_blank_lines(text: str) -> str {
         if j < n && text.byte(j) == '\n' { i = j + 1u64; continue }
         break
     }
-    if i >= n { return "".clone() }
+    if i >= n { return "" }
     std.text.trim_end(text[i..n]).clone()
 }
 
@@ -193,7 +193,7 @@ priv fn cl_split_h1(text: str) -> (str, str) {
     let title = text[ws..r].trim().clone()
     if title.is_empty() { return ("", text.clone()) }
     let after = if r < n { r + 1u64 } else { r }
-    if after >= n { return (title, "".clone()) }
+    if after >= n { return (title, "") }
     (title, cl_trim_blank_lines(text[after..n]))
 }
 

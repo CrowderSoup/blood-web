@@ -436,15 +436,15 @@ priv fn borrow_compare(s: BorrowState, mut v: web.View<BorrowMsg>) {
                     v.class("home-source"); borrow_row_code("<span class=\"tk-k\">let</span> name <span class=\"tk-p\">=</span> <span class=\"tk-s\">\"orbit\"</span>", mut v); v.span { v =>
                         v.class("source-row"); v.code { v =>
                             v.class("source-text")
-                            v.raw_html(web.SafeHtml.raw_trusted("<span class=\"tk-k\">let</span> best <span class=\"tk-p\">=</span> <span class=\"tk-f\">longer</span><span class=\"tk-p\">(</span>".clone()))
+                            v.raw_html(web.SafeHtml.raw_trusted("<span class=\"tk-k\">let</span> best <span class=\"tk-p\">=</span> <span class=\"tk-f\">longer</span><span class=\"tk-p\">(</span>"))
                             v.span { v =>
                                 v.style_attr("opacity:${borrow_fmt(borrow_arg_ink(s.p), 3u64)}"); if s.p < 0.5 {
-                                    v.raw_html(web.SafeHtml.raw_trusted("<span>name<span class=\"tk-p\">,</span> <span class=\"tk-s\">\"sun\"</span></span>".clone()))
+                                    v.raw_html(web.SafeHtml.raw_trusted("<span>name<span class=\"tk-p\">,</span> <span class=\"tk-s\">\"sun\"</span></span>"))
                                 } else {
-                                    v.raw_html(web.SafeHtml.raw_trusted("<span><span class=\"tk-s\">\"sun\"</span><span class=\"tk-p\">,</span> name</span>".clone()))
+                                    v.raw_html(web.SafeHtml.raw_trusted("<span><span class=\"tk-s\">\"sun\"</span><span class=\"tk-p\">,</span> name</span>"))
                                 }
                             }
-                            v.raw_html(web.SafeHtml.raw_trusted("<span class=\"tk-p\">)</span>".clone()))
+                            v.raw_html(web.SafeHtml.raw_trusted("<span class=\"tk-p\">)</span>"))
                         }
                     }
                     v.span { v =>
