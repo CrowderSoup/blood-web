@@ -231,7 +231,7 @@ priv fn rm_broadcast_groove(s: ReqState, active: bool, kick: f32, snare: f32, mu
     let m4 = rm_fmt2(s.meters[4])
     let m5 = rm_fmt2(s.meters[5])
     let payload = "${a},${s.bar},${s.step16},${rm_fmt2(s.bpm)},${rm_fmt2(kick)},${rm_fmt2(snare)},${m0},${m1},${m2},${m3},${m4},${m5},${act},${song}"
-    cmds.broadcast("groove", payload)
+    cmds.broadcast_sticky("groove", payload)
 }
 
 priv fn rm_handle_signals(mut s: ReqState, sig: ReqFxSignals, mut cmds: web.Cmds<ReqMsg>) -> bool {

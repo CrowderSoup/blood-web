@@ -573,16 +573,10 @@ priv fn render_children_idx<Msg>(
             }
             .Text => {
                 if mode is .Resumable && !is_raw_text_tag(parent_tag) {
-                    let tag = if in_svg { "tspan" } else { "span" }
-                    out.push_byte('<')
-                    out.push_str(tag)
-                    out.push_str(" data-b=\"")
+                    out.push_str("<!--b:")
                     out.push_u64(n.id.to_u64())
-                    if in_svg { out.push_str("\">") } else { out.push_str("\" style=\"display:contents\">") }
+                    out.push_str("-->")
                     push_escaped(mut out, n.value)
-                    out.push_str("</")
-                    out.push_str(tag)
-                    out.push_byte('>')
                 } else {
                     push_escaped(mut out, n.value)
                 }

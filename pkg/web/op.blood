@@ -90,6 +90,7 @@ pub const CMD_POINTER_CAPTURE_SEL: u8 = 23u8
 pub const CMD_SET_DOC_ATTR: u8 = 24u8
 pub const CMD_LOAD_STYLE: u8 = 25u8
 pub const CMD_BOOT_ISLAND: u8 = 26u8
+pub const CMD_BROADCAST_STICKY: u8 = 27u8
 
 pub const HOST_RAF: u8 = 1u8
 pub const HOST_TIMEOUT: u8 = 2u8

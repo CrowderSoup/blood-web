@@ -134,7 +134,7 @@ pub fn hero_on(mut s: HeroState, move msg: HeroMsg, ev: web.Event, mut cmds: web
             }
             let ab = a.to_vec()
             cmds.audio_bytes(ab.view_of())
-            cmds.broadcast("mute", if s.muted { "1" } else { "0" })
+            cmds.broadcast_sticky("mute", if s.muted { "1" } else { "0" })
             if s.muted { cmds.broadcast("groove_stop", "1") }
             changed = true
         }

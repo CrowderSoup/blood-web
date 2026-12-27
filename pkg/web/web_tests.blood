@@ -222,3 +222,74 @@ test "streaming Cell and LiveSession SSE frames" {
     assert frame.starts_with("id: 1\nevent: bw-op\ndata: QldPUA")
     assert sess.ops.count == 1u32
 }
+
+test "Resumable SSR uses comment markers for text and wraps raw_html" {
+    let v = web.View.new<Msg>()
+    v.div { v =>
+        v.text("a")
+        v.text("b")
+    }
+    let res = v.render_html(.Resumable)
+    assert res == "<div data-b=\"1\"><!--b:2-->a<!--b:3-->b</div>"
+    assert res.contains("<!--b:")
+    assert !res.contains("display:contents")
+    assert !res.contains("<tspan")
+    assert !res.contains("<span")
+
+    let sv = web.View.new<Msg>()
+    sv.svg_el("text") { v => v.text("BLOOD") }
+    let svg = sv.render_html(.Resumable)
+    assert svg == "<text data-b=\"1\"><!--b:2-->BLOOD</text>"
+    assert svg.contains("<!--b:")
+    assert !svg.contains("<span")
+    assert !svg.contains("<tspan")
+
+    let vr = web.View.new<Msg>()
+    vr.div { v => v.raw_html(web.SafeHtml.raw_trusted("<em>hi</em>")) }
+    let rr = vr.render_html(.Resumable)
+    assert rr == "<div data-b=\"1\"><span data-b=\"2\"><em>hi</em></span></div>"
+    let rs = vr.render_html(.Static)
+    assert rs == "<div><em>hi</em></div>"
+
+    let vs = web.View.new<Msg>()
+    vs.p { v => v.text("a") }
+    let html = vs.render_html(.Static)
+    assert html == "<p>a</p>"
+    assert !html.contains("<!--b:")
+    assert !html.contains("data-b=")
+}
+
+test "View.island_of, island_client_only, and broadcast_sticky" {
+    let v = web.View.new<web.NoMsg>()
+    v.island_of<web.NoMsg, i32, Msg>(
+        web.IslandSpec { name: "iso", src: "/iso.wasm", resume: false },
+        { state => if state.is_empty() { 0i32 } else { 5i32 } },
+        { s, iv => iv.span { p => p.text("state=$s") } },
+    )
+    let h1 = v.render_html(.Static)
+    assert h1.contains("data-b=\"1\"")
+    assert h1.contains("<!--b:2-->state=0")
+    assert !h1.contains("data-bw-mode=\"mount\"")
+
+    let v2 = web.View.new<web.NoMsg>()
+    v2.island_client_only<web.NoMsg>(
+        web.IslandSpec { name: "client", src: "/client.wasm" },
+        { fv => fv.p { p => p.text("loading") } },
+    )
+    let h2 = v2.render_html(.Static)
+    assert h2.contains("data-bw-mode=\"mount\"")
+    assert h2.contains("loading")
+    assert !h2.contains("data-b=")
+
+    let cmds = web.Cmds.new<Msg>()
+    cmds.broadcast_sticky("theme", "dark")
+    assert cmds.host.len() == 1u64
+    assert cmds.host[0].kind == web.CMD_BROADCAST_STICKY
+    assert web.CMD_BROADCAST_STICKY == 27u8
+    let ops = web.OpBuf.new()
+    cmds.emit_into(mut ops)
+    assert ops.count_opcode(web.OP_CMD) == 1u32
+    let raw = ops.to_vec()
+    assert raw[16u64] == web.OP_CMD
+    assert raw[17u64] == web.CMD_BROADCAST_STICKY
+}

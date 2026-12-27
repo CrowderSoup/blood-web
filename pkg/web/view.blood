@@ -423,14 +423,53 @@ pub fn View.scope<Msg, Child>(
 
 /// Embeds a Tier 2 WASM island whose SSR subtree is rendered with independent `data-b` anchors
 /// (starting at 1) so `bw_resume` adopts it cleanly while the surrounding page stays marker-free.
+/// Prefer `island_of` / `island_client_only` for drift-proof ergonomic bindings.
 pub fn View.island<Msg, IslandMsg>(
     mut v: View<Msg>,
     spec: IslandSpec,
     ssr_body: (mut View<IslandMsg>) -> (),
 ) {
+    let resume = spec.resume
     let sub = View.new<IslandMsg>()
     ssr_body(mut sub)
-    let inner = sub.render_html(if spec.resume { .Resumable } else { .Static })
+    let inner = sub.render_html(if resume { .Resumable } else { .Static })
+    view_emit_island(mut v, spec, resume, move inner)
+}
+
+/// Embeds a resumable SSR island rendered directly by its own `init_state` and
+/// `draw` functions, preventing empty-shell flicker and SSR/client DOM drift.
+pub fn View.island_of<Msg, S, IslandMsg>(
+    mut v: View<Msg>,
+    spec: IslandSpec,
+    init_state: fn(str) -> S,
+    draw: fn(S, mut View<IslandMsg>) -> (),
+) {
+    let sub = View.new<IslandMsg>()
+    let s = init_state(spec.state)
+    draw(s, mut sub)
+    let inner = sub.render_html(.Resumable)
+    view_emit_island(mut v, spec, true, move inner)
+}
+
+/// Embeds a client-only island (no SSR resume). Renders `fallback` as static
+/// HTML until the island mounts and replaces it.
+pub fn View.island_client_only<Msg>(
+    mut v: View<Msg>,
+    spec: IslandSpec,
+    fallback: (mut View<NoMsg>) -> (),
+) {
+    let sub = View.new<NoMsg>()
+    fallback(mut sub)
+    let inner = sub.render_html(.Static)
+    view_emit_island(mut v, spec, false, move inner)
+}
+
+priv fn view_emit_island<Msg>(
+    mut v: View<Msg>,
+    spec: IslandSpec,
+    resume: bool,
+    move inner: str,
+) {
     v.bump_tier(.Wasm)
     v.islands.push(spec.src.clone())
     let _ = v.open("div")
@@ -440,7 +479,7 @@ pub fn View.island<Msg, IslandMsg>(
     v.attr("data-bw-on", spec.trigger.as_str())
     if !spec.state.is_empty() { v.attr("data-bw-state", spec.state) }
     if !spec.entry.is_empty() { v.attr("data-bw-entry", spec.entry) }
-    if !spec.resume { v.attr("data-bw-mode", "mount") }
+    if !resume { v.attr("data-bw-mode", "mount") }
     v.raw_html(SafeHtml.raw_trusted(move inner))
     v.close()
 }

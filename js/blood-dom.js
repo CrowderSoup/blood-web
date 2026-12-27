@@ -7,6 +7,7 @@ const te = new TextEncoder();
 const liveIslands = new Set();
 const instanceCache = new Map();
 const docBooters = new WeakMap();
+const docSticky = new WeakMap();
 
 // Host notification kinds (OP_CMD replies / subscriptions -> bw_notify).
 const HOST_RAF = 1;
@@ -97,13 +98,54 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
   function adoptEl(id) {
     if (!adoptMap) {
       adoptMap = new Map();
+      let elCount = 0;
       if (typeof root.querySelectorAll === "function") {
         for (const el of root.querySelectorAll("[data-b]")) {
           const b = el.getAttribute?.("data-b");
-          if (b != null && b !== "") adoptMap.set(Number(b), el);
+          if (b != null && b !== "") {
+            adoptMap.set(Number(b), el);
+            elCount++;
+          }
         }
       }
-      adoptFallback = adoptMap.size === 0;
+      const markers = [];
+      const markerRe = /^b:(\d+)$/;
+      const consider = (c) => {
+        const data = c.data ?? c.nodeValue ?? "";
+        const m = markerRe.exec(data);
+        if (m) markers.push([Number(m[1]), c]);
+      };
+      if (typeof doc?.createTreeWalker === "function") {
+        const walker = doc.createTreeWalker(root, 128);
+        let c = walker.nextNode();
+        while (c) {
+          if (c !== root) consider(c);
+          c = walker.nextNode();
+        }
+      } else {
+        const walk = (node) => {
+          const kids = node.childNodes || node.children || [];
+          for (let i = 0; i < kids.length; i++) {
+            const c = kids[i];
+            if (c.nodeType === 8) consider(c);
+            else if (c.childNodes || c.children) walk(c);
+          }
+        };
+        walk(root);
+      }
+      for (const [mid, comment] of markers) {
+        const next = comment.nextSibling;
+        let tn;
+        if (next && next.nodeType === 3) {
+          tn = next;
+        } else {
+          tn = doc.createTextNode("");
+          comment.parentNode?.insertBefore(tn, next || null);
+        }
+        adoptMap.set(mid, tn);
+        comment.parentNode?.removeChild(comment);
+      }
+      adoptFallback = elCount === 0;
     }
     let el = adoptMap.get(id);
     if (!el && adoptFallback && typeof root.querySelector === "function") {
@@ -858,6 +900,19 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
           .catch(() => {});
         return;
       }
+      case 27: { // CMD_BROADCAST_STICKY
+        const msg = td.decode(payload);
+        const i = msg.indexOf("\n");
+        const topic = i < 0 ? msg : msg.slice(0, i);
+        const key = d || globalThis;
+        let map = docSticky.get(key);
+        if (!map) { map = new Map(); docSticky.set(key, map); }
+        map.set(topic, msg);
+        for (const isl of liveIslands) {
+          try { isl.notify(HOST_CUSTOM, 0, msg); } catch {}
+        }
+        return;
+      }
       default:
         return;
     }
@@ -875,9 +930,16 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
   const live = { notify };
   liveIslands.add(live);
 
+  const sticky = docSticky.get(d || globalThis);
+  const priorSticky = sticky && sticky.size > 0 ? [...sticky.values()] : null;
   const initFrame = callOut((p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c)));
   lastBytes = initFrame.byteLength;
   lastOps = lastBytes > 0 ? host.apply(initFrame) : 0;
+  if (priorSticky && !closed) {
+    for (const msg of priorSticky) {
+      try { notify(HOST_CUSTOM, 0, msg); } catch {}
+    }
+  }
 
   function close() {
     if (closed) return;

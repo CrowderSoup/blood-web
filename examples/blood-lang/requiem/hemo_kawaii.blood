@@ -61,7 +61,7 @@ pub fn HemoKawaii.activate<M>(mut k: HemoKawaii, mut cmds: web.Cmds<M>) {
     if !k.prefetched { k.prefetch(mut cmds) }
     k.active = true
     cmds.set_doc_attr("data-hemo-mode", "1")
-    cmds.broadcast("kawaii", "1")
+    cmds.broadcast_sticky("kawaii", "1")
     cmds.measure(HK_REQ_WORDMARK, "#bs-hero-wordmark")
     cmds.measure(HK_REQ_TITLE, ".bs-title")
 }
@@ -73,7 +73,7 @@ pub fn HemoKawaii.deactivate<M>(mut k: HemoKawaii, mut cmds: web.Cmds<M>) {
     k.burst_count = 0u32
     cmds.remove_doc_attr("data-hemo-mode")
     cmds.unload_style(HK_STYLE_ID)
-    cmds.broadcast("kawaii", "0")
+    cmds.broadcast_sticky("kawaii", "0")
 }
 
 /// Applies a `Rect.parse` payload from `HK_REQ_WORDMARK` / `HK_REQ_TITLE`.

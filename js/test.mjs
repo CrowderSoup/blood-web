@@ -19,7 +19,9 @@ class FakeNode {
   constructor(tag, text = "") {
     this.tag = tag;
     this.tagName = tag.toUpperCase();
+    this.nodeType = tag === "#text" ? 3 : tag === "#comment" ? 8 : 1;
     this._text = text;
+    this.data = tag === "#comment" ? text : undefined;
     this.attrs = new Map();
     this.children = [];
     this.parentNode = null;
@@ -29,12 +31,20 @@ class FakeNode {
     this.type = "";
     this.innerHTML = "";
   }
+  get nextSibling() {
+    if (!this.parentNode) return null;
+    const kids = this.parentNode.children;
+    const i = kids.indexOf(this);
+    return i >= 0 && i + 1 < kids.length ? kids[i + 1] : null;
+  }
   get textContent() {
-    if (this.tag === "#text") return this._text;
+    if (this.nodeType === 8) return "";
+    if (this.nodeType === 3) return this._text;
     return this.children.map((c) => c.textContent).join("");
   }
   set textContent(v) {
-    if (this.tag === "#text") this._text = v;
+    if (this.nodeType === 8) return;
+    if (this.nodeType === 3) this._text = v;
     else this.children = v ? [new FakeNode("#text", v)] : [];
   }
   setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === "type") this.type = String(v); }
@@ -61,9 +71,13 @@ class FakeNode {
     const out = [];
     const eq = sel.match(/^\[([a-z0-9-]+)="([^"]*)"\]$/i);
     const pre = sel.match(/^\[([a-z0-9-]+)\^="([^"]*)"\]$/i);
+    const bare = sel.match(/^\[([a-z0-9-]+)\]$/i);
     const walk = (n) => {
-      if (eq && n.attrs.get(eq[1]) === eq[2]) out.push(n);
-      else if (pre && (n.attrs.get(pre[1]) || "").startsWith(pre[2])) out.push(n);
+      if (n.nodeType === 1) {
+        if (eq && n.attrs.get(eq[1]) === eq[2]) out.push(n);
+        else if (pre && (n.attrs.get(pre[1]) || "").startsWith(pre[2])) out.push(n);
+        else if (bare && n.attrs.has(bare[1])) out.push(n);
+      }
       for (const c of n.children) walk(c);
     };
     walk(this);
@@ -82,8 +96,145 @@ function makeDoc() {
     createElement(t) { doc.creates++; return new FakeNode(t); },
     createElementNS(_ns, t) { doc.creates++; return new FakeNode(t); },
     createTextNode(t) { doc.creates++; return new FakeNode("#text", t); },
+    createComment(t) { doc.creates++; return new FakeNode("#comment", t); },
   };
   return doc;
+}
+
+function countComments(node) {
+  let n = node.nodeType === 8 ? 1 : 0;
+  for (const c of node.children) n += countComments(c);
+  return n;
+}
+
+function encodeVarint(n) {
+  const out = [];
+  n >>>= 0;
+  do {
+    let b = n & 127;
+    n >>>= 7;
+    if (n) b |= 128;
+    out.push(b);
+  } while (n);
+  return out;
+}
+
+function bwopFrame(ops, arena = "") {
+  const opsBytes = [];
+  for (let i = 0; i < ops.length; ) {
+    const op = ops[i++];
+    opsBytes.push(op);
+    if (op === 27) {
+      opsBytes.push(ops[i++]);
+      for (let k = 0; k < 3; k++) opsBytes.push(...encodeVarint(ops[i++]));
+    } else if (op === 13 || op === 3) {
+      opsBytes.push(...encodeVarint(ops[i++]));
+      if (op === 3) {
+        opsBytes.push(...encodeVarint(ops[i++]));
+        opsBytes.push(...encodeVarint(ops[i++]));
+      }
+    }
+  }
+  const strBytes = new TextEncoder().encode(arena);
+  const out = new Uint8Array(16 + opsBytes.length + strBytes.length);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x504f5742, true);
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, 1, true);
+  dv.setUint32(8, opsBytes.length, true);
+  dv.setUint32(12, strBytes.length, true);
+  out.set(opsBytes, 16);
+  out.set(strBytes, 16 + opsBytes.length);
+  return out;
+}
+
+// Hand-encoded tiny zero-import WASM module whose bw_notify turns each
+// HOST_CUSTOM payload into a BWOP SET_TEXT(0, payload) frame on root.
+function stickyWasm() {
+  const sleb = (v) => {
+    const out = [];
+    v |= 0;
+    let more = true;
+    while (more) {
+      let b = v & 127;
+      v >>= 7;
+      if ((v === 0 && (b & 64) === 0) || (v === -1 && (b & 64) !== 0)) more = false;
+      else b |= 128;
+      out.push(b);
+    }
+    return out;
+  };
+  const section = (id, body) => [id, ...encodeVarint(body.length), ...body];
+  const vec = (items) => [...encodeVarint(items.length), ...items.flat(Infinity)];
+  const type = (params, results) => [0x60, ...encodeVarint(params.length), ...params, ...encodeVarint(results.length), ...results];
+  const str = (s) => [...encodeVarint(s.length), ...[...s].map((c) => c.charCodeAt(0))];
+
+  const types = [
+    type([0x7f, 0x7f], [0x7f]), // 0: (i32,i32)->i32 blood_alloc/bw_open
+    type([0x7f, 0x7f], []),     // 1: (i32,i32)->() blood_free
+    type([0x7f, 0x7f, 0x7f], [0x7f]), // 2: (i32,i32,i32)->i32 bw_mount/bw_resume
+    type([0x7f], [0x7f]),       // 3: (i32)->i32 bw_close
+    type([0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f], [0x7f]), // 4: bw_notify
+  ];
+  const funcs = [0, 1, 0, 2, 2, 3, 4];
+  const exports = [
+    ["memory", 0x02, 0],
+    ["blood_alloc", 0x00, 0],
+    ["blood_free", 0x00, 1],
+    ["bw_open", 0x00, 2],
+    ["bw_mount", 0x00, 3],
+    ["bw_resume", 0x00, 4],
+    ["bw_close", 0x00, 5],
+    ["bw_notify", 0x00, 6],
+  ];
+  const expBytes = vec(exports.map(([name, kind, idx]) => [...str(name), kind, ...encodeVarint(idx)]));
+
+  // Locals: none. Instructions:
+  const i32Const = (n) => [0x41, ...sleb(n)];
+  const localGet = (i) => [0x20, i];
+  const store = (off) => [0x36, 2, ...encodeVarint(off)];
+  const bodies = [];
+  // 0: blood_alloc(size, align): return old global; global += (size + 15) & ~15
+  bodies.push([
+    0x23, 0,
+    0x23, 0, 0x20, 0, 0x6a, ...i32Const(15), 0x6a, ...i32Const(-16), 0x71,
+    0x24, 0,
+    0x0b,
+  ]);
+  // 1: blood_free(ptr, size): no-op
+  bodies.push([0x0b]);
+  // 2: bw_open(a, b): return 1
+  bodies.push([...i32Const(1), 0x0b]);
+  // 3, 4: bw_mount / bw_resume: return 0
+  bodies.push([...i32Const(0), 0x0b], [...i32Const(0), 0x0b]);
+  // 5: bw_close(handle): return 1
+  bodies.push([...i32Const(1), 0x0b]);
+  // 6: bw_notify(handle, kind, reqId, inPtr, inLen, outPtr, outCap):
+  //    write BWOP frame with SET_TEXT(0, payload copied from inPtr)
+  bodies.push([
+    ...localGet(5), ...i32Const(0x504f5742), ...store(0),     // magic
+    ...localGet(5), ...i32Const(0x00010001), ...store(4),      // ver=1, flags=1
+    ...localGet(5), ...i32Const(4), ...store(8),               // opsLen=4
+    ...localGet(5), ...localGet(4), ...store(12),              // strLen=inLen
+    ...localGet(5), ...i32Const(3), ...localGet(4), ...i32Const(24), 0x74, 0x72, ...store(16), // [3,0,0,inLen]
+    ...localGet(5), ...i32Const(20), 0x6a,
+    ...localGet(3), ...localGet(4),
+    0xfc, 0x0a, 0x00, 0x00,                                    // memory.copy
+    ...localGet(4), ...i32Const(20), 0x6a,
+    0x0b,
+  ]);
+  const codeBytes = vec(bodies.map((ins) => [...encodeVarint(1 + ins.length), 0x00, ...ins]));
+
+  const bytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...section(1, vec(types)),
+    ...section(3, vec(funcs.map((t) => [...encodeVarint(t)].flat()))),
+    ...section(5, [1, 0, 1]),
+    ...section(6, [1, 0x7f, 0x01, 0x41, ...sleb(1024), 0x0b]),
+    ...section(7, expBytes),
+    ...section(10, codeBytes),
+  ];
+  return new Uint8Array(bytes);
 }
 
 function reportSize(label, path) {
@@ -119,26 +270,92 @@ if (existsSync("js/blood-dom.min.js")) reportSize("blood-dom.min.js", "js/blood-
 {
   const doc = makeDoc();
   const root = new FakeNode("div");
-  const mk = (tag, id, text) => {
+  const el = (tag, id) => {
     const n = new FakeNode(tag);
     n.setAttribute("data-b", String(id));
-    if (text !== undefined) n.textContent = text;
     return n;
   };
-  const wrap = mk("div", 1);
-  const dec = mk("button", 2); dec.appendChild(mk("span", 3, "-"));
-  const val = mk("span", 4); val.appendChild(mk("span", 5, "7"));
-  const inc = mk("button", 6); inc.appendChild(mk("span", 7, "+"));
+  const addText = (parent, id, text) => {
+    const marker = new FakeNode("#comment", `b:${id}`);
+    const tn = new FakeNode("#text", text);
+    parent.appendChild(marker);
+    parent.appendChild(tn);
+    return tn;
+  };
+  const wrap = el("div", 1);
+  const dec = el("button", 2); const decTxt = addText(dec, 3, "-");
+  const val = el("span", 4); const valTxt = addText(val, 5, "7");
+  const inc = el("button", 6); const incTxt = addText(inc, 7, "+");
   wrap.appendChild(dec); wrap.appendChild(val); wrap.appendChild(inc);
   root.appendChild(wrap);
+  assert(root.textContent === "-7+" && countComments(root) === 3, "bad SSR tree fixture");
 
   const app = await mountWasm(readFileSync("target/counter.wasm"), root, { state: "7", resume: true, doc });
   assert(doc.creates === 0, `resume should create 0 DOM nodes, got ${doc.creates}`);
+  assert(countComments(root) === 0, "resume should remove all b: comment markers");
+  assert(app.host.nodes.get(3) === decTxt && app.host.nodes.get(5) === valTxt && app.host.nodes.get(7) === incTxt, "resume should adopt SSR text nodes");
   root.dispatch("click", inc);
-  assert(root.textContent === "-8+" && app.lastOps === 1, `resumed inc got ${root.textContent}`);
+  assert(root.textContent === "-8+" && app.lastOps === 1, `resumed inc got ${root.textContent} ops=${app.lastOps}`);
+  assert(incTxt.textContent === "+" && decTxt.textContent === "-" && valTxt.textContent === "8", "adopted text nodes not updated in place");
   assert(doc.creates === 0, "resumed click should still create 0 DOM nodes");
   app.close();
-  console.log("PASS counter SSR resume (0 DOM nodes created)");
+  console.log("PASS counter SSR resume (0 DOM nodes created, comment-marked text adopted)");
+}
+
+// 2b. createHost comment-marker text adoption (adjacent + empty markers)
+{
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  const t1 = new FakeNode("#text", "hi");
+  const t2 = new FakeNode("#text", "there");
+  root.appendChild(new FakeNode("#comment", "b:1"));
+  root.appendChild(t1);
+  root.appendChild(new FakeNode("#comment", "b:2"));
+  root.appendChild(t2);
+  root.appendChild(new FakeNode("#comment", "b:3"));
+
+  const host = createHost(root, () => {}, doc);
+  const arena = "HI" + "THERE" + "X";
+  // ADOPT 1/2/3, then SET_TEXT 1=HI, 2=THERE, 3=X
+  const frame = bwopFrame([13, 1, 13, 2, 13, 3, 3, 1, 0, 2, 3, 2, 2, 5, 3, 3, 7, 1], arena);
+  host.apply(frame);
+  assert(host.nodes.get(1) === t1 && host.nodes.get(2) === t2, "adjacent text nodes not adopted independently");
+  assert(t1.textContent === "HI" && t2.textContent === "THERE", `text updates got ${t1.textContent}/${t2.textContent}`);
+  const t3 = host.nodes.get(3);
+  assert(t3 && t3.nodeType === 3 && t3.textContent === "X" && t3.parentNode === root, "empty marker text node not created/updated");
+  assert(root.children.length === 3 && root.children[2] === t3, "unexpected root children after marker adoption");
+  assert(countComments(root) === 0, "leftover comment markers after adoption");
+  console.log("PASS createHost comment-marker text adoption");
+}
+
+// 2c. Sticky broadcast (CMD_BROADCAST_STICKY=27) retained per document, plain broadcast=16 not retained
+{
+  const mod = await WebAssembly.compile(stickyWasm());
+  const doc = makeDoc();
+  const root1 = new FakeNode("div");
+  const app1 = await mountWasm(mod, root1, { doc });
+  const bc = (cmd, arena) => bwopFrame([27, cmd, 0, 0, arena.length], arena);
+
+  app1.host.apply(bc(27, "topic\n42"));
+  assert(root1.textContent === "topic\n42", `sticky broadcast not delivered live: ${JSON.stringify(root1.textContent)}`);
+
+  const root2 = new FakeNode("div");
+  const app2 = await mountWasm(mod, root2, { doc });
+  assert(root2.textContent === "topic\n42", `sticky broadcast not replayed on mount: ${JSON.stringify(root2.textContent)}`);
+
+  app1.host.apply(bc(16, "topic\n99"));
+  assert(root1.textContent === "topic\n99" && root2.textContent === "topic\n99", "plain broadcast not delivered live");
+  const root3 = new FakeNode("div");
+  const app3 = await mountWasm(mod, root3, { doc });
+  assert(root3.textContent === "topic\n42", `late island should get last sticky value, got ${JSON.stringify(root3.textContent)}`);
+
+  const otherDoc = makeDoc();
+  const root4 = new FakeNode("div");
+  const app4 = await mountWasm(mod, root4, { doc: otherDoc });
+  assert(root4.textContent === "", "sticky state must be scoped per document");
+
+  app1.close(); app2.close(); app3.close(); app4.close();
+  console.log("PASS sticky broadcast retention + late-mount replay");
 }
 
 // 3. Todo WASM: input, submit, toggle, keyed delete preserving DOM node identity, filter

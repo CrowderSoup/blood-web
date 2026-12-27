@@ -114,6 +114,14 @@ pub fn Cmds.broadcast<Msg>(mut c: Cmds<Msg>, topic: str, data: str) {
     c.push_host_str(CMD_BROADCAST, 0u32, payload)
 }
 
+/// Broadcasts `topic`/`data` to all live islands and retains the latest value
+/// per topic (per document) so late-hydrating islands (e.g. `.Visible` or
+/// `.Manual`) receive it immediately after mounting/resuming.
+pub fn Cmds.broadcast_sticky<Msg>(mut c: Cmds<Msg>, topic: str, data: str) {
+    let payload = "$topic\n$data"
+    c.push_host_str(CMD_BROADCAST_STICKY, 0u32, payload)
+}
+
 pub fn Cmds.focus_sel<Msg>(mut c: Cmds<Msg>, selector: str) {
     c.push_host_str(CMD_FOCUS_SEL, 0u32, selector)
 }

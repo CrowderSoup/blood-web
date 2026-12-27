@@ -557,7 +557,7 @@ priv fn beat_arm_audio(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
     }
     let bytes = b.to_vec()
     cmds.audio_bytes(bytes.view_of())
-    cmds.broadcast("mute", "0")
+    cmds.broadcast_sticky("mute", "0")
     s.muted = false
 }
 
