@@ -2,9 +2,37 @@
 // Tier 1 declarative ClientOps, Tier 2 lazy zero-import WASM islands, and Live SSE client.
 const MAGIC = 0x504f5742; // "BWOP" LE
 const SVG_NS = "http://www.w3.org/2000/svg";
-const EVENTS = { 1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur" };
 const td = new TextDecoder("utf-8");
 const te = new TextEncoder();
+const liveIslands = new Set();
+const instanceCache = new Map();
+
+// Host notification kinds (OP_CMD replies / subscriptions -> bw_notify).
+const HOST_RAF = 1;
+const HOST_TIMEOUT = 2;
+const HOST_FETCH_OK = 3;
+const HOST_FETCH_ERR = 4;
+const HOST_RESIZE = 5;
+const HOST_VISIBLE = 6;
+const HOST_MEDIA = 7;
+const HOST_VISIBILITY_CHANGE = 8;
+const HOST_POPSTATE = 9;
+const HOST_STORAGE = 10;
+const HOST_MEASURE = 11;
+const HOST_FONTS_READY = 12;
+const HOST_WINDOW_RESIZE = 13;
+const HOST_WINDOW_KEY = 14;
+const HOST_CUSTOM = 15;
+const HOST_GPU_CONTEXT_LOST = 16;
+const HOST_WINDOW_SCROLL = 17;
+
+const EVENTS = {
+  1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur",
+  8: "keyup", 9: "pointerdown", 10: "pointermove", 11: "pointerup", 12: "pointercancel",
+  13: "pointerenter", 14: "pointerleave", 15: "lostpointercapture", 16: "wheel",
+  17: "scroll", 18: "copy", 19: "select",
+};
+const CAPTURE_EVENTS = new Set([6, 7, 13, 14, 17]);
 
 export function decodeBase64(b64) {
   const bin = atob(b64);
@@ -13,30 +41,90 @@ export function decodeBase64(b64) {
   return out;
 }
 
-function eventPayload(kind, ev) {
+function num(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
+}
+
+function round2(v) {
+  return Math.round(num(v) * 100) / 100;
+}
+
+function modBits(ev) {
+  return (ev?.shiftKey ? 1 : 0) | (ev?.ctrlKey ? 2 : 0) | (ev?.altKey ? 4 : 0) | (ev?.metaKey ? 8 : 0);
+}
+
+function eventPayload(kind, ev, el) {
   const t = ev?.target;
   if (kind === 2 || kind === 4) {
     if (t && t.type === "checkbox") return t.checked ? "1" : "0";
     return t && typeof t.value === "string" ? t.value : "";
   }
-  if (kind === 5) return ev?.key || "";
+  if (kind === 5 || kind === 8) {
+    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}`;
+  }
   if (kind === 3 && t && typeof FormData !== "undefined" && t.tagName === "FORM") {
     try { return new URLSearchParams(new FormData(t)).toString(); } catch { return ""; }
+  }
+  if (kind >= 9 && kind <= 15) {
+    const cur = el || t;
+    const rect = cur && typeof cur.getBoundingClientRect === "function"
+      ? cur.getBoundingClientRect()
+      : { left: 0, top: 0, width: 0, height: 0 };
+    const cx = num(ev?.clientX);
+    const cy = num(ev?.clientY);
+    return `${round2(cx - num(rect.left))},${round2(cy - num(rect.top))},${cx},${cy},${num(rect.width)},${num(rect.height)},${num(ev?.pointerId)},${num(ev?.buttons)},${modBits(ev)}`;
+  }
+  if (kind === 16) {
+    return `${num(ev?.deltaX)},${num(ev?.deltaY)},${num(ev?.deltaMode)},${modBits(ev)}`;
+  }
+  if (kind === 17) {
+    const n = t || el;
+    return `${num(n?.scrollTop)},${num(n?.scrollLeft)},${num(n?.scrollHeight)},${num(n?.clientHeight)}`;
   }
   return "";
 }
 
-export function createHost(root, onEvent, doc = root.ownerDocument) {
+export function createHost(root, onEvent, doc = root.ownerDocument, onCmd) {
   const nodes = new Map([[0, root]]);
   const listeners = new Map(); // nodeId -> Map(kind, slot)
   const attached = new Set();
+  let adoptMap = null;
+  let adoptFallback = false;
+
+  function adoptEl(id) {
+    if (!adoptMap) {
+      adoptMap = new Map();
+      if (typeof root.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll("[data-b]")) {
+          const b = el.getAttribute?.("data-b");
+          if (b != null && b !== "") adoptMap.set(Number(b), el);
+        }
+      }
+      adoptFallback = adoptMap.size === 0;
+    }
+    let el = adoptMap.get(id);
+    if (!el && adoptFallback && typeof root.querySelector === "function") {
+      el = root.querySelector(`[data-b="${id}"]`);
+      if (el) adoptMap.set(id, el);
+    }
+    return el;
+  }
+
+  function dropSubtree(n) {
+    if (n.__bid !== undefined) {
+      nodes.delete(n.__bid);
+      listeners.delete(n.__bid);
+    }
+    const kids = n.childNodes || n.children || [];
+    for (let i = 0; i < kids.length; i++) dropSubtree(kids[i]);
+  }
 
   function ensureDelegated(kind) {
     if (attached.has(kind)) return;
     const name = EVENTS[kind];
     if (!name) return;
     attached.add(kind);
-    const capture = kind === 6 || kind === 7;
+    const capture = CAPTURE_EVENTS.has(kind);
     root.addEventListener(name, (ev) => {
       let cur = ev.target;
       while (cur && cur !== root.parentNode) {
@@ -45,7 +133,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument) {
           const m = listeners.get(id);
           if (m && m.has(kind)) {
             if (kind === 3 && ev.preventDefault) ev.preventDefault();
-            onEvent(m.get(kind), kind, eventPayload(kind, ev), ev);
+            onEvent(m.get(kind), kind, eventPayload(kind, ev, cur), ev);
             return;
           }
         }
@@ -54,19 +142,29 @@ export function createHost(root, onEvent, doc = root.ownerDocument) {
     }, capture);
   }
 
-  function apply(bytes) {
+  function apply(bytes, currentEvent) {
     const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (bytes.byteLength < 16 || dv.getUint32(0, true) !== MAGIC) {
       throw new Error("blood-dom: bad BWOP header");
     }
     const ver = dv.getUint16(4, true);
     if (ver !== 1) throw new Error(`blood-dom: unsupported BWOP v${ver}`);
+    const flags = dv.getUint16(6, true);
     const opsLen = dv.getUint32(8, true);
     const strLen = dv.getUint32(12, true);
     const opsEnd = 16 + opsLen;
     if (opsEnd + strLen > bytes.byteLength) throw new Error("blood-dom: truncated frame");
     const strBytes = bytes.subarray(opsEnd, opsEnd + strLen);
-    const str = (off, len) => (len === 0 ? "" : td.decode(strBytes.subarray(off, off + len)));
+    let asciiAll = null;
+    if ((flags & 1) === 0 && strLen > 0) {
+      const all = td.decode(strBytes);
+      if (all.length === strLen) asciiAll = all;
+    }
+    const str = (off, len) => {
+      if (len === 0) return "";
+      if (asciiAll !== null) return asciiAll.slice(off, off + len);
+      return td.decode(strBytes.subarray(off, off + len));
+    };
 
     let p = 16;
     const u = () => {
@@ -75,6 +173,8 @@ export function createHost(root, onEvent, doc = root.ownerDocument) {
       return v >>> 0;
     };
 
+    adoptMap = null;
+    const cmds = [];
     let count = 0;
     while (p < opsEnd) {
       const op = bytes[p++];
@@ -115,6 +215,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument) {
         case 8: { // REMOVE
           const id = u(), n = nodes.get(id);
           if (n && n.parentNode) n.parentNode.removeChild(n);
+          if (n) dropSubtree(n);
           nodes.delete(id); listeners.delete(id); break;
         }
         case 9: { // BIND_EVENT
@@ -134,11 +235,11 @@ export function createHost(root, onEvent, doc = root.ownerDocument) {
         }
         case 12: { // CLEAR_ROOT
           root.textContent = "";
-          nodes.clear(); nodes.set(0, root); listeners.clear(); break;
+          nodes.clear(); nodes.set(0, root); listeners.clear(); adoptMap = null; break;
         }
         case 13: { // ADOPT
           const id = u();
-          const el = root.querySelector(`[data-b="${id}"]`);
+          const el = adoptEl(id);
           if (el) { el.__bid = id; nodes.set(id, el); }
           break;
         }
@@ -158,9 +259,66 @@ export function createHost(root, onEvent, doc = root.ownerDocument) {
           const n = nodes.get(u()), k = str(u(), u());
           if (n) n.setAttribute(k, ""); break;
         }
+        case 18: { // SET_STYLE
+          const n = nodes.get(u()), prop = str(u(), u()), val = str(u(), u());
+          if (n?.style?.setProperty) n.style.setProperty(prop, val);
+          break;
+        }
+        case 19: { // REMOVE_STYLE
+          const n = nodes.get(u()), prop = str(u(), u());
+          if (n?.style?.removeProperty) n.style.removeProperty(prop);
+          break;
+        }
+        case 20: { // FOCUS
+          const n = nodes.get(u());
+          if (typeof n?.focus === "function") n.focus();
+          break;
+        }
+        case 21: { // BLUR
+          const n = nodes.get(u());
+          if (typeof n?.blur === "function") n.blur();
+          break;
+        }
+        case 22: { // SCROLL_INTO_VIEW
+          const n = nodes.get(u()), smooth = bytes[p++] !== 0;
+          if (typeof n?.scrollIntoView === "function") {
+            n.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
+          }
+          break;
+        }
+        case 23: { // SET_POINTER_CAPTURE
+          const n = nodes.get(u()), pid = u();
+          if (typeof n?.setPointerCapture === "function") {
+            try { n.setPointerCapture(pid); } catch {}
+          }
+          break;
+        }
+        case 24: { // RELEASE_POINTER_CAPTURE
+          const n = nodes.get(u()), pid = u();
+          if (typeof n?.releasePointerCapture === "function") {
+            try { n.releasePointerCapture(pid); } catch {}
+          }
+          break;
+        }
+        case 25: { // PREVENT_DEFAULT
+          currentEvent?.preventDefault?.();
+          break;
+        }
+        case 26: { // STOP_PROPAGATION
+          currentEvent?.stopPropagation?.();
+          break;
+        }
+        case 27: { // CMD
+          const cmdKind = bytes[p++], reqId = u(), off = u(), len = u();
+          cmds.push([cmdKind, reqId, strBytes.slice(off, off + len)]);
+          break;
+        }
         default:
           throw new Error(`blood-dom: unknown op ${op}`);
       }
+    }
+    if (onCmd) {
+      for (let i = 0; i < cmds.length; i++) onCmd(cmds[i][0], cmds[i][1], cmds[i][2]);
     }
     return count;
   }
@@ -186,32 +344,104 @@ async function loadModule(srcOrBytes) {
   return moduleCache.get(srcOrBytes);
 }
 
-export async function mountWasm(srcOrBytes, root, { state = "", resume = false, doc, initialOutCap = 4096 } = {}) {
-  const mod = await loadModule(srcOrBytes);
-  const imports = WebAssembly.Module.imports(mod);
-  if (imports.length !== 0) throw new Error(`blood-dom: expected 0 imports, got ${imports.length}`);
-  const inst = await WebAssembly.instantiate(mod, {});
-  const ex = inst.exports;
-  if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+async function acquireInstance(srcOrBytes) {
+  if (typeof srcOrBytes !== "string") {
+    const mod = await loadModule(srcOrBytes);
+    const imports = WebAssembly.Module.imports(mod);
+    if (imports.length !== 0) throw new Error(`blood-dom: expected 0 imports, got ${imports.length}`);
+    const inst = await WebAssembly.instantiate(mod, {});
+    const ex = inst.exports;
+    if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+    return { ex, shared: false };
+  }
+  let entry = instanceCache.get(srcOrBytes);
+  if (!entry) {
+    entry = { refCount: 0, promise: null };
+    entry.promise = (async () => {
+      const mod = await loadModule(srcOrBytes);
+      const imports = WebAssembly.Module.imports(mod);
+      if (imports.length !== 0) throw new Error(`blood-dom: expected 0 imports, got ${imports.length}`);
+      const inst = await WebAssembly.instantiate(mod, {});
+      const ex = inst.exports;
+      if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+      return { mod, inst, ex };
+    })();
+    entry.promise.catch(() => {
+      if (entry.refCount <= 0 && instanceCache.get(srcOrBytes) === entry) instanceCache.delete(srcOrBytes);
+    });
+    instanceCache.set(srcOrBytes, entry);
+  }
+  entry.refCount++;
+  try {
+    const rec = await entry.promise;
+    return { ex: rec.ex, shared: true, cacheKey: srcOrBytes, cacheEntry: entry };
+  } catch (err) {
+    entry.refCount--;
+    if (entry.refCount <= 0 && instanceCache.get(srcOrBytes) === entry) instanceCache.delete(srcOrBytes);
+    throw err;
+  }
+}
+
+export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resume = false, doc, initialOutCap = 4096 } = {}) {
+  const { ex, shared, cacheKey, cacheEntry } = await acquireInstance(srcOrBytes);
+  const d = doc || root.ownerDocument || (typeof document !== "undefined" ? document : undefined);
+  const win = d?.defaultView || (typeof window !== "undefined" ? window : undefined);
 
   let outCap = initialOutCap;
   let outPtr = ex.blood_alloc(outCap, 16) >>> 0;
   let inCap = 256;
   let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
 
-  const writeIn = (s) => {
-    const raw = typeof s === "string" ? te.encode(s) : s;
-    if (raw.byteLength > inCap) {
-      ex.blood_free(inPtr, inCap);
-      inCap = Math.max(raw.byteLength, inCap * 2);
+  function ensureIn(need) {
+    if (need > inCap) {
+      if (inPtr) ex.blood_free(inPtr, inCap);
+      inCap = Math.max(need, inCap * 2);
       inPtr = ex.blood_alloc(inCap, 16) >>> 0;
     }
-    if (raw.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, raw.byteLength).set(raw);
+  }
+
+  function writeIn(s, off = 0) {
+    const raw = typeof s === "string" ? te.encode(s) : s;
+    const end = off + raw.byteLength;
+    if (end > inCap) {
+      if (inPtr) ex.blood_free(inPtr, inCap);
+      inCap = Math.max(end, inCap * 2);
+      inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+    }
+    if (raw.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr + off, raw.byteLength).set(raw);
     return raw.byteLength;
-  };
+  }
+
+  const entryBytes = te.encode(String(entry ?? ""));
+  const stateBytes = te.encode(String(state ?? ""));
+  ensureIn(Math.max(entryBytes.byteLength + stateBytes.byteLength, 1));
+  if (entryBytes.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, entryBytes.byteLength).set(entryBytes);
+  if (stateBytes.byteLength > 0) {
+    new Uint8Array(ex.memory.buffer, inPtr + entryBytes.byteLength, stateBytes.byteLength).set(stateBytes);
+  }
 
   let handle;
-  const callOut = (fn) => {
+  if (typeof ex.bw_open_entry === "function") {
+    handle = ex.bw_open_entry(inPtr, entryBytes.byteLength, inPtr + entryBytes.byteLength, stateBytes.byteLength);
+  } else {
+    handle = ex.bw_open(inPtr + entryBytes.byteLength, stateBytes.byteLength);
+  }
+
+  let closed = false;
+  let lastOps = 0;
+  let lastBytes = 0;
+  let lastRafTs = null;
+  const rafIds = new Set();
+  const timeoutIds = new Set();
+  const observers = new Set();
+  const cleanups = [];
+  const subs = new Set();
+
+  const setT = (fn, ms) => (win && typeof win.setTimeout === "function" ? win.setTimeout(fn, ms) : setTimeout(fn, ms));
+  const clrT = (id) => { if (win && typeof win.clearTimeout === "function") win.clearTimeout(id); else clearTimeout(id); };
+  const nowMs = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+
+  function callOut(fn) {
     let need = fn(outPtr, outCap) >>> 0;
     if (need > outCap) {
       ex.blood_free(outPtr, outCap);
@@ -220,33 +450,399 @@ export async function mountWasm(srcOrBytes, root, { state = "", resume = false, 
       need = (ex.bw_flush ? ex.bw_flush(handle, outPtr, outCap) : fn(outPtr, outCap)) >>> 0;
     }
     return new Uint8Array(ex.memory.buffer, outPtr, need);
-  };
+  }
 
-  const sLen = writeIn(String(state ?? ""));
-  handle = ex.bw_open(inPtr, sLen);
-  let lastOps = 0;
-  let lastBytes = 0;
+  function resolveEl(sel) {
+    if (!sel) return root;
+    try {
+      const r = root.querySelector?.(sel);
+      if (r) return r;
+    } catch {}
+    try {
+      const q = d?.querySelector?.(sel);
+      if (q) return q;
+    } catch {}
+    if (sel.startsWith("#")) return d?.getElementById?.(sel.slice(1)) || null;
+    return null;
+  }
 
-  const host = createHost(root, (slot, _kind, payload) => {
+  function getCaps() {
+    return (win || (typeof globalThis !== "undefined" ? globalThis : undefined))?.__bw_caps;
+  }
+
+  function addWinListener(name, fn, opts) {
+    if (!win?.addEventListener) return;
+    win.addEventListener(name, fn, opts);
+    cleanups.push(() => win.removeEventListener?.(name, fn, opts));
+  }
+
+  function addDocListener(name, fn, opts) {
+    if (!d?.addEventListener) return;
+    d.addEventListener(name, fn, opts);
+    cleanups.push(() => d.removeEventListener?.(name, fn, opts));
+  }
+
+  function scheduleRaf(fn) {
+    if (win?.requestAnimationFrame) {
+      const id = win.requestAnimationFrame((ts) => {
+        rafIds.delete(id);
+        if (!closed) fn(ts);
+      });
+      rafIds.add(id);
+      return;
+    }
+    const id = setT(() => {
+      timeoutIds.delete(id);
+      if (!closed) fn();
+    }, 16);
+    timeoutIds.add(id);
+  }
+
+  function notify(kind, reqId, payload) {
+    if (closed || typeof ex.bw_notify !== "function") return;
+    const pLen = writeIn(payload ?? "");
+    const frame = callOut((p, c) => ex.bw_notify(handle, kind >>> 0, reqId >>> 0, inPtr, pLen, p, c));
+    lastBytes = frame.byteLength;
+    if (lastBytes > 0) lastOps = host.apply(frame);
+  }
+
+  function onCmd(kind, reqId, payload) {
+    if (closed) return;
+    switch (kind) {
+      case 1: { // CMD_RAF
+        scheduleRaf((ts) => {
+          const now = typeof ts === "number" ? ts : nowMs();
+          const dt = lastRafTs === null ? 0 : now - lastRafTs;
+          lastRafTs = now;
+          notify(HOST_RAF, reqId, `${num(now)},${num(dt)},${num(win?.devicePixelRatio || 1)},${num(win?.innerWidth)},${num(win?.innerHeight)},${num(win?.scrollY)}`);
+        });
+        return;
+      }
+      case 2: { // CMD_TIMEOUT
+        const ms = num(Number(td.decode(payload)));
+        const id = setT(() => {
+          timeoutIds.delete(id);
+          if (!closed) notify(HOST_TIMEOUT, reqId, "");
+        }, ms);
+        timeoutIds.add(id);
+        return;
+      }
+      case 3: { // CMD_FETCH
+        const s = td.decode(payload);
+        const i1 = s.indexOf("\n");
+        const i2 = i1 < 0 ? -1 : s.indexOf("\n", i1 + 1);
+        const method = i1 < 0 ? s : s.slice(0, i1);
+        const url = i1 < 0 ? "" : (i2 < 0 ? s.slice(i1 + 1) : s.slice(i1 + 1, i2));
+        const body = i2 < 0 ? "" : s.slice(i2 + 1);
+        const fetchFn = win?.fetch || (typeof fetch !== "undefined" ? fetch : undefined);
+        if (!fetchFn) { notify(HOST_FETCH_ERR, reqId, "fetch unavailable"); return; }
+        const m = (method || "GET").toUpperCase();
+        const init = { method: m };
+        if (body !== "" && m !== "GET" && m !== "HEAD") init.body = body;
+        Promise.resolve(fetchFn.call(win || globalThis, url, init))
+          .then(async (res) => {
+            const text = await res.text();
+            if (!closed) notify(HOST_FETCH_OK, reqId, `${res.status}\n${text}`);
+          })
+          .catch((err) => {
+            if (!closed) notify(HOST_FETCH_ERR, reqId, String(err?.message || err));
+          });
+        return;
+      }
+      case 4: { // CMD_PUSH_STATE
+        try { win?.history?.pushState?.(null, "", td.decode(payload)); } catch {}
+        return;
+      }
+      case 5: { // CMD_REPLACE_STATE
+        try { win?.history?.replaceState?.(null, "", td.decode(payload)); } catch {}
+        return;
+      }
+      case 6: { // CMD_STORAGE_SET
+        const s = td.decode(payload);
+        const i = s.indexOf("\n");
+        const key = i < 0 ? s : s.slice(0, i);
+        const val = i < 0 ? "" : s.slice(i + 1);
+        try { win?.localStorage?.setItem(key, val); } catch {}
+        return;
+      }
+      case 7: { // CMD_STORAGE_GET
+        let v = "";
+        try { v = win?.localStorage?.getItem(td.decode(payload)) ?? ""; } catch {}
+        notify(HOST_STORAGE, reqId, v);
+        return;
+      }
+      case 8: { // CMD_MEASURE
+        const el = resolveEl(td.decode(payload));
+        const r = el && typeof el.getBoundingClientRect === "function"
+          ? el.getBoundingClientRect()
+          : { left: 0, top: 0, width: 0, height: 0 };
+        notify(HOST_MEASURE, reqId, `${num(r.left)},${num(r.top)},${num(r.width)},${num(r.height)},${num(win?.devicePixelRatio || 1)}`);
+        return;
+      }
+      case 9: { // CMD_OBSERVE_RESIZE
+        const sel = td.decode(payload);
+        const el = resolveEl(sel) || root;
+        const RO = win?.ResizeObserver || (typeof ResizeObserver !== "undefined" ? ResizeObserver : undefined);
+        if (RO) {
+          const ro = new RO((entries) => {
+            if (closed) return;
+            const en = entries[entries.length - 1];
+            const r = en?.contentRect || el.getBoundingClientRect?.() || { width: 0, height: 0 };
+            notify(HOST_RESIZE, reqId, `${num(r.width)},${num(r.height)},${num(win?.devicePixelRatio || 1)}`);
+          });
+          ro.observe(el);
+          observers.add(ro);
+        } else {
+          const r = el.getBoundingClientRect?.() || { width: 0, height: 0 };
+          notify(HOST_RESIZE, reqId, `${num(r.width)},${num(r.height)},${num(win?.devicePixelRatio || 1)}`);
+        }
+        return;
+      }
+      case 10: { // CMD_OBSERVE_VISIBLE
+        const sel = td.decode(payload);
+        const el = resolveEl(sel) || root;
+        const IO = win?.IntersectionObserver || (typeof IntersectionObserver !== "undefined" ? IntersectionObserver : undefined);
+        if (IO) {
+          const io = new IO((entries) => {
+            if (closed) return;
+            const en = entries[entries.length - 1];
+            notify(HOST_VISIBLE, reqId, `${en?.isIntersecting ? 1 : 0},${num(en?.intersectionRatio)}`);
+          });
+          io.observe(el);
+          observers.add(io);
+        } else {
+          notify(HOST_VISIBLE, reqId, "1,1");
+        }
+        return;
+      }
+      case 11: { // CMD_MATCH_MEDIA
+        const q = td.decode(payload);
+        const mm = win?.matchMedia;
+        if (typeof mm === "function") {
+          const mql = mm.call(win, q);
+          notify(HOST_MEDIA, reqId, mql.matches ? "1" : "0");
+          const onChange = () => { if (!closed) notify(HOST_MEDIA, reqId, mql.matches ? "1" : "0"); };
+          if (mql.addEventListener) {
+            mql.addEventListener("change", onChange);
+            cleanups.push(() => mql.removeEventListener?.("change", onChange));
+          } else if (mql.addListener) {
+            mql.addListener(onChange);
+            cleanups.push(() => mql.removeListener?.(onChange));
+          }
+        } else {
+          notify(HOST_MEDIA, reqId, "0");
+        }
+        return;
+      }
+      case 12: { // CMD_CLIPBOARD_WRITE
+        const text = td.decode(payload);
+        try {
+          const p = win?.navigator?.clipboard?.writeText?.(text);
+          if (p?.catch) p.catch(() => {});
+        } catch {}
+        return;
+      }
+      case 13: { // CMD_FONTS_READY
+        const ready = d?.fonts?.ready;
+        if (ready?.then) {
+          ready.then(() => { if (!closed) notify(HOST_FONTS_READY, reqId, "1"); }).catch(() => {});
+        } else {
+          notify(HOST_FONTS_READY, reqId, "1");
+        }
+        return;
+      }
+      case 14: { // CMD_SET_TITLE
+        if (d) d.title = td.decode(payload);
+        return;
+      }
+      case 15: { // CMD_SCROLL_TO
+        const s = td.decode(payload);
+        if (s.startsWith("y:")) {
+          const y = num(Number(s.slice(2)));
+          try {
+            if (win?.scrollTo) {
+              try { win.scrollTo({ top: y, behavior: "auto" }); }
+              catch { win.scrollTo(0, y); }
+            }
+          } catch {}
+          return;
+        }
+        const i = s.indexOf("\n");
+        const sel = i < 0 ? s : s.slice(0, i);
+        const smooth = i >= 0 && s.slice(i + 1).trim() === "1";
+        const el = resolveEl(sel);
+        if (typeof el?.scrollIntoView === "function") el.scrollIntoView({ behavior: smooth ? "smooth" : "auto" });
+        return;
+      }
+      case 16: { // CMD_BROADCAST
+        const msg = td.decode(payload);
+        for (const isl of liveIslands) {
+          try { isl.notify(HOST_CUSTOM, 0, msg); } catch {}
+        }
+        return;
+      }
+      case 17: { // CMD_CANVAS2D
+        if (payload.byteLength < 2) return;
+        const selLen = payload[0] | (payload[1] << 8);
+        if (payload.byteLength < 2 + selLen) return;
+        const sel = td.decode(payload.subarray(2, 2 + selLen));
+        const data = payload.subarray(2 + selLen);
+        const el = resolveEl(sel);
+        const fn = getCaps()?.canvas2d;
+        if (el && typeof fn === "function") fn(el, data);
+        return;
+      }
+      case 18: { // CMD_GPU
+        if (payload.byteLength < 2) return;
+        const selLen = payload[0] | (payload[1] << 8);
+        if (payload.byteLength < 2 + selLen) return;
+        const sel = td.decode(payload.subarray(2, 2 + selLen));
+        const data = payload.subarray(2 + selLen);
+        const el = resolveEl(sel);
+        const fn = getCaps()?.gpu;
+        if (el && typeof fn === "function") {
+          const onContextEvent = (ev) => {
+            if (closed) return;
+            let lost = true;
+            if (typeof ev === "boolean") lost = ev;
+            else if (ev === "0" || ev === "restored" || ev === "webglcontextrestored") lost = false;
+            else if (ev === "1" || ev === "lost" || ev === "webglcontextlost") lost = true;
+            else if (ev && typeof ev === "object") {
+              lost = ev.lost !== undefined ? !!ev.lost : ev.type !== "restored" && ev.type !== "webglcontextrestored";
+            }
+            notify(HOST_GPU_CONTEXT_LOST, reqId, lost ? "1" : "0");
+          };
+          fn(el, data, onContextEvent);
+        }
+        return;
+      }
+      case 19: { // CMD_AUDIO
+        const fn = getCaps()?.audio;
+        if (typeof fn === "function") fn(payload);
+        return;
+      }
+      case 20: { // CMD_FOCUS_SEL
+        const el = resolveEl(td.decode(payload));
+        if (typeof el?.focus === "function") el.focus();
+        return;
+      }
+      case 21: { // CMD_SET_STYLE_SEL
+        const s = td.decode(payload);
+        const i1 = s.indexOf("\n");
+        const i2 = i1 < 0 ? -1 : s.indexOf("\n", i1 + 1);
+        if (i1 < 0 || i2 < 0) return;
+        const el = resolveEl(s.slice(0, i1));
+        const prop = s.slice(i1 + 1, i2);
+        const val = s.slice(i2 + 1);
+        if (el?.style?.setProperty) el.style.setProperty(prop, val);
+        return;
+      }
+      case 22: { // CMD_SUBSCRIBE
+        const type = td.decode(payload);
+        if (subs.has(type)) return;
+        subs.add(type);
+        if (type === "visibility") {
+          addDocListener("visibilitychange", () => {
+            if (!closed) notify(HOST_VISIBILITY_CHANGE, reqId, d.visibilityState === "hidden" ? "0" : "1");
+          });
+        } else if (type === "popstate") {
+          addWinListener("popstate", () => {
+            if (closed) return;
+            const l = win?.location;
+            notify(HOST_POPSTATE, reqId, `${l?.pathname || ""}${l?.search || ""}${l?.hash || ""}`);
+          });
+        } else if (type === "resize") {
+          addWinListener("resize", () => {
+            if (closed) return;
+            notify(HOST_WINDOW_RESIZE, reqId, `${num(win?.innerWidth)},${num(win?.innerHeight)},${num(win?.devicePixelRatio || 1)}`);
+          });
+        } else if (type === "keydown" || type === "keyup") {
+          addWinListener(type, (ev) => {
+            if (closed) return;
+            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}`);
+          });
+        } else if (type === "scroll") {
+          addWinListener("scroll", () => {
+            if (closed) return;
+            const de = d?.documentElement || d?.body;
+            notify(HOST_WINDOW_SCROLL, reqId, `${num(win?.scrollY)},${num(win?.scrollX)},${num(de?.scrollHeight)},${num(win?.innerHeight)}`);
+          }, { passive: true });
+        }
+        return;
+      }
+      case 23: { // CMD_POINTER_CAPTURE_SEL
+        const s = td.decode(payload);
+        const i1 = s.indexOf("\n");
+        const i2 = i1 < 0 ? -1 : s.indexOf("\n", i1 + 1);
+        if (i1 < 0) return;
+        const el = resolveEl(s.slice(0, i1));
+        const pid = num(Number(i2 < 0 ? s.slice(i1 + 1) : s.slice(i1 + 1, i2)));
+        const on = i2 >= 0 && s.slice(i2 + 1).trim() === "1";
+        if (on) {
+          if (typeof el?.setPointerCapture === "function") {
+            try { el.setPointerCapture(pid); } catch {}
+          }
+        } else if (typeof el?.releasePointerCapture === "function") {
+          try { el.releasePointerCapture(pid); } catch {}
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  let host;
+  host = createHost(root, (slot, _kind, payload, ev) => {
+    if (closed) return;
     const pLen = writeIn(payload);
     const frame = callOut((p, c) => ex.bw_event(handle, slot, inPtr, pLen, p, c));
     lastBytes = frame.byteLength;
-    if (lastBytes > 0) lastOps = host.apply(frame);
-  }, doc);
+    if (lastBytes > 0) lastOps = host.apply(frame, ev);
+  }, d, onCmd);
+
+  const live = { notify };
+  liveIslands.add(live);
 
   const initFrame = callOut((p, c) => (resume ? ex.bw_resume(handle, p, c) : ex.bw_mount(handle, p, c)));
   lastBytes = initFrame.byteLength;
   lastOps = lastBytes > 0 ? host.apply(initFrame) : 0;
 
+  function close() {
+    if (closed) return;
+    closed = true;
+    liveIslands.delete(live);
+    for (const id of rafIds) {
+      try { if (win?.cancelAnimationFrame) win.cancelAnimationFrame(id); else clearTimeout(id); } catch {}
+    }
+    rafIds.clear();
+    for (const id of timeoutIds) {
+      try { clrT(id); } catch {}
+    }
+    timeoutIds.clear();
+    for (const ob of observers) {
+      try { ob.disconnect?.(); } catch {}
+    }
+    observers.clear();
+    for (const fn of cleanups) {
+      try { fn(); } catch {}
+    }
+    cleanups.length = 0;
+    try { if (typeof ex.bw_close === "function") ex.bw_close(handle); } catch {}
+    try { if (outPtr) ex.blood_free(outPtr, outCap); } catch {}
+    try { if (inPtr) ex.blood_free(inPtr, inCap); } catch {}
+    if (shared && cacheEntry) {
+      cacheEntry.refCount--;
+      if (cacheEntry.refCount <= 0 && instanceCache.get(cacheKey) === cacheEntry) instanceCache.delete(cacheKey);
+    }
+  }
+
   return {
     host,
+    notify,
     get lastOps() { return lastOps; },
     get lastBytes() { return lastBytes; },
-    close() {
-      ex.bw_close(handle);
-      ex.blood_free(outPtr, outCap);
-      ex.blood_free(inPtr, inCap);
-    },
+    close,
   };
 }
 
@@ -388,8 +984,9 @@ export function initIslands(doc = document, win = window) {
     const src = el.getAttribute("data-bw-src");
     if (!src) return Promise.resolve(null);
     const state = el.getAttribute("data-bw-state") || "";
+    const entry = el.getAttribute("data-bw-entry") || el.getAttribute("data-bw-island") || "";
     const resume = el.getAttribute("data-bw-mode") !== "mount";
-    const p = mountWasm(src, el, { state, resume, doc }).then((app) => {
+    const p = mountWasm(src, el, { state, entry, resume, doc }).then((app) => {
       el.setAttribute("data-bw-hydrated", "true");
       return app;
     });
@@ -433,6 +1030,21 @@ export function initIslands(doc = document, win = window) {
 }
 
 if (typeof document !== "undefined" && typeof window !== "undefined") {
+  window.__bw_swap ||= function (id) {
+    var h = document.querySelector('[data-bw-hole="' + id + '"]');
+    var t = document.querySelector('template[data-bw-fill="' + id + '"]');
+    if (h && t) { h.replaceWith(t.content); t.remove(); }
+  };
+  try {
+    const de = document.documentElement;
+    if (de && de.hasAttribute("data-bw-theme-init")) {
+      const t = window.localStorage?.getItem("bw-theme");
+      if (t) {
+        if (typeof de.setAttribute === "function") de.setAttribute("data-theme", t);
+        else de.dataset.theme = t;
+      }
+    }
+  } catch {}
   const start = () => { initClientOps(document, window); initIslands(document, window); };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();

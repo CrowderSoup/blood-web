@@ -52,21 +52,41 @@ pub struct Event {
 pub fn Event.empty() -> Event { Event { kind: EVENT_CLICK, value: "" } }
 pub fn Event.text(kind: u8, value: str) -> Event { Event { kind, value: value.clone() } }
 
+/// Host effect queued by an island reducer (delivered via `OP_CMD`).
+pub struct HostCmd {
+    pub kind: u8
+    pub req_id: u32
+    pub payload: Vec<u8>
+    pub is_bin: bool = false
+}
+
 /// Outbound commands returned from `on(mut state, move msg, ev, mut cmds)`.
 pub struct Cmds<Msg> {
     pub queued: Vec<Msg>
+    pub host: Vec<HostCmd>
+    pub prevent_def: bool
+    pub stop_prop: bool
 }
 
-pub fn Cmds.new<Msg>() -> Cmds<Msg> { Cmds { queued: [] } }
+pub fn Cmds.new<Msg>() -> Cmds<Msg> {
+    Cmds { queued: [], host: [], prevent_def: false, stop_prop: false }
+}
 pub fn Cmds.send<Msg>(mut c: Cmds<Msg>, move msg: Msg) { c.queued.push(move msg) }
-pub fn Cmds.clear<Msg>(mut c: Cmds<Msg>) { c.queued.clear() }
-pub fn Cmds.is_empty<Msg>(c: Cmds<Msg>) -> bool { c.queued.is_empty() }
+pub fn Cmds.clear<Msg>(mut c: Cmds<Msg>) {
+    c.queued.clear()
+    c.host.clear()
+    c.prevent_def = false
+    c.stop_prop = false
+}
+pub fn Cmds.is_empty<Msg>(c: Cmds<Msg>) -> bool {
+    c.queued.is_empty() && c.host.is_empty() && !c.prevent_def && !c.stop_prop
+}
 
 /// Maps a child component's `Cmds<Child>` into a parent `Cmds<Msg>`.
 pub fn Cmds.scope<Msg, Child>(mut c: Cmds<Msg>, wrap: (move Child) -> Msg, body: (mut Cmds<Child>) -> ()) {
     let sub = Cmds.new<Child>()
     body(mut sub)
-    let Cmds { queued } = sub
+    let Cmds { queued, host, prevent_def, stop_prop } = sub
     let n = queued.len()
     // Drain in FIFO order via reverse-pop into a small stack.
     let rev: Vec<Child> = Vec.with_capacity<Child>(n)
@@ -77,6 +97,26 @@ pub fn Cmds.scope<Msg, Child>(mut c: Cmds<Msg>, wrap: (move Child) -> Msg, body:
     while !rev.is_empty() {
         let item = rev.pop() catch { NotFound { .. } => break }
         c.queued.push(wrap(move item))
+    }
+    std.Vec.append_move(mut c.host, move host)
+    if prevent_def { c.prevent_def = true }
+    if stop_prop { c.stop_prop = true }
+}
+
+/// Appends the queued host effects and event-control ops into `ops`.
+pub fn Cmds.emit_into<Msg>(c: Cmds<Msg>, mut ops: OpBuf) {
+    if c.prevent_def { ops.prevent_default() }
+    if c.stop_prop { ops.stop_propagation() }
+    let n = c.host.len()
+    for i in 0..n {
+        let kind = c.host[i].kind
+        let req_id = c.host[i].req_id
+        let is_bin = c.host[i].is_bin
+        if is_bin {
+            ops.cmd_bytes(kind, req_id, c.host[i].payload.view_of())
+        } else {
+            ops.cmd_str(kind, req_id, std.text.from_utf8_lossy(c.host[i].payload.view_of()))
+        }
     }
 }
 
@@ -109,6 +149,8 @@ pub struct IslandSpec {
     pub class_name: str = ""
     /// If true, resume existing SSR `[data-b]` nodes; if false, mount fresh into the host.
     pub resume: bool = true
+    /// Optional entry symbol passed to `bw_open_entry(entry, state)`.
+    pub entry: str = ""
 }
 
 @derive(Copy, Eq, Show)
@@ -311,6 +353,20 @@ pub fn View.on_input<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_INPUT, m
 pub fn View.on_submit<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SUBMIT, move msg) }
 pub fn View.on_change<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_CHANGE, move msg) }
 pub fn View.on_keydown<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_KEYDOWN, move msg) }
+pub fn View.on_keyup<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_KEYUP, move msg) }
+pub fn View.on_focus<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_FOCUS, move msg) }
+pub fn View.on_blur<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_BLUR, move msg) }
+pub fn View.on_pointer_down<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_DOWN, move msg) }
+pub fn View.on_pointer_move<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_MOVE, move msg) }
+pub fn View.on_pointer_up<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_UP, move msg) }
+pub fn View.on_pointer_cancel<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_CANCEL, move msg) }
+pub fn View.on_pointer_enter<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_ENTER, move msg) }
+pub fn View.on_pointer_leave<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_POINTER_LEAVE, move msg) }
+pub fn View.on_lost_pointer_capture<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_LOST_POINTER_CAPTURE, move msg) }
+pub fn View.on_wheel<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_WHEEL, move msg) }
+pub fn View.on_scroll<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SCROLL, move msg) }
+pub fn View.on_copy<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_COPY, move msg) }
+pub fn View.on_select<Msg>(mut v: View<Msg>, move msg: Msg) { v.on(EVENT_SELECT, move msg) }
 
 pub fn View.has_events<Msg>(v: View<Msg>) -> bool { !v.bindings.is_empty() }
 
@@ -381,6 +437,7 @@ pub fn View.island<Msg, IslandMsg>(
     v.attr("data-bw-src", spec.src)
     v.attr("data-bw-on", spec.trigger.as_str())
     if !spec.state.is_empty() { v.attr("data-bw-state", spec.state) }
+    if !spec.entry.is_empty() { v.attr("data-bw-entry", spec.entry) }
     if !spec.resume { v.attr("data-bw-mode", "mount") }
     v.raw_html(SafeHtml.raw_trusted(move inner))
     v.close()

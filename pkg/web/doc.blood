@@ -68,6 +68,12 @@ pub struct Head {
     pub view_transitions: bool = true
     /// Emits a tiny synchronous no-FOUC script restoring `data-theme` from `localStorage`.
     pub theme_init: bool = false
+    /// When true, emits ZERO executable inline `<script>` tags (strict CSP mode).
+    pub strict_csp: bool = false
+    /// Nonce emitted on inline executable `<script>` tags when non-empty.
+    pub nonce: str = ""
+    /// Additional ES modules emitted as `<link rel="modulepreload" href="...">`.
+    pub preload_modules: Vec<str> = []
 }
 
 pub fn Head.new(title: str) -> Head {
@@ -86,6 +92,7 @@ pub fn Head.stylesheet(mut h: Head, href: str) { h.stylesheets.push(href.clone()
 pub fn Head.style(mut h: Head, css: str) { h.inline_css.push(css.clone()) }
 pub fn Head.add_json_ld(mut h: Head, json: str) { h.json_ld.push(json.clone()) }
 pub fn Head.module_script(mut h: Head, src: str) { h.module_scripts.push(src.clone()) }
+pub fn Head.modulepreload(mut h: Head, href: str) { h.preload_modules.push(href.clone()) }
 
 pub fn Head.import_map(mut h: Head, specifier: str, url: str) {
     h.imports.push(ImportEntry { specifier: specifier.clone(), url: url.clone() })
@@ -184,6 +191,9 @@ pub fn Document.render(d: Document) -> str {
         push_escaped(mut out, d.html_class)
         out.push_byte('"')
     }
+    if d.head.theme_init && d.head.strict_csp {
+        out.push_str(" data-bw-theme-init=\"1\"")
+    }
     out.push_str(">\n<head>\n<meta charset=\"utf-8\">\n")
     render_head(d.head, d.tier, d.has_holes, mut out)
     out.push_str("</head>\n<body")
@@ -195,11 +205,7 @@ pub fn Document.render(d: Document) -> str {
     out.push_str(">\n")
     out.push_str(d.body_html)
     out.push_byte('\n')
-    if (d.tier is .Ops || d.tier is .Wasm) && !d.runtime_src.is_empty() {
-        out.push_str("<script type=\"module\" src=\"")
-        push_escaped(mut out, d.runtime_src)
-        out.push_str("\"></script>\n")
-    }
+    // Capability shims (module_scripts) must execute BEFORE blood-dom.js boots islands.
     for i in 0..d.head.module_scripts.len() {
         let src = d.head.module_scripts[i]
         if is_safe_url(src) {
@@ -207,6 +213,11 @@ pub fn Document.render(d: Document) -> str {
             push_escaped(mut out, src)
             out.push_str("\"></script>\n")
         }
+    }
+    if (d.tier is .Ops || d.tier is .Wasm) && !d.runtime_src.is_empty() {
+        out.push_str("<script type=\"module\" src=\"")
+        push_escaped(mut out, d.runtime_src)
+        out.push_str("\"></script>\n")
     }
     out.push_str("</body>\n</html>\n")
     std.text.from_utf8_lossy(out.view_of())
@@ -283,6 +294,14 @@ priv fn render_head(h: Head, tier: Tier, has_holes: bool, mut out: std.bytes.Byt
         let m = h.metas[i]
         push_meta(mut out, m.is_property, m.key, m.content)
     }
+    for i in 0..h.preload_modules.len() {
+        let href = h.preload_modules[i]
+        if is_safe_url(href) {
+            out.push_str("<link rel=\"modulepreload\" href=\"")
+            push_escaped(mut out, href)
+            out.push_str("\">\n")
+        }
+    }
     for i in 0..h.stylesheets.len() {
         let href = h.stylesheets[i]
         if is_safe_url(href) {
@@ -301,7 +320,9 @@ priv fn render_head(h: Head, tier: Tier, has_holes: bool, mut out: std.bytes.Byt
         out.push_str("</style>\n")
     }
     if !h.imports.is_empty() {
-        out.push_str("<script type=\"importmap\">{\"imports\":{")
+        out.push_str("<script type=\"importmap\"")
+        doc_push_nonce(mut out, h.nonce)
+        out.push_str(">{\"imports\":{")
         for i in 0..h.imports.len() {
             if i > 0u64 { out.push_byte(',') }
             let e = h.imports[i]
@@ -318,14 +339,37 @@ priv fn render_head(h: Head, tier: Tier, has_holes: bool, mut out: std.bytes.Byt
         out.push_str(escape_script_json(h.json_ld[i]))
         out.push_str("</script>\n")
     }
-    if h.theme_init {
-        out.push_str("<script>try{var t=localStorage.getItem('bw-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>\n")
+    if h.theme_init && !h.strict_csp {
+        out.push_str("<script")
+        doc_push_nonce(mut out, h.nonce)
+        out.push_str(">try{var t=localStorage.getItem('bw-theme');if(t)document.documentElement.dataset.theme=t}catch(e){}</script>\n")
     }
-    if has_holes {
-        out.push_str(stream_swap_script())
+    if has_holes && !h.strict_csp {
+        out.push_str(doc_script_with_nonce(stream_swap_script(), h.nonce))
     }
-    if tier is .Wasm {
+    if tier is .Wasm && !h.strict_csp {
         // JSAction-style early-click queue so clicks on lazy islands before blood-dom.js loads are replayed.
-        out.push_str("<script>window.__bw_q=[];document.addEventListener('click',function(e){if(window.__bw_ready)return;var el=e.target&&e.target.closest&&e.target.closest('[data-bw-island]');if(el)window.__bw_q.push([el,e.target])},true)</script>\n")
+        out.push_str("<script")
+        doc_push_nonce(mut out, h.nonce)
+        out.push_str(">window.__bw_q=[];document.addEventListener('click',function(e){if(window.__bw_ready)return;var el=e.target&&e.target.closest&&e.target.closest('[data-bw-island]');if(el)window.__bw_q.push([el,e.target])},true)</script>\n")
     }
+}
+
+priv fn doc_push_nonce(mut out: std.bytes.Bytes, nonce: str) {
+    if nonce.is_empty() { return }
+    out.push_str(" nonce=\"")
+    push_escaped(mut out, nonce)
+    out.push_byte('"')
+}
+
+priv fn doc_script_with_nonce(script: str, nonce: str) -> str {
+    if nonce.is_empty() { return script.clone() }
+    let prefix = "<script>"
+    if !script.starts_with(prefix) { return script.clone() }
+    let out = std.bytes.Bytes.with_capacity(script.len() + nonce.len() + 16u64)
+    out.push_str("<script")
+    doc_push_nonce(mut out, nonce)
+    out.push_byte('>')
+    out.push_str(script[prefix.len()..script.len()].clone())
+    std.text.from_utf8_lossy(out.view_of())
 }

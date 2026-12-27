@@ -2,10 +2,22 @@
 /// revision-stamp (`rev`) subtree memoization.
 namespace web
 
+/// Pre-indexed adjacency over one `View<Msg>` (CSR linked lists) so every diff/render pass is O(N).
+priv struct DiffIndex {
+    priv first_child: Vec<u64>
+    priv next_sib: Vec<u64>
+    priv first_attr: Vec<u64>
+    priv next_attr: Vec<u64>
+    priv first_bind: Vec<u64>
+    priv next_bind: Vec<u64>
+    priv none: u64
+}
+
 /// Renders a `View<Msg>` to an escaped HTML string.
 pub fn View.render_html<Msg>(v: View<Msg>, mode: HtmlMode) -> str {
     let out = std.bytes.Bytes.new()
-    render_children(v, ROOT_ID, "", mode, mut out)
+    let idx = diff_build_index(v)
+    render_children_idx(v, idx, ROOT_ID, "", mode, mut out)
     std.text.from_utf8_lossy(out.view_of())
 }
 
@@ -85,8 +97,10 @@ pub fn Reconciler.resume<Msg>(mut r: Reconciler<Msg>, move next: View<Msg>, mut 
 pub fn Reconciler.update<Msg>(mut r: Reconciler<Msg>, move next: View<Msg>, mut ops: OpBuf) {
     let new_ids: Vec<u32> = Vec.with_capacity<u32>(next.nodes.len())
     for _ in 0..next.nodes.len() { new_ids.push(0u32) }
+    let pidx = diff_build_index(r.current)
+    let nidx = diff_build_index(next)
     let next_id: u32 = r.next_dom_id
-    reconcile_children(r.current, r.dom_ids, next, mut new_ids, mut next_id, ROOT_ID, ROOT_ID, ROOT_ID, mut ops)
+    reconcile_children(r.current, pidx, r.dom_ids, next, nidx, mut new_ids, mut next_id, ROOT_ID, ROOT_ID, ROOT_ID, mut ops)
     r.next_dom_id = next_id
     r.dom_ids = move new_ids
     r.current = move next
@@ -103,8 +117,90 @@ pub fn diff<Msg>(prev: View<Msg>, next: View<Msg>, mut ops: OpBuf) {
     }
     let new_ids: Vec<u32> = Vec.with_capacity<u32>(next.nodes.len())
     for _ in 0..next.nodes.len() { new_ids.push(0u32) }
+    let pidx = diff_build_index(prev)
+    let nidx = diff_build_index(next)
     let next_id: u32 = max_id + 1u32
-    reconcile_children(prev, prev_ids, next, mut new_ids, mut next_id, ROOT_ID, ROOT_ID, ROOT_ID, mut ops)
+    reconcile_children(prev, pidx, prev_ids, next, nidx, mut new_ids, mut next_id, ROOT_ID, ROOT_ID, ROOT_ID, mut ops)
+}
+
+priv fn diff_build_index<Msg>(v: View<Msg>) -> DiffIndex {
+    let max_id: u64 = 0u64
+    for i in 0..v.nodes.len() {
+        let id = v.nodes[i].id.to_u64()
+        if id > max_id { max_id = id }
+    }
+    let count: u64 = max_id + 1u64
+    let none: u64 = std.u64.MAX
+
+    let first_child: Vec<u64> = Vec.with_capacity<u64>(count)
+    let last_child: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        first_child.push(none)
+        last_child.push(none)
+    }
+    let next_sib: Vec<u64> = Vec.with_capacity<u64>(v.nodes.len())
+    for _ in 0..v.nodes.len() { next_sib.push(none) }
+    for i in 0..v.nodes.len() {
+        let parent: u64 = v.nodes[i].parent.to_u64()
+        if parent >= count { continue }
+        if first_child[parent] == none {
+            first_child[parent] = i
+        } else {
+            let lc: u64 = last_child[parent]
+            next_sib[lc] = i
+        }
+        last_child[parent] = i
+    }
+
+    let first_attr: Vec<u64> = Vec.with_capacity<u64>(count)
+    let last_attr: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        first_attr.push(none)
+        last_attr.push(none)
+    }
+    let next_attr: Vec<u64> = Vec.with_capacity<u64>(v.attrs.len())
+    for _ in 0..v.attrs.len() { next_attr.push(none) }
+    for i in 0..v.attrs.len() {
+        let node: u64 = v.attrs[i].node.to_u64()
+        if node >= count { continue }
+        if first_attr[node] == none {
+            first_attr[node] = i
+        } else {
+            let la: u64 = last_attr[node]
+            next_attr[la] = i
+        }
+        last_attr[node] = i
+    }
+
+    let first_bind: Vec<u64> = Vec.with_capacity<u64>(count)
+    let last_bind: Vec<u64> = Vec.with_capacity<u64>(count)
+    for _ in 0..count {
+        first_bind.push(none)
+        last_bind.push(none)
+    }
+    let next_bind: Vec<u64> = Vec.with_capacity<u64>(v.bindings.len())
+    for _ in 0..v.bindings.len() { next_bind.push(none) }
+    for i in 0..v.bindings.len() {
+        let node: u64 = v.bindings[i].node.to_u64()
+        if node >= count { continue }
+        if first_bind[node] == none {
+            first_bind[node] = i
+        } else {
+            let lb: u64 = last_bind[node]
+            next_bind[lb] = i
+        }
+        last_bind[node] = i
+    }
+
+    DiffIndex {
+        first_child,
+        next_sib,
+        first_attr,
+        next_attr,
+        first_bind,
+        next_bind,
+        none,
+    }
 }
 
 priv fn emit_create_node(n: Node, did: u32, mut ops: OpBuf) {
@@ -138,16 +234,19 @@ priv fn same_node_shape(a: Node, b: Node) -> bool {
     }
 }
 
-priv fn collect_children<Msg>(v: View<Msg>, parent: u32) -> Vec<u64> {
+priv fn diff_children_of(idx: DiffIndex, parent: u32) -> Vec<u64> {
     let out: Vec<u64> = []
-    for i in 0..v.nodes.len() {
-        if v.nodes[i].parent == parent { out.push(i) }
+    let ci: u64 = idx.first_child[parent.to_u64()]
+    while ci != idx.none {
+        out.push(ci)
+        ci = idx.next_sib[ci]
     }
     out
 }
 
 priv fn create_subtree<Msg>(
     next: View<Msg>,
+    idx: DiffIndex,
     ni: u64,
     mut new_ids: Vec<u32>,
     mut next_dom_id: u32,
@@ -158,89 +257,120 @@ priv fn create_subtree<Msg>(
     next_dom_id += 1u32
     new_ids[ni] = did
     emit_create_node(n, did, mut ops)
-    for i in 0..next.attrs.len() {
-        let a = next.attrs[i]
-        if a.node == n.id { emit_attr(a, did, mut ops) }
+    let ai: u64 = idx.first_attr[n.id.to_u64()]
+    while ai != idx.none {
+        emit_attr(next.attrs[ai], did, mut ops)
+        ai = idx.next_attr[ai]
     }
-    for i in 0..next.bindings.len() {
-        let b = next.bindings[i]
-        if b.node == n.id { ops.bind_event(did, b.kind, i.to_u32()) }
+    let bi: u64 = idx.first_bind[n.id.to_u64()]
+    while bi != idx.none {
+        let b = next.bindings[bi]
+        ops.bind_event(did, b.kind, bi.to_u32())
+        bi = idx.next_bind[bi]
     }
     if n.kind is .Element || n.kind is .Svg {
-        for ci in 0..next.nodes.len() {
-            if next.nodes[ci].parent == n.id {
-                let cdid = create_subtree(next, ci, mut new_ids, mut next_dom_id, mut ops)
-                ops.append(did, cdid)
-            }
+        let ci: u64 = idx.first_child[n.id.to_u64()]
+        while ci != idx.none {
+            let cdid = create_subtree(next, idx, ci, mut new_ids, mut next_dom_id, mut ops)
+            ops.append(did, cdid)
+            ci = idx.next_sib[ci]
         }
     }
     did
 }
 
-priv fn diff_node_attrs<Msg>(prev: View<Msg>, pid: u32, next: View<Msg>, nid: u32, did: u32, mut ops: OpBuf) {
-    for i in 0..prev.attrs.len() {
-        let pa = prev.attrs[i]
-        if pa.node != pid { continue }
-        if !find_attr_exists(next, nid, pa.name, pa.is_prop) {
+priv fn diff_node_attrs<Msg>(
+    prev: View<Msg>,
+    pidx: DiffIndex,
+    pid: u32,
+    next: View<Msg>,
+    nidx: DiffIndex,
+    nid: u32,
+    did: u32,
+    mut ops: OpBuf,
+) {
+    let ai: u64 = pidx.first_attr[pid.to_u64()]
+    while ai != pidx.none {
+        let pa = prev.attrs[ai]
+        if !diff_attr_exists(next, nidx, nid, pa.name, pa.is_prop) {
             if pa.is_prop && pa.is_bool {
                 ops.set_prop_bool(did, pa.name, false)
             } else if !pa.is_prop {
                 ops.remove_attr(did, pa.name)
             }
         }
+        ai = pidx.next_attr[ai]
     }
-    for i in 0..next.attrs.len() {
-        let na = next.attrs[i]
-        if na.node != nid { continue }
-        if !find_attr_same(prev, pid, na) {
+    let aj: u64 = nidx.first_attr[nid.to_u64()]
+    while aj != nidx.none {
+        let na = next.attrs[aj]
+        if !diff_attr_same(prev, pidx, pid, na) {
             emit_attr(na, did, mut ops)
         }
+        aj = nidx.next_attr[aj]
     }
 }
 
-priv fn find_attr_exists<Msg>(v: View<Msg>, nid: u32, name: str, is_prop: bool) -> bool {
-    for i in 0..v.attrs.len() {
-        let a = v.attrs[i]
-        if a.node == nid && a.is_prop == is_prop && a.name == name { return true }
+priv fn diff_attr_exists<Msg>(v: View<Msg>, idx: DiffIndex, nid: u32, name: str, is_prop: bool) -> bool {
+    let ai: u64 = idx.first_attr[nid.to_u64()]
+    while ai != idx.none {
+        let a = v.attrs[ai]
+        if a.is_prop == is_prop && a.name == name { return true }
+        ai = idx.next_attr[ai]
     }
     false
 }
 
-priv fn find_attr_same<Msg>(v: View<Msg>, nid: u32, want: Attr) -> bool {
-    for i in 0..v.attrs.len() {
-        let a = v.attrs[i]
-        if a.node == nid && a.is_prop == want.is_prop && a.is_bool == want.is_bool && a.name == want.name {
+priv fn diff_attr_same<Msg>(v: View<Msg>, idx: DiffIndex, nid: u32, want: Attr) -> bool {
+    let ai: u64 = idx.first_attr[nid.to_u64()]
+    while ai != idx.none {
+        let a = v.attrs[ai]
+        if a.is_prop == want.is_prop && a.is_bool == want.is_bool && a.name == want.name {
             return a.val == want.val
         }
+        ai = idx.next_attr[ai]
     }
     false
 }
 
-priv fn diff_node_bindings<Msg>(prev: View<Msg>, pid: u32, next: View<Msg>, nid: u32, did: u32, mut ops: OpBuf) {
-    for i in 0..prev.bindings.len() {
-        let pb = prev.bindings[i]
-        if pb.node != pid { continue }
-        if find_binding_slot(next, nid, pb.kind) is .None {
+priv fn diff_node_bindings<Msg>(
+    prev: View<Msg>,
+    pidx: DiffIndex,
+    pid: u32,
+    next: View<Msg>,
+    nidx: DiffIndex,
+    nid: u32,
+    did: u32,
+    mut ops: OpBuf,
+) {
+    let bi: u64 = pidx.first_bind[pid.to_u64()]
+    while bi != pidx.none {
+        let pb = prev.bindings[bi]
+        if diff_find_binding_slot(next, nidx, nid, pb.kind) is .None {
             ops.unbind_event(did, pb.kind)
         }
+        bi = pidx.next_bind[bi]
     }
-    for i in 0..next.bindings.len() {
-        let nb = next.bindings[i]
-        if nb.node != nid { continue }
-        let slot = i.to_u32()
-        match find_binding_slot(prev, pid, nb.kind) {
+    let bj: u64 = nidx.first_bind[nid.to_u64()]
+    while bj != nidx.none {
+        let nb = next.bindings[bj]
+        let slot = bj.to_u32()
+        match diff_find_binding_slot(prev, pidx, pid, nb.kind) {
             .Some(old_slot) => {
                 if old_slot != slot { ops.bind_event(did, nb.kind, slot) }
             }
             .None => ops.bind_event(did, nb.kind, slot),
         }
+        bj = nidx.next_bind[bj]
     }
 }
 
-priv fn find_binding_slot<Msg>(v: View<Msg>, nid: u32, kind: u8) -> Option<u32> {
-    for i in 0..v.bindings.len() {
-        let b = v.bindings[i]
-        if b.node == nid && b.kind == kind { return .Some(i.to_u32()) }
+priv fn diff_find_binding_slot<Msg>(v: View<Msg>, idx: DiffIndex, nid: u32, kind: u8) -> Option<u32> {
+    let bi: u64 = idx.first_bind[nid.to_u64()]
+    while bi != idx.none {
+        let b = v.bindings[bi]
+        if b.kind == kind { return .Some(bi.to_u32()) }
+        bi = idx.next_bind[bi]
     }
     .None
 }
@@ -249,8 +379,10 @@ priv fn find_binding_slot<Msg>(v: View<Msg>, nid: u32, kind: u8) -> Option<u32> 
 /// Still refreshes binding slots if earlier siblings shifted `next.bindings` indices.
 priv fn carry_memo_subtree<Msg>(
     prev: View<Msg>,
+    pidx: DiffIndex,
     prev_ids: Vec<u32>,
     next: View<Msg>,
+    nidx: DiffIndex,
     mut new_ids: Vec<u32>,
     pi: u64,
     ni: u64,
@@ -260,12 +392,12 @@ priv fn carry_memo_subtree<Msg>(
     let nn = next.nodes[ni]
     let did = prev_ids[pi]
     new_ids[ni] = did
-    diff_node_bindings(prev, pn.id, next, nn.id, did, mut ops)
-    let pk = collect_children(prev, pn.id)
-    let nk = collect_children(next, nn.id)
+    diff_node_bindings(prev, pidx, pn.id, next, nidx, nn.id, did, mut ops)
+    let pk = diff_children_of(pidx, pn.id)
+    let nk = diff_children_of(nidx, nn.id)
     if pk.len() != nk.len() { return false }
     for i in 0..pk.len() {
-        if !carry_memo_subtree(prev, prev_ids, next, mut new_ids, pk[i], nk[i], mut ops) {
+        if !carry_memo_subtree(prev, pidx, prev_ids, next, nidx, mut new_ids, pk[i], nk[i], mut ops) {
             return false
         }
     }
@@ -274,8 +406,10 @@ priv fn carry_memo_subtree<Msg>(
 
 priv fn reconcile_children<Msg>(
     prev: View<Msg>,
+    pidx: DiffIndex,
     prev_ids: Vec<u32>,
     next: View<Msg>,
+    nidx: DiffIndex,
     mut new_ids: Vec<u32>,
     mut next_dom_id: u32,
     prev_parent: u32,
@@ -283,13 +417,32 @@ priv fn reconcile_children<Msg>(
     parent_did: u32,
     mut ops: OpBuf,
 ) {
-    let pk = collect_children(prev, prev_parent)
-    let nk = collect_children(next, next_parent)
+    let pk = diff_children_of(pidx, prev_parent)
+    let nk = diff_children_of(nidx, next_parent)
     let plen = pk.len()
     let nlen = nk.len()
 
     let p_used: Vec<bool> = Vec.with_capacity<bool>(plen)
     for _ in 0..plen { p_used.push(false) }
+
+    // For keyed lists > 8 children, build a key -> prev child index map once (O(N) matching).
+    let key_map = Map.new<str, u64>()
+    let use_keys: bool = false
+    if plen > 8u64 {
+        let unique: bool = true
+        for i in 0..plen {
+            let k = prev.nodes[pk[i]].key
+            if !k.is_empty() {
+                if key_map.contains(k) {
+                    unique = false
+                    break
+                }
+                key_map.insert(k.clone(), i)
+                use_keys = true
+            }
+        }
+        if !unique { use_keys = false }
+    }
 
     // For each `j` in `0..nlen`, matched index in `pk`, or `plen` if newly created.
     let matched: Vec<u64> = Vec.with_capacity<u64>(nlen)
@@ -299,12 +452,23 @@ priv fn reconcile_children<Msg>(
         let nn = next.nodes[nk[j]]
         let found: u64 = plen
         if !nn.key.is_empty() {
-            for i in 0..plen {
-                if !p_used[i] {
-                    let pn = prev.nodes[pk[i]]
-                    if pn.key == nn.key && same_node_shape(pn, nn) {
-                        found = i
-                        break
+            if use_keys {
+                match key_map.lookup(nn.key) {
+                    .Some(mi) => {
+                        if !p_used[mi] && same_node_shape(prev.nodes[pk[mi]], nn) {
+                            found = mi
+                        }
+                    }
+                    .None => { found = plen }
+                }
+            } else {
+                for i in 0..plen {
+                    if !p_used[i] {
+                        let pn = prev.nodes[pk[i]]
+                        if pn.key == nn.key && same_node_shape(pn, nn) {
+                            found = i
+                            break
+                        }
                     }
                 }
             }
@@ -342,20 +506,20 @@ priv fn reconcile_children<Msg>(
             let did = prev_ids[pi]
             new_ids[ni] = did
             if pn.rev != 0u64 && pn.rev == nn.rev {
-                let ok = carry_memo_subtree(prev, prev_ids, next, mut new_ids, pi, ni, mut ops)
+                let ok = carry_memo_subtree(prev, pidx, prev_ids, next, nidx, mut new_ids, pi, ni, mut ops)
                 if ok { continue }
             }
             match nn.kind {
                 .Text => { if pn.value != nn.value { ops.set_text(did, nn.value) } }
                 .RawHtml => { if pn.value != nn.value { ops.set_html_trusted(did, nn.value) } }
                 .Element | .Svg => {
-                    diff_node_attrs(prev, pn.id, next, nn.id, did, mut ops)
-                    diff_node_bindings(prev, pn.id, next, nn.id, did, mut ops)
-                    reconcile_children(prev, prev_ids, next, mut new_ids, mut next_dom_id, pn.id, nn.id, did, mut ops)
+                    diff_node_attrs(prev, pidx, pn.id, next, nidx, nn.id, did, mut ops)
+                    diff_node_bindings(prev, pidx, pn.id, next, nidx, nn.id, did, mut ops)
+                    reconcile_children(prev, pidx, prev_ids, next, nidx, mut new_ids, mut next_dom_id, pn.id, nn.id, did, mut ops)
                 }
             }
         } else {
-            let _ = create_subtree(next, ni, mut new_ids, mut next_dom_id, mut ops)
+            let _ = create_subtree(next, nidx, ni, mut new_ids, mut next_dom_id, mut ops)
         }
     }
 
@@ -383,10 +547,17 @@ priv fn reconcile_children<Msg>(
     }
 }
 
-priv fn render_children<Msg>(v: View<Msg>, parent: u32, parent_tag: str, mode: HtmlMode, mut out: std.bytes.Bytes) {
-    for i in 0..v.nodes.len() {
-        let n = v.nodes[i]
-        if n.parent != parent { continue }
+priv fn render_children_idx<Msg>(
+    v: View<Msg>,
+    idx: DiffIndex,
+    parent: u32,
+    parent_tag: str,
+    mode: HtmlMode,
+    mut out: std.bytes.Bytes,
+) {
+    let ci: u64 = idx.first_child[parent.to_u64()]
+    while ci != idx.none {
+        let n = v.nodes[ci]
         match n.kind {
             .RawHtml => out.push_str(n.value),
             .Text => {
@@ -408,9 +579,9 @@ priv fn render_children<Msg>(v: View<Msg>, parent: u32, parent_tag: str, mode: H
                     out.push_u64(n.id.to_u64())
                     out.push_byte('"')
                 }
-                for j in 0..v.attrs.len() {
-                    let a = v.attrs[j]
-                    if a.node != n.id { continue }
+                let ai: u64 = idx.first_attr[n.id.to_u64()]
+                while ai != idx.none {
+                    let a = v.attrs[ai]
                     if a.is_bool {
                         if !a.is_prop || a.val == "1" {
                             out.push_byte(' ')
@@ -423,15 +594,17 @@ priv fn render_children<Msg>(v: View<Msg>, parent: u32, parent_tag: str, mode: H
                         push_escaped(mut out, a.val)
                         out.push_byte('"')
                     }
+                    ai = idx.next_attr[ai]
                 }
                 out.push_byte('>')
                 if !is_void_tag(n.value) {
-                    render_children(v, n.id, n.value, mode, mut out)
+                    render_children_idx(v, idx, n.id, n.value, mode, mut out)
                     out.push_str("</")
                     out.push_str(n.value)
                     out.push_byte('>')
                 }
             }
         }
+        ci = idx.next_sib[ci]
     }
 }

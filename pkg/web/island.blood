@@ -22,19 +22,44 @@ pub fn IslandHost.new<State, Msg>(move state: State) -> IslandHost<State, Msg> {
 pub fn IslandHost.mount<State, Msg>(mut h: IslandHost<State, Msg>, move v: View<Msg>, mut out: [u8]) -> u32 {
     h.ops.clear()
     h.rec.mount(move v, mut h.ops)
+    h.cmds.emit_into(mut h.ops)
+    h.clear_effects()
     h.ops.write_into(mut out)
 }
 
 pub fn IslandHost.resume<State, Msg>(mut h: IslandHost<State, Msg>, move v: View<Msg>, mut out: [u8]) -> u32 {
     h.ops.clear()
     h.rec.resume(move v, mut h.ops)
+    h.cmds.emit_into(mut h.ops)
+    h.clear_effects()
     h.ops.write_into(mut out)
 }
 
 pub fn IslandHost.commit<State, Msg>(mut h: IslandHost<State, Msg>, move next: View<Msg>, mut out: [u8]) -> u32 {
     h.ops.clear()
     h.rec.update(move next, mut h.ops)
+    h.cmds.emit_into(mut h.ops)
+    h.clear_effects()
     h.ops.write_into(mut out)
+}
+
+/// Emits only the queued host commands and event-control ops without reconciling the DOM.
+pub fn IslandHost.emit_cmds_only<State, Msg>(mut h: IslandHost<State, Msg>, mut out: [u8]) -> u32 {
+    h.ops.clear()
+    h.cmds.emit_into(mut h.ops)
+    h.clear_effects()
+    h.ops.write_into(mut out)
+}
+
+/// Moves the queued follow-up messages out of the host so islands can drain them in a loop.
+pub fn IslandHost.take_queued<State, Msg: std.Storable>(mut h: IslandHost<State, Msg>) -> Vec<Msg> {
+    std.mem.replace(mut h.cmds.queued, [])
+}
+
+priv fn IslandHost.clear_effects<State, Msg>(mut h: IslandHost<State, Msg>) {
+    h.cmds.host.clear()
+    h.cmds.prevent_def = false
+    h.cmds.stop_prop = false
 }
 
 /// Copies the last encoded `BWOP` batch into a newly grown caller buffer without re-running `on`.
