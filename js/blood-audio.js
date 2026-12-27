@@ -12,6 +12,16 @@ let visibilityHooked = false;
 
 const buffers = new Map(); // sample id -> AudioBuffer
 const voices = new Map(); // voice id -> { voiceId, id, src, gain, panner, retired }
+const pendingUrls = new Map(); // sample id -> Promise (in-flight load_url fetch/decode)
+const queuedPlays = new Map(); // sample id -> queued play requests awaiting decode
+const td = new TextDecoder("utf-8");
+
+let workletNode = null;
+let workletGain = null;
+let workletToken = 0;
+let workletReleasePending = false;
+const workletModules = new WeakMap(); // AudioContext -> Map<url, Promise>
+const workletWasm = new Map(); // wasm url -> Promise<WebAssembly.Module>
 
 function audioCtor() {
   if (typeof window !== "undefined") {
@@ -149,6 +159,12 @@ function clampRate(rate) {
 }
 
 function stopVoice(voiceId, fadeS) {
+  for (const [sid, q] of queuedPlays) {
+    const next = q.filter((it) => it.voiceId !== voiceId);
+    if (next.length === q.length) continue;
+    if (next.length) queuedPlays.set(sid, next);
+    else queuedPlays.delete(sid);
+  }
   const v = voices.get(voiceId);
   if (!v) return;
   voices.delete(voiceId);
@@ -169,6 +185,14 @@ function stopVoice(voiceId, fadeS) {
 }
 
 function playSound(id, voiceId, gain, rate, pan, loopOn, delayS) {
+  if (pendingUrls.has(id) && !buffers.has(id)) {
+    let q = queuedPlays.get(id);
+    if (!q) q = [];
+    q = q.filter((it) => it.voiceId !== voiceId);
+    q.push({ voiceId, gain, rate, pan, loopOn, delayS });
+    queuedPlays.set(id, q);
+    return;
+  }
   const c = ensureContext();
   if (!c) return;
   const buf = buffers.get(id);
@@ -218,6 +242,8 @@ function setVoiceRate(voiceId, rate, rampS) {
 
 function unloadSample(id) {
   buffers.delete(id);
+  pendingUrls.delete(id);
+  queuedPlays.delete(id);
   const victims = [];
   for (const [vid, v] of voices) {
     if (v.id === id) victims.push(vid);
@@ -225,7 +251,176 @@ function unloadSample(id) {
   for (const vid of victims) stopVoice(vid, 0);
 }
 
-export function applyAudio(bytes) {
+function loadUrl(id, url) {
+  if (!url) return;
+  if (pendingUrls.has(id) || buffers.has(id)) return;
+  const c = ensureContext();
+  if (!c) return;
+  const fetchFn = (typeof window !== "undefined" && window.fetch) || (typeof fetch !== "undefined" ? fetch : null);
+  if (typeof fetchFn !== "function") return;
+  let p;
+  p = Promise.resolve(fetchFn(url))
+    .then((res) => {
+      if (!res || res.ok === false) throw new Error("audio fetch failed");
+      return res.arrayBuffer();
+    })
+    .then((ab) => c.decodeAudioData(ab))
+    .then((buf) => {
+      if (pendingUrls.get(id) !== p) return;
+      pendingUrls.delete(id);
+      buffers.set(id, buf);
+      const q = queuedPlays.get(id);
+      queuedPlays.delete(id);
+      if (q) {
+        for (const it of q) playSound(id, it.voiceId, it.gain, it.rate, it.pan, it.loopOn, it.delayS);
+      }
+    })
+    .catch(() => {
+      if (pendingUrls.get(id) === p) {
+        pendingUrls.delete(id);
+        queuedPlays.delete(id);
+      }
+    });
+  pendingUrls.set(id, p);
+}
+
+function cleanupWorkletNode(node) {
+  if (workletNode === node) workletNode = null;
+  if (node) {
+    try { node.port.onmessage = null; } catch {}
+    try { node.disconnect(); } catch {}
+  }
+  if (workletGain) {
+    try { workletGain.disconnect(); } catch {}
+    workletGain = null;
+  }
+}
+
+function stopWorklet() {
+  workletToken++;
+  workletReleasePending = false;
+  const n = workletNode;
+  if (n) {
+    try { n.port.postMessage({ type: "stop" }); } catch {}
+  }
+  cleanupWorkletNode(n);
+}
+
+function addWorkletModule(c, url) {
+  let m = workletModules.get(c);
+  if (!m) { m = new Map(); workletModules.set(c, m); }
+  if (m.has(url)) return m.get(url);
+  const p = Promise.resolve().then(() => c.audioWorklet.addModule(url)).catch((err) => {
+    if (m.get(url) === p) m.delete(url);
+    throw err;
+  });
+  m.set(url, p);
+  return p;
+}
+
+function loadWorkletWasm(url) {
+  if (workletWasm.has(url)) return workletWasm.get(url);
+  const fetchFn = (typeof window !== "undefined" && window.fetch) || (typeof fetch !== "undefined" ? fetch : null);
+  if (typeof fetchFn !== "function") return Promise.reject(new Error("fetch unavailable"));
+  const p = Promise.resolve(fetchFn(url))
+    .then((res) => {
+      if (!res || res.ok === false) throw new Error("wasm fetch failed: " + url);
+      return res.arrayBuffer();
+    })
+    .then((ab) => WebAssembly.compile(ab))
+    .catch((err) => {
+      if (workletWasm.get(url) === p) workletWasm.delete(url);
+      throw err;
+    });
+  workletWasm.set(url, p);
+  return p;
+}
+
+function startWorklet(workletUrl, wasmUrl, trackId, variantId, phaseId, gain, onMsg) {
+  stopWorklet();
+  const token = workletToken;
+  const c = ensureContext();
+  if (!c) { onMsg?.("x:no audio context"); return; }
+  unlockAudio();
+  (async () => {
+    try {
+      if (typeof c.audioWorklet?.addModule !== "function") throw new Error("AudioWorklet unavailable");
+      await addWorkletModule(c, workletUrl);
+      const wasmModule = await loadWorkletWasm(wasmUrl);
+      if (token !== workletToken) return;
+      const node = new AudioWorkletNode(c, "blood-wasm-seq", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        processorOptions: { wasmModule, sampleRate: c.sampleRate, trackId, variantId, phaseId, autoStart: true },
+      });
+      const g = c.createGain();
+      g.gain.value = Number.isFinite(gain) ? gain : 1;
+      node.connect(g);
+      g.connect(master);
+      workletNode = node;
+      workletGain = g;
+      if (workletReleasePending) {
+        workletReleasePending = false;
+        try { node.port.postMessage({ type: "release" }); } catch {}
+      }
+      node.port.onmessage = (e) => {
+        const msg = e.data;
+        if (!msg || token !== workletToken) return;
+        switch (msg.type) {
+          case "events":
+            onMsg?.("e:" + (msg.ev || []).join(",") + "|" + (msg.m || []).join(","));
+            break;
+          case "meters":
+            onMsg?.("m:" + (msg.m || []).join(","));
+            break;
+          case "released":
+            onMsg?.("r");
+            cleanupWorkletNode(node);
+            break;
+          case "error":
+            onMsg?.("x:" + (msg.message || "worklet error"));
+            cleanupWorkletNode(node);
+            break;
+        }
+      };
+      node.onprocessorerror = () => {
+        if (token !== workletToken) return;
+        onMsg?.("x:worklet processor error");
+        cleanupWorkletNode(node);
+      };
+    } catch (err) {
+      if (token === workletToken) onMsg?.("x:" + String(err?.message || err));
+    }
+  })();
+}
+
+function workletCmd(cmd, a, b) {
+  if (cmd === 0) { stopWorklet(); return; }
+  if (cmd === 6) {
+    if (workletGain) workletGain.gain.value = a / 1000;
+    return;
+  }
+  if (cmd === 1) {
+    if (workletNode) {
+      try { workletNode.port.postMessage({ type: "release" }); } catch {}
+    } else {
+      workletReleasePending = true;
+    }
+    return;
+  }
+  if (!workletNode) return;
+  try {
+    switch (cmd) {
+      case 2: workletNode.port.postMessage({ type: "jump", phaseId: a }); break;
+      case 3: workletNode.port.postMessage({ type: "start", trackId: a, phaseId: b }); break;
+      case 4: workletNode.port.postMessage({ type: "setVariant", variantId: a }); break;
+      case 5: workletNode.port.postMessage({ type: "stepLead" }); break;
+    }
+  } catch {}
+}
+
+export function applyAudio(bytes, onMsg) {
   if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (bytes.byteLength < 16 || dv.getUint32(0, true) !== MAGIC) {
@@ -246,6 +441,11 @@ export function applyAudio(bytes) {
   };
   const f = () => { const v = dv.getFloat32(p, true); p += 4; return v; };
   const u8 = () => bytes[p++];
+  const strAt = (off, len) => {
+    const base = opsEnd + off;
+    if (base + len > bytes.byteLength) return "";
+    return td.decode(bytes.subarray(base, base + len));
+  };
 
   let count = 0;
   while (p < opsEnd) {
@@ -291,6 +491,25 @@ export function applyAudio(bytes) {
       case 9: // unload
         unloadSample(u());
         break;
+      case 10: { // load_url
+        const id = u(), off = u(), len = u();
+        loadUrl(id, strAt(off, len));
+        break;
+      }
+      case 11: { // worklet_start
+        const off1 = u(), len1 = u(), off2 = u(), len2 = u();
+        const trackId = dv.getUint32(p, true); p += 4;
+        const variantId = dv.getUint32(p, true); p += 4;
+        const phaseId = dv.getUint32(p, true); p += 4;
+        const gain = f();
+        startWorklet(strAt(off1, len1), strAt(off2, len2), trackId, variantId, phaseId, gain, onMsg);
+        break;
+      }
+      case 12: { // worklet_cmd
+        const cmd = u(), a = u(), b = u();
+        workletCmd(cmd, a, b);
+        break;
+      }
       default:
         throw new Error("blood-audio: unknown BWAU op " + op);
     }

@@ -30,6 +30,10 @@ const OP_DELETE_BUFFER = 25;
 const OP_DELETE_TEXTURE = 26;
 const OP_UNIFORM_1FV = 27;
 const OP_UNIFORM_4FV = 28;
+const OP_BIND_ATTRIB_INSTANCED = 29;
+const OP_DRAW_ARRAYS_INSTANCED = 30;
+const OP_CREATE_TEXTURE_3D_R8 = 31;
+const OP_BIND_TEXTURE_3D = 32;
 
 const BLEND_NONE = 0;
 const BLEND_ALPHA = 1;
@@ -58,6 +62,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     programs: new Map(),
     buffers: new Map(),
     textures: new Map(),
+    textures3d: new Map(),
     fbos: new Map(),
     currentProgram: null,
     currentFbo: 0,
@@ -69,6 +74,7 @@ function createGpuState(canvas, gl, onContextEvent) {
     st.programs.clear();
     st.buffers.clear();
     st.textures.clear();
+    st.textures3d.clear();
     st.fbos.clear();
     st.currentProgram = null;
     st.currentFbo = 0;
@@ -88,6 +94,7 @@ function resetObjects(st) {
   st.programs.clear();
   st.buffers.clear();
   st.textures.clear();
+  st.textures3d.clear();
   st.fbos.clear();
   st.currentProgram = null;
   st.currentFbo = 0;
@@ -261,7 +268,7 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       if (old) gl.deleteTexture(old.tex);
       const tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba.byteLength === 0 ? null : rgba);
       const filt = linear ? gl.LINEAR : gl.NEAREST;
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filt);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filt);
@@ -269,6 +276,33 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
       st.textures.set(id, { tex, w, h });
+    } else if (op === OP_CREATE_TEXTURE_3D_R8) {
+      const id = u(), w = u(), h = u(), d = u();
+      const dataBytes = blobRef();
+      const linear = bytes[p++] === 1;
+      const old = st.textures3d.get(id);
+      if (old) gl.deleteTexture(old.tex);
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_3D, tex);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      const filt = linear ? gl.LINEAR : gl.NEAREST;
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, filt);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, filt);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.R8, w, h, d, 0, gl.RED, gl.UNSIGNED_BYTE, dataBytes.byteLength === 0 ? null : dataBytes);
+      st.textures3d.set(id, { tex, w, h, d });
+    } else if (op === OP_BIND_TEXTURE_3D) {
+      const unit = u(), texId = u();
+      const name = strRef();
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      const entry = st.textures3d.get(texId);
+      gl.bindTexture(gl.TEXTURE_3D, entry ? entry.tex : null);
+      if (name) {
+        const e = currentEntry(st);
+        if (e) gl.uniform1i(uniformLoc(e, name), unit);
+      }
     } else if (op === OP_UPDATE_TEXTURE_RGBA) {
       const id = u(), w = u(), h = u();
       const rgba = blobRef();
@@ -356,12 +390,28 @@ export function applyGpu(canvas, bytes, onContextEvent) {
         gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
         gl.enableVertexAttribArray(loc);
         gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+        gl.vertexAttribDivisor(loc, 0);
+      }
+    } else if (op === OP_BIND_ATTRIB_INSTANCED) {
+      const bufId = u(), loc = u(), size = u(), stride = u(), offset = u(), divisor = u();
+      const entry = st.buffers.get(bufId);
+      if (entry) {
+        gl.bindVertexArray(null);
+        gl.bindBuffer(gl.ARRAY_BUFFER, entry.buf);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, stride, offset);
+        gl.vertexAttribDivisor(loc, divisor);
       }
     } else if (op === OP_DRAW_ARRAYS) {
       const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
       const first = u(), cnt = u();
       gl.bindVertexArray(null);
       gl.drawArrays(mode, first, cnt);
+    } else if (op === OP_DRAW_ARRAYS_INSTANCED) {
+      const mode = MODES[bytes[p++]] ?? gl.TRIANGLES;
+      const first = u(), cnt = u(), instances = u();
+      gl.bindVertexArray(null);
+      gl.drawArraysInstanced(mode, first, cnt, instances);
     } else if (op === OP_DRAW_FULLSCREEN) {
       gl.bindVertexArray(st.emptyVAO);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -382,6 +432,8 @@ export function applyGpu(canvas, bytes, onContextEvent) {
       const id = u();
       const entry = st.textures.get(id);
       if (entry) { gl.deleteTexture(entry.tex); st.textures.delete(id); }
+      const entry3d = st.textures3d.get(id);
+      if (entry3d) { gl.deleteTexture(entry3d.tex); st.textures3d.delete(id); }
     } else if (op === OP_UNIFORM_1FV) {
       const name = strRef(), n = u(), vals = new Float32Array(n);
       for (let k = 0; k < n; k++) vals[k] = f();

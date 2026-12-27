@@ -21,6 +21,10 @@ pub struct HeroState {
     pub visible: bool
     pub hidden: bool
     pub reduced: bool
+    pub kawaii: bool
+    pub groove_on: bool
+    pub groove_label: str
+    pub dance: DanceClock
     pub animating: bool
     pub raf_on: bool
     pub gpu_init: bool
@@ -44,6 +48,7 @@ pub fn hero_new(init: str) -> HeroState {
         ripple_x: 0.5, ripple_y: 0.5, ripple_age: 0.0, ripple_strength: 0.0,
         tab: tab, copied: 0u32, muted: false,
         visible: true, hidden: false, reduced: false,
+        kawaii: false, groove_on: false, groove_label: "", dance: DanceClock.new(),
         animating: true, raf_on: false, gpu_init: false,
     }
 }
@@ -130,6 +135,7 @@ pub fn hero_on(mut s: HeroState, move msg: HeroMsg, ev: web.Event, mut cmds: web
             let ab = a.to_vec()
             cmds.audio_bytes(ab.view_of())
             cmds.broadcast("mute", if s.muted { "1" } else { "0" })
+            if s.muted { cmds.broadcast("groove_stop", "1") }
             changed = true
         }
     }
@@ -194,6 +200,26 @@ pub fn hero_notify(mut s: HeroState, kind: u32, req_id: u32, payload: str, mut c
                 s.muted = next
                 return true
             }
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                return true
+            }
+            return false
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            let on = s.dance.active
+            s.groove_on = on
+            let label = hero_groove_label(s)
+            if label != s.groove_label {
+                s.groove_label = label
+                return true
+            }
+            return false
         }
         return false
     }
@@ -229,7 +255,7 @@ pub fn hero_draw(s: HeroState, mut v: web.View<HeroMsg>) {
         v.on_pointer_down(.Down)
         hero_ink_field(mut v)
         hero_corner(s, mut v)
-        hero_lockup(mut v)
+        hero_lockup(s, mut v)
         v.h1 { v =>
             v.class("bs-sr-only")
             v.text("Blood: a stupidly fast language for building anything")
@@ -295,15 +321,33 @@ priv fn hero_corner(s: HeroState, mut v: web.View<HeroMsg>) {
         v.span { v =>
             v.class("bs-corner-groove")
             v.attr("aria-hidden", "true")
-            v.text("122")
+            if s.groove_on && s.groove_label.len() > 0u64 {
+                v.text(s.groove_label)
+            } else {
+                v.text("122")
+            }
         }
     }
 }
 
-priv fn hero_lockup(mut v: web.View<HeroMsg>) {
+priv fn hero_groove_label(s: HeroState) -> str {
+    if !s.groove_on { return "" }
+    let song = s.dance.song.clone()
+    let act = s.dance.act.clone()
+    if act.len() > 0u64 {
+        "${song} · ${act} · ${s.dance.bar}"
+    } else {
+        "${song} · ${s.dance.bar}"
+    }
+}
+
+priv fn hero_lockup(s: HeroState, mut v: web.View<HeroMsg>) {
     v.div { v =>
         v.class("bs-lockup")
-        v.style_attr("--bs-lockup-caps:3.695")
+        v.id("bs-hero-wordmark")
+        if s.kawaii { v.attr("data-hemo-hidden", "1") }
+        let lstyle: str = if s.kawaii { "--bs-lockup-caps:3.695;visibility:hidden" } else { "--bs-lockup-caps:3.695" }
+        v.style_attr(lstyle)
         v.svg_el("svg", { v =>
             v.class("bs-lockup-drop")
             v.attr("viewBox", "354 297.48 316 450.54")

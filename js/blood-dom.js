@@ -6,6 +6,7 @@ const td = new TextDecoder("utf-8");
 const te = new TextEncoder();
 const liveIslands = new Set();
 const instanceCache = new Map();
+const docBooters = new WeakMap();
 
 // Host notification kinds (OP_CMD replies / subscriptions -> bw_notify).
 const HOST_RAF = 1;
@@ -25,6 +26,8 @@ const HOST_WINDOW_KEY = 14;
 const HOST_CUSTOM = 15;
 const HOST_GPU_CONTEXT_LOST = 16;
 const HOST_WINDOW_SCROLL = 17;
+const HOST_WINDOW_BLUR = 18;
+const HOST_AUDIO_MSG = 19;
 
 const EVENTS = {
   1: "click", 2: "input", 3: "submit", 4: "change", 5: "keydown", 6: "focus", 7: "blur",
@@ -60,7 +63,7 @@ function eventPayload(kind, ev, el) {
     return t && typeof t.value === "string" ? t.value : "";
   }
   if (kind === 5 || kind === 8) {
-    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}`;
+    return `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}`;
   }
   if (kind === 3 && t && typeof FormData !== "undefined" && t.tagName === "FORM") {
     try { return new URLSearchParams(new FormData(t)).toString(); } catch { return ""; }
@@ -454,6 +457,8 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
 
   function resolveEl(sel) {
     if (!sel) return root;
+    if (sel === "html" || sel === ":root") return d?.documentElement || null;
+    if (sel === "body") return d?.body || null;
     try {
       const r = root.querySelector?.(sel);
       if (r) return r;
@@ -718,7 +723,9 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
       }
       case 19: { // CMD_AUDIO
         const fn = getCaps()?.audio;
-        if (typeof fn === "function") fn(payload);
+        if (typeof fn === "function") {
+          fn(payload, (msg) => { if (!closed) notify(HOST_AUDIO_MSG, reqId, String(msg)); });
+        }
         return;
       }
       case 20: { // CMD_FOCUS_SEL
@@ -734,7 +741,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         const el = resolveEl(s.slice(0, i1));
         const prop = s.slice(i1 + 1, i2);
         const val = s.slice(i2 + 1);
-        if (el?.style?.setProperty) el.style.setProperty(prop, val);
+        if (val === "") {
+          if (el?.style?.removeProperty) el.style.removeProperty(prop);
+        } else if (el?.style?.setProperty) {
+          el.style.setProperty(prop, val);
+        }
         return;
       }
       case 22: { // CMD_SUBSCRIBE
@@ -759,7 +770,11 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         } else if (type === "keydown" || type === "keyup") {
           addWinListener(type, (ev) => {
             if (closed) return;
-            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}`);
+            notify(HOST_WINDOW_KEY, reqId, `${ev?.key || ""}\t${ev?.code || ""}\t${modBits(ev)}\t${ev?.repeat ? 1 : 0}`);
+          }, type === "keyup" ? { capture: true } : undefined);
+        } else if (type === "blur") {
+          addWinListener("blur", () => {
+            if (!closed) notify(HOST_WINDOW_BLUR, reqId, "");
           });
         } else if (type === "scroll") {
           addWinListener("scroll", () => {
@@ -785,6 +800,62 @@ export async function mountWasm(srcOrBytes, root, { state = "", entry = "", resu
         } else if (typeof el?.releasePointerCapture === "function") {
           try { el.releasePointerCapture(pid); } catch {}
         }
+        return;
+      }
+      case 24: { // CMD_SET_DOC_ATTR
+        const s = td.decode(payload);
+        const i = s.indexOf("\n");
+        const de = d?.documentElement;
+        if (de) {
+          if (i < 0) de.removeAttribute(s);
+          else de.setAttribute(s.slice(0, i), s.slice(i + 1));
+        }
+        return;
+      }
+      case 25: { // CMD_LOAD_STYLE
+        const s = td.decode(payload);
+        const i = s.indexOf("\n");
+        if (i < 0) {
+          const old = d?.getElementById?.(s);
+          if (old) old.remove();
+          return;
+        }
+        const id = s.slice(0, i);
+        const href = s.slice(i + 1);
+        if (!d) return;
+        const existing = d.getElementById?.(id);
+        if (existing) {
+          if (existing.getAttribute("href") !== href) existing.setAttribute("href", href);
+          return;
+        }
+        const link = d.createElement("link");
+        link.setAttribute("rel", "stylesheet");
+        link.setAttribute("id", id);
+        link.setAttribute("href", href);
+        (d.head || d.documentElement)?.appendChild(link);
+        return;
+      }
+      case 26: { // CMD_BOOT_ISLAND
+        const s = td.decode(payload);
+        const i = s.indexOf("\n");
+        const name = i < 0 ? s : s.slice(0, i);
+        const msg = i < 0 ? "" : s.slice(i + 1);
+        const el = d?.querySelector?.(`[data-bw-island="${name.replace(/"/g, '\\"')}"]`);
+        if (!el) return;
+        const booter = docBooters.get(d);
+        const p = booter
+          ? booter(el)
+          : mountWasm(el.getAttribute("data-bw-src"), el, {
+              state: el.getAttribute("data-bw-state") || "",
+              entry: el.getAttribute("data-bw-entry") || el.getAttribute("data-bw-island") || "",
+              resume: el.getAttribute("data-bw-mode") !== "mount",
+              doc: d,
+            });
+        Promise.resolve(p)
+          .then((app) => {
+            if (app && msg) { try { app.notify(HOST_CUSTOM, 0, msg); } catch {} }
+          })
+          .catch(() => {});
         return;
       }
       default:
@@ -994,9 +1065,13 @@ export function initIslands(doc = document, win = window) {
     return p;
   };
 
+  docBooters.set(doc, boot);
+
   for (const el of doc.querySelectorAll("[data-bw-island]")) {
     const on = el.getAttribute("data-bw-on") || "visible";
-    if (on === "load") {
+    if (on === "manual") {
+      // Deferred until the host requests boot via CMD_BOOT_ISLAND.
+    } else if (on === "load") {
       boot(el);
     } else if (on === "idle") {
       (win.requestIdleCallback || ((fn) => setTimeout(fn, 200)))(() => boot(el));

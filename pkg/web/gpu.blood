@@ -51,6 +51,10 @@ pub const GPU_OP_DELETE_BUFFER: u8 = 25u8
 pub const GPU_OP_DELETE_TEXTURE: u8 = 26u8
 pub const GPU_OP_UNIFORM_1FV: u8 = 27u8
 pub const GPU_OP_UNIFORM_4FV: u8 = 28u8
+pub const GPU_OP_BIND_ATTRIB_INSTANCED: u8 = 29u8
+pub const GPU_OP_DRAW_ARRAYS_INSTANCED: u8 = 30u8
+pub const GPU_OP_CREATE_TEXTURE_3D_R8: u8 = 31u8
+pub const GPU_OP_BIND_TEXTURE_3D: u8 = 32u8
 
 /// Reusable batch encoder for `BWGL` v1 frames.
 pub struct GpuBuf {
@@ -188,6 +192,19 @@ pub fn GpuBuf.create_texture_rgba(mut b: GpuBuf, id: u32, w: u32, h: u32, rgba: 
     b.count += 1u32
 }
 
+pub fn GpuBuf.create_texture_3d_r8(
+    mut b: GpuBuf, id: u32, w: u32, h: u32, d: u32, bytes: [u8], linear: bool
+) {
+    b.ops.push_byte(GPU_OP_CREATE_TEXTURE_3D_R8)
+    b.push_var(id)
+    b.push_var(w)
+    b.push_var(h)
+    b.push_var(d)
+    b.push_bytes_ref(bytes)
+    b.ops.push_byte(if linear { 1u8 } else { 0u8 })
+    b.count += 1u32
+}
+
 pub fn GpuBuf.update_texture_rgba(mut b: GpuBuf, id: u32, w: u32, h: u32, rgba: [u8]) {
     b.ops.push_byte(GPU_OP_UPDATE_TEXTURE_RGBA)
     b.push_var(id)
@@ -296,6 +313,14 @@ pub fn GpuBuf.bind_texture(mut b: GpuBuf, unit: u32, tex_id: u32, uniform_name: 
     b.count += 1u32
 }
 
+pub fn GpuBuf.bind_texture_3d(mut b: GpuBuf, unit: u32, tex_id: u32, uniform_name: str) {
+    b.ops.push_byte(GPU_OP_BIND_TEXTURE_3D)
+    b.push_var(unit)
+    b.push_var(tex_id)
+    b.push_str_ref(uniform_name)
+    b.count += 1u32
+}
+
 pub fn GpuBuf.bind_attrib(mut b: GpuBuf, buf_id: u32, loc: u32, size: u32, stride_bytes: u32, offset_bytes: u32) {
     b.ops.push_byte(GPU_OP_BIND_ATTRIB)
     b.push_var(buf_id)
@@ -306,11 +331,33 @@ pub fn GpuBuf.bind_attrib(mut b: GpuBuf, buf_id: u32, loc: u32, size: u32, strid
     b.count += 1u32
 }
 
+pub fn GpuBuf.bind_attrib_instanced(
+    mut b: GpuBuf, buf_id: u32, loc: u32, size: u32, stride_bytes: u32, offset_bytes: u32, divisor: u32
+) {
+    b.ops.push_byte(GPU_OP_BIND_ATTRIB_INSTANCED)
+    b.push_var(buf_id)
+    b.push_var(loc)
+    b.push_var(size)
+    b.push_var(stride_bytes)
+    b.push_var(offset_bytes)
+    b.push_var(divisor)
+    b.count += 1u32
+}
+
 pub fn GpuBuf.draw_arrays(mut b: GpuBuf, mode: u8, first: u32, count: u32) {
     b.ops.push_byte(GPU_OP_DRAW_ARRAYS)
     b.ops.push_byte(mode)
     b.push_var(first)
     b.push_var(count)
+    b.count += 1u32
+}
+
+pub fn GpuBuf.draw_arrays_instanced(mut b: GpuBuf, mode: u8, first: u32, count: u32, instances: u32) {
+    b.ops.push_byte(GPU_OP_DRAW_ARRAYS_INSTANCED)
+    b.ops.push_byte(mode)
+    b.push_var(first)
+    b.push_var(count)
+    b.push_var(instances)
     b.count += 1u32
 }
 

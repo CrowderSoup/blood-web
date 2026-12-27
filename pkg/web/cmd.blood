@@ -133,6 +133,29 @@ pub fn Cmds.pointer_capture_sel<Msg>(mut c: Cmds<Msg>, selector: str, pointer_id
     c.push_host_str(CMD_POINTER_CAPTURE_SEL, 0u32, payload)
 }
 
+pub fn Cmds.set_doc_attr<Msg>(mut c: Cmds<Msg>, name: str, value: str) {
+    let payload = "$name\n$value"
+    c.push_host_str(CMD_SET_DOC_ATTR, 0u32, payload)
+}
+
+pub fn Cmds.remove_doc_attr<Msg>(mut c: Cmds<Msg>, name: str) {
+    c.push_host_str(CMD_SET_DOC_ATTR, 0u32, name)
+}
+
+pub fn Cmds.load_style<Msg>(mut c: Cmds<Msg>, id: str, href: str) {
+    let payload = "$id\n$href"
+    c.push_host_str(CMD_LOAD_STYLE, 0u32, payload)
+}
+
+pub fn Cmds.unload_style<Msg>(mut c: Cmds<Msg>, id: str) {
+    c.push_host_str(CMD_LOAD_STYLE, 0u32, id)
+}
+
+pub fn Cmds.boot_island<Msg>(mut c: Cmds<Msg>, name: str, msg: str) {
+    let payload = "$name\n$msg"
+    c.push_host_str(CMD_BOOT_ISLAND, 0u32, payload)
+}
+
 pub fn Cmds.canvas2d_bytes<Msg>(mut c: Cmds<Msg>, selector: str, bwc2: [u8]) {
     let out = std.bytes.Bytes.with_capacity(2u64 + selector.len() + bwc2.len())
     out.push_u16_le(selector.len().to_u16())
@@ -153,6 +176,12 @@ pub fn Cmds.audio_bytes<Msg>(mut c: Cmds<Msg>, bwau: [u8]) {
     let out = std.bytes.Bytes.with_capacity(bwau.len())
     out.push_bytes(bwau)
     c.push_host_bin(CMD_AUDIO, 0u32, std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn Cmds.audio_bytes_req<Msg>(mut c: Cmds<Msg>, req_id: u32, bwau: [u8]) {
+    let out = std.bytes.Bytes.with_capacity(bwau.len())
+    out.push_bytes(bwau)
+    c.push_host_bin(CMD_AUDIO, req_id, std.bytes.Bytes.into_vec(move out))
 }
 
 // ---------------------------------------------------------------------------
@@ -206,12 +235,13 @@ pub fn PointerEvent.parse(s: str) -> PointerEvent {
     }
 }
 
-/// Key payload: `key\tcode\tmods`
+/// Key payload: `key\tcode\tmods\trepeat`
 @derive(Eq, Show)
 pub struct KeyEvent {
     pub key: str
     pub code: str
     pub mods: u32
+    pub repeat: bool
 }
 
 pub fn KeyEvent.parse(s: str) -> KeyEvent {
@@ -221,6 +251,7 @@ pub fn KeyEvent.parse(s: str) -> KeyEvent {
         key: if n > 0u64 { p[0].clone() } else { "" },
         code: if n > 1u64 { p[1].clone() } else { "" },
         mods: if n > 2u64 { cmd_u32(p[2]) } else { 0u32 },
+        repeat: if n > 3u64 { p[3] == "1" } else { false },
     }
 }
 

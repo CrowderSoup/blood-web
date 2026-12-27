@@ -1,7 +1,6 @@
 /// Bounds safety exhibit: exact blood-lang.org #proof band (32-byte halftone tape + glass).
 namespace bl_app
 
-@derive(Copy)
 pub struct SafetyState {
     pub tab: u32,
     pub w: f32, pub h: f32,
@@ -15,6 +14,7 @@ pub struct SafetyState {
     pub drag_index: i32, pub drag_moved: bool, pub drag_vel: f32,
     pub visible: bool, pub hidden: bool, pub reduced: bool, pub muted: bool,
     pub animating: bool, pub raf_live: bool,
+    pub kawaii: bool, pub dancing: bool, pub dance: DanceClock, pub pulse: f32, pub beat_seen: i32,
 }
 
 @derive(Copy, Eq, Show)
@@ -98,7 +98,7 @@ priv fn safety_build_tape(s: SafetyState, cell: f32, mut c: web.Canvas2d) {
     let w = s.w; let h = s.h; let dpr = 2.0; let px = (w * dpr + 0.5).to_u32(); let py = (h * dpr + 0.5).to_u32(); c.offscreen_begin(1u32, px, py)
     c.set_transform(dpr, 0.0, 0.0, dpr, 0.0, 0.0); c.clear_rect(-w, -h, w * 3.0, h * 3.0); c.translate(w * 0.5, h * 0.5); let rim = h * 0.273
     let wall = w * 0.5 - 3.0 - 3.0 * cell; let st: u32 = 1729u32; let count = (w * 0.34).to_u64(); c.fill_rgba(237u8, 236u8, 231u8, 1.0)
-    for _i in 0..count {
+    for bi in 0..count {
         st = std.u32.wrapping_mul(st, 16807u32)
         let r1 = st.to_f32() / 4294967296.0
         st = std.u32.wrapping_mul(st, 16807u32)
@@ -107,7 +107,12 @@ priv fn safety_build_tape(s: SafetyState, cell: f32, mut c: web.Canvas2d) {
         let r3 = st.to_f32() / 4294967296.0
         st = std.u32.wrapping_mul(st, 16807u32)
         let r4 = st.to_f32() / 4294967296.0; let x = (r1 - 0.5) * w; let y = (r2 - 0.5) * h; let r32 = r3 * r3; let r = 0.6 + r32 * r32 * r3 * 1.25; if std.f32.abs(y) > rim * 0.7 {
-            let a = (0.17 + 0.54 * r4) * safety_unit((h * 0.5 - std.f32.abs(y)) / 20.0); c.alpha(a); c.fill_rect(x, y, r, r)
+            let a = (0.17 + 0.54 * r4) * safety_unit((h * 0.5 - std.f32.abs(y)) / 20.0)
+            if s.kawaii {
+                let (cr, cg, cb) = safety_kcol(bi.to_u32()); c.fill_rgba(cr, cg, cb, a); c.fill_rect(x, y, r, r)
+            } else {
+                c.alpha(a); c.fill_rect(x, y, r, r)
+            }
         }
     }
     c.alpha(1.0); let step = 1.6; let nx = std.f32.floor((w * 0.5) / step).to_i64(); let ny = std.f32.floor((h * 0.5) / step).to_i64()
@@ -137,7 +142,8 @@ priv fn safety_build_tape(s: SafetyState, cell: f32, mut c: web.Canvas2d) {
         }
         j += 1i64
     }
-    c.fill_style("#edece7"); c.fill_rects_batch(rects.view_of()); c.offscreen_end()
+    if s.kawaii { c.fill_style("#ff8fb1") } else { c.fill_style("#edece7") }
+    c.fill_rects_batch(rects.view_of()); c.offscreen_end()
 }
 
 priv fn safety_build_glass(s: SafetyState, cell: f32, gw: f32, mut c: web.Canvas2d) {
@@ -160,19 +166,23 @@ priv fn safety_build_glass(s: SafetyState, cell: f32, gw: f32, mut c: web.Canvas
         }
         j += 1i64
     }
-    c.fill_style("#edece7"); c.fill_rects_batch(rects.view_of()); c.offscreen_end()
+    if s.kawaii { c.fill_style("#ffe6a3") } else { c.fill_style("#edece7") }
+    c.fill_rects_batch(rects.view_of()); c.offscreen_end()
 }
 
 priv fn safety_paint(mut s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
     let c = web.Canvas2d.new(); let w = s.w; let h = s.h; let cell = safety_cell(s); let gw = 32.0 * cell; if s.plates_dirty {
         safety_build_tape(s, cell, mut c); safety_build_glass(s, cell, gw, mut c); s.plates_dirty = false
     }
-    c.size(w, h, 2.0); c.clear_rect(0.0, 0.0, w, h); c.draw_offscreen(1u32, 0.0, 0.0, w, h); c.draw_offscreen(2u32, 3.0 + cell * s.pos, 0.0, gw, h); let b = c.to_vec()
+    c.size(w, h, 2.0); c.clear_rect(0.0, 0.0, w, h); c.draw_offscreen(1u32, 0.0, 0.0, w, h); c.draw_offscreen(2u32, 3.0 + cell * s.pos, 0.0, gw, h)
+    if s.kawaii { safety_kawaii_decor(s, cell, gw, mut c) }
+    let b = c.to_vec()
     cmds.canvas2d_bytes("#cv-safety", b.view_of())
 }
 
 priv fn safety_kick(mut s: SafetyState, mut cmds: web.Cmds<SafetyMsg>) {
-    if s.animating && s.visible && !s.hidden && !s.reduced && !s.dragging && !s.raf_live {
+    let moving: bool = (s.animating && !s.dragging) || s.dance.active || s.dancing
+    if moving && s.visible && !s.hidden && !s.reduced && !s.raf_live {
         cmds.raf(10u32)
         s.raf_live = true
     }
@@ -216,6 +226,7 @@ pub fn safety_new(init: str) -> SafetyState {
         drag_index: -1i32, drag_moved: false, drag_vel: 0.0,
         visible: true, hidden: false, reduced: false, muted: true,
         animating: false, raf_live: false,
+        kawaii: false, dancing: false, dance: DanceClock.new(), pulse: 0.0, beat_seen: -1i32,
     }
 }
 
@@ -325,13 +336,40 @@ pub fn safety_notify(mut s: SafetyState, kind: u32, req_id: u32, payload: str, m
             }
             safety_update_sweep(mut s)
         }
+        if s.reduced { s.pulse = 0.0; if s.dancing { cmds.set_style_sel(".search-stage", "transform", ""); s.dancing = false } }
         safety_paint(mut s, mut cmds); if !s.reduced { safety_kick(mut s, mut cmds) }; return true
     }
     if kind == web.HOST_CUSTOM.to_u32() {
-        let bm = web.BroadcastMsg.parse(payload); if bm.topic == "mute" { s.muted = bm.data == "1" }; return false
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" { s.muted = bm.data == "1"; return false }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.dance.on_kawaii(on)
+                s.plates_dirty = true
+                safety_kawaii_style(on, mut cmds)
+                safety_paint(mut s, mut cmds)
+                safety_kick(mut s, mut cmds)
+                return true
+            }
+            s.dance.on_kawaii(on)
+            return false
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active { safety_kick(mut s, mut cmds) }
+            return false
+        }
+        return false
     }
     if kind == web.HOST_RAF.to_u32() {
-        s.raf_live = false; if s.reduced {
+        s.raf_live = false
+        let fe = web.FrameEvent.parse(payload)
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.pulse = if df.active { df.kick + df.snare * 0.5 + df.bounce * 0.3 } else { 0.0 }
+        if df.active { s.beat_seen = df.beat }
+        if s.reduced {
             if s.phase == 1u32 || s.phase == 2u32 {
                 let al = safety_aligned(s); s.pos = al; s.target = al; s.vel = 0.0; s.sweep_lo = 0.0; s.sweep_hi = al
                 s.probe = (safety_len(s.narrow) - 1u64).to_f32(); s.probe_light = 0.0; s.probe_v = 0.0; s.phase = 0u32
@@ -342,7 +380,7 @@ pub fn safety_notify(mut s: SafetyState, kind: u32, req_id: u32, payload: str, m
             }
             s.animating = false; safety_update_sweep(mut s)
         } else if s.visible && !s.hidden && !s.dragging {
-            let fe = web.FrameEvent.parse(payload); let dt = safety_clamp(fe.dt_ms.to_f32(), 0.0, 50.0) / 1000.0; let limit = safety_limit(s); let n = safety_len(s.narrow)
+            let dt = safety_clamp(fe.dt_ms.to_f32(), 0.0, 50.0) / 1000.0; let limit = safety_limit(s); let n = safety_len(s.narrow)
             let al = safety_aligned(s); if s.phase == 1u32 {
                 let (np, nv) = safety_spring(s.pos, s.vel, 0.0, dt, 25.0); s.pos = std.f32.max(0.0, np); s.vel = nv; if std.f32.abs(s.pos) < 0.01 && std.f32.abs(s.vel) < 0.25 {
                     s.pos = 0.0; s.vel = 0.0; s.phase = 2u32; s.phase_t = 0.0; s.probe = safety_tail(s).to_f32(); s.probe_v = 0.0; s.probe_light = 0.0
@@ -372,9 +410,79 @@ pub fn safety_notify(mut s: SafetyState, kind: u32, req_id: u32, payload: str, m
                 safety_update_sweep(mut s)
             }
         }
-        safety_paint(mut s, mut cmds); if s.visible && !s.hidden && !s.reduced && !s.dragging && s.animating { cmds.raf(10u32); s.raf_live = true }; return true
+        if !s.reduced && df.active && s.visible && !s.hidden {
+            let ty: f32 = 0.0 - 5.0 * df.bounce + 2.0 * df.kick
+            let factor: f32 = if s.kawaii { 1.6 } else { 0.9 }
+            let rot: f32 = df.sway * factor
+            let tr = "translateY(${safety_fmt(ty, 2u64)}px) rotate(${safety_fmt(rot, 2u64)}deg)"
+            cmds.set_style_sel(".search-stage", "transform", tr)
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel(".search-stage", "transform", "")
+            s.dancing = false
+        }
+        safety_paint(mut s, mut cmds)
+        let moving: bool = (s.animating && !s.dragging) || s.dance.active || s.dancing
+        if s.visible && !s.hidden && !s.reduced && moving { cmds.raf(10u32); s.raf_live = true }
+        return true
     }
     false
+}
+
+priv fn safety_kcol(i: u32) -> (u8, u8, u8) {
+    let k: u32 = i % 5u32
+    if k == 0u32 { return (255u8, 143u8, 177u8) }
+    if k == 1u32 { return (255u8, 230u8, 163u8) }
+    if k == 2u32 { return (205u8, 184u8, 255u8) }
+    if k == 3u32 { return (168u8, 224u8, 255u8) }
+    (159u8, 240u8, 208u8)
+}
+
+priv fn safety_kawaii_style(on: bool, mut cmds: web.Cmds<SafetyMsg>) {
+    let danger: str = if on { "#ff8fb1" } else { "#ff4057" }
+    let rim: str = if on { "#ffe6a3" } else { "#edece7" }
+    cmds.set_style_sel(".search-stage", "--danger", danger)
+    cmds.set_style_sel(".search-stage", "--rim", rim)
+}
+
+priv fn safety_sparkle(mut c: web.Canvas2d, x: f32, y: f32, r: f32, col: u32, a: f32, rot: f32) {
+    if r <= 0.2 || a <= 0.01 { return }
+    let (cr, cg, cb) = safety_kcol(col)
+    let w: f32 = r * 0.24
+    c.save(); c.translate(x, y); c.rotate(rot); c.fill_rgba(cr, cg, cb, a); c.begin_path()
+    c.move_to(0.0, 0.0 - r)
+    c.quad_to(w * 0.5, 0.0 - w * 0.5, r * 0.86, 0.0)
+    c.quad_to(w * 0.5, w * 0.5, 0.0, r)
+    c.quad_to(0.0 - w * 0.5, w * 0.5, 0.0 - r * 0.86, 0.0)
+    c.quad_to(0.0 - w * 0.5, 0.0 - w * 0.5, 0.0, 0.0 - r)
+    c.close_path(); c.fill(); c.restore()
+}
+
+priv fn safety_heart(mut c: web.Canvas2d, x: f32, y: f32, r: f32, col: u32, a: f32, rot: f32) {
+    if r <= 0.2 || a <= 0.01 { return }
+    let (cr, cg, cb) = safety_kcol(col)
+    c.save(); c.translate(x, y); c.rotate(rot); c.fill_rgba(cr, cg, cb, a); c.begin_path()
+    c.move_to(0.0, r * 0.88)
+    c.bezier_to(0.0 - r * 1.15, r * 0.25, 0.0 - r * 1.18, 0.0 - r * 0.82, 0.0 - r * 0.48, 0.0 - r * 0.82)
+    c.bezier_to(0.0 - r * 0.16, 0.0 - r * 0.82, 0.0, 0.0 - r * 0.56, 0.0, 0.0 - r * 0.36)
+    c.bezier_to(0.0, 0.0 - r * 0.56, r * 0.16, 0.0 - r * 0.82, r * 0.48, 0.0 - r * 0.82)
+    c.bezier_to(r * 1.18, 0.0 - r * 0.82, r * 1.15, r * 0.25, 0.0, r * 0.88)
+    c.close_path(); c.fill(); c.restore()
+}
+
+priv fn safety_kawaii_decor(s: SafetyState, cell: f32, gw: f32, mut c: web.Canvas2d) {
+    let p: f32 = std.f32.min(1.0, std.f32.max(0.0, s.pulse))
+    if !s.dancing || s.pulse <= 0.01 || s.reduced { return }
+    let beat = s.beat_seen.to_f32() * 0.75; let lens_x = 3.0 + cell * s.pos; let mid = s.h * 0.5
+    for i in 0..4u64 {
+        let ang = beat + i.to_f32() * 1.31
+        let cx: f32 = if i == 0u64 { lens_x + gw * 0.5 } else if i == 1u64 { lens_x + gw + 4.0 } else if i == 2u64 { lens_x - 6.0 } else { s.w * 0.5 }
+        let cy: f32 = if i == 0u64 { mid - s.h * 0.34 } else if i == 1u64 { mid } else if i == 2u64 { mid + s.h * 0.22 } else { s.h * 0.16 }
+        let sx = cx + std.f32.cos(ang) * (5.0 + 5.0 * p); let sy = cy + std.f32.sin(ang) * (4.0 + 4.0 * p)
+        let sz = 2.4 + 3.4 * p; let a = 0.25 + 0.75 * p
+        if i % 2u64 == 0u64 { safety_heart(mut c, sx, sy, sz * 0.9, i.to_u32(), a, std.f32.sin(ang) * 0.3) }
+        else { safety_sparkle(mut c, sx, sy, sz * 1.2, i.to_u32() + 1u32, a, ang) }
+    }
 }
 
 priv fn safety_tab_btn(active: bool, idx: u32, label: str, mut v: web.View<SafetyMsg>) {

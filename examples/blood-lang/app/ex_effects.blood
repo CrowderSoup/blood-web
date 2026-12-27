@@ -17,6 +17,7 @@ pub struct EffectsState {
     pub clock_pulse: f32, pub disk_pulse: f32, pub wires_live: bool, pub last_slack: f32,
     pub reduced: bool, pub visible: bool, pub hidden: bool, pub arrived: bool,
     pub raf_on: bool, pub want: bool, pub plates: bool, pub muted: bool,
+    pub kawaii: bool, pub dance: DanceClock, pub dancing: bool, pub df: DanceFrame,
 }
 
 @derive(Copy, Eq, Show)
@@ -49,6 +50,7 @@ pub fn effects_new(init: str) -> EffectsState {
         clock_pulse: 1.0, disk_pulse: 1.0, wires_live: false, last_slack: 0.0,
         reduced: false, visible: true, hidden: false, arrived: false,
         raf_on: false, want: true, plates: false, muted: true,
+        kawaii: false, dance: DanceClock.new(), dancing: false, df: kw_rest_frame(),
     }
 }
 
@@ -108,7 +110,14 @@ pub fn effects_notify(mut s: EffectsState, kind: u32, req_id: u32, payload: str,
     }
     if kind == web.HOST_MEDIA.to_u32() {
         s.reduced = payload.trim() == "1"
-        if s.reduced { let _ = effects_step(mut s, 0.0); effects_paint(mut s, mut cmds); return true }
+        if s.reduced {
+            if s.dancing {
+                cmds.set_style_sel("#cv-effects-clock", "transform", "")
+                cmds.set_style_sel("#cv-effects-disk", "transform", "")
+                s.dancing = false
+            }
+            let _ = effects_step(mut s, 0.0); effects_paint(mut s, mut cmds); return true
+        }
         effects_wake(mut s, mut cmds)
         return false
     }
@@ -123,6 +132,19 @@ pub fn effects_notify(mut s: EffectsState, kind: u32, req_id: u32, payload: str,
             s.muted = bm.data == "1"
             let a = web.AudioBuf.new(); a.set_muted(s.muted)
             let ab = a.to_vec(); cmds.audio_bytes(ab.view_of())
+        }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.dance.on_kawaii(on)
+                effects_paint(mut s, mut cmds)
+                effects_wake(mut s, mut cmds)
+            }
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active || s.dancing { effects_wake(mut s, mut cmds) }
         }
         return false
     }
@@ -149,6 +171,17 @@ pub fn effects_notify(mut s: EffectsState, kind: u32, req_id: u32, payload: str,
         s.raf_on = false
         let fe = web.FrameEvent.parse(payload)
         let dt = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.df = df
+        if !s.reduced && df.active {
+            cmds.set_style_sel("#cv-effects-clock", "transform", kw_stage_transform(df, 6.0, 1.6))
+            cmds.set_style_sel("#cv-effects-disk", "transform", kw_stage_transform(df, 4.5, -1.2))
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel("#cv-effects-clock", "transform", "")
+            cmds.set_style_sel("#cv-effects-disk", "transform", "")
+            s.dancing = false
+        }
         let was = s.clock_pulse < 1.0 || s.disk_pulse < 1.0 || std.f32.abs(s.slack_x - s.last_slack) > 0.0002
         let want = effects_step(mut s, dt)
         s.want = want
@@ -331,7 +364,8 @@ priv fn effects_begin(mut s: EffectsState, mut cmds: web.Cmds<EffectsMsg>) {
 }
 
 priv fn effects_wake(mut s: EffectsState, mut cmds: web.Cmds<EffectsMsg>) {
-    if s.visible && !s.hidden && !s.reduced && s.want && !s.raf_on {
+    let moving: bool = s.want || s.dance.active || s.dancing
+    if s.visible && !s.hidden && !s.reduced && moving && !s.raf_on {
         s.raf_on = true
         cmds.raf(10u32)
     }
@@ -359,10 +393,16 @@ priv fn effects_paint(mut s: EffectsState, mut cmds: web.Cmds<EffectsMsg>) {
     let c = web.Canvas2d.new()
     if !s.plates { effects_art_plates_clock(mut c) }
     effects_art_draw_clock(s, mut c)
+    c.save(); c.translate(0.0 - 73.0, 0.0 - 68.0)
+    kw_dance_overlay(mut c, 146.0, 136.0, s.df, s.kawaii, 2.3)
+    c.restore()
     let cb = c.to_vec(); cmds.canvas2d_bytes("#cv-effects-clock", cb.view_of())
     let d = web.Canvas2d.new()
     if !s.plates { effects_art_plates_disk(mut d) }
     effects_art_draw_disk(s, mut d)
+    d.save(); d.translate(0.0 - 73.0, 0.0 - 68.0)
+    kw_dance_overlay(mut d, 146.0, 136.0, s.df, s.kawaii, 8.9)
+    d.restore()
     let db = d.to_vec(); cmds.canvas2d_bytes("#cv-effects-disk", db.view_of())
     s.plates = true
 }

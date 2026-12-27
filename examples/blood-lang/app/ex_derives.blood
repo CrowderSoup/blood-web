@@ -4,7 +4,6 @@ priv const DERIVES_CODE_JSON: str = "<span class=\"source-row\"><code class=\"so
 priv const DERIVES_CODE_CLI: str = "<span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-a\">@derive</span><span class=\"tk-p\">(</span><span class=\"tk-t\">Copy</span><span class=\"tk-p\">,</span> </span><mark>cli.Command</mark><span><span class=\"tk-p\">)</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-k\">struct</span> <span class=\"tk-t\">Orbit</span> <span class=\"tk-p\">{</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span>    <span class=\"tk-a\">@cli</span><span class=\"tk-p\">.</span><span class=\"tk-t\">Command</span><span class=\"tk-p\">(</span>short<span class=\"tk-p\">:</span> <span class=\"tk-s\">\"n\"</span><span class=\"tk-p\">)</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span>    moons<span class=\"tk-p\">:</span> <span class=\"tk-t\">u64</span> <span class=\"tk-p\">=</span> <span class=\"tk-n\">1</span><span class=\"tk-p\">,</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span>    <span class=\"tk-a\">@cli</span><span class=\"tk-p\">.</span><span class=\"tk-t\">Command</span><span class=\"tk-p\">(</span>short<span class=\"tk-p\">:</span> <span class=\"tk-s\">\"r\"</span><span class=\"tk-p\">)</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span>    rings<span class=\"tk-p\">:</span> <span class=\"tk-t\">bool</span> <span class=\"tk-p\">=</span> <span class=\"tk-k\">false</span><span class=\"tk-p\">,</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-p\">}</span></span></code></span>"
 priv const DERIVES_CODE_SOA: str = "<span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-a\">@derive</span><span class=\"tk-p\">(</span><span class=\"tk-t\">Copy</span><span class=\"tk-p\">,</span> </span><mark>std.SoA</mark><span><span class=\"tk-p\">)</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-k\">struct</span> <span class=\"tk-t\">Star</span> <span class=\"tk-p\">{</span> x<span class=\"tk-p\">:</span> <span class=\"tk-t\">u8</span><span class=\"tk-p\">,</span> y<span class=\"tk-p\">:</span> <span class=\"tk-t\">u8</span> <span class=\"tk-p\">}</span></span></code></span>"
 priv const DERIVES_CODE_HTTP: str = "<span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-a\">@derive</span><span class=\"tk-p\">(</span></span><mark>http.Api</mark><span><span class=\"tk-p\">)</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-k\">pub service</span> <span class=\"tk-t\">Sky</span> <span class=\"tk-p\">{</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span>    <span class=\"tk-a\">@http</span><span class=\"tk-p\">.</span><span class=\"tk-f\">get</span><span class=\"tk-p\">(</span>path<span class=\"tk-p\">:</span> <span class=\"tk-s\">\"/charts/{name}\"</span><span class=\"tk-p\">)</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span>    <span class=\"tk-k\">fn</span> <span class=\"tk-f\">chart</span><span class=\"tk-p\">(</span>name<span class=\"tk-p\">:</span> <span class=\"tk-t\">str</span><span class=\"tk-p\">) -&gt;</span> <span class=\"tk-t\">str</span></span></code></span><span class=\"source-row\"><code class=\"source-text\"><span><span class=\"tk-p\">}</span></span></code></span>"
-@derive(Copy)
 pub struct DerivesState {
     pub tab: u32,
     pub crater: u32,
@@ -36,6 +35,11 @@ pub struct DerivesState {
     pub hidden: bool,
     pub reduced: bool,
     pub muted: bool,
+    pub kawaii: bool,
+    pub dance: DanceClock,
+    pub dancing: bool,
+    pub df: DanceFrame,
+    pub raf_on: bool,
 }
 @derive(Copy, Eq, Show)
 pub enum DerivesMsg {
@@ -63,6 +67,7 @@ pub fn derives_new(init: str) -> DerivesState {
         cache: 0u32, planet_ver: 0u32, art_angle: 0.0, art_res: 0u32,
         pw: 400.0, ph: 244.0, dpr: 1.0,
         visible: true, hidden: false, reduced: false, muted: true,
+        kawaii: false, dance: DanceClock.new(), dancing: false, df: kw_rest_frame(), raf_on: false,
     }
 }
 pub fn derives_init(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
@@ -70,7 +75,7 @@ pub fn derives_init(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
     cmds.observe_visible(2u32, "#meta")
     cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
     cmds.subscribe(4u32, "visibility")
-    derives_audio_init(s, mut cmds); derives_paint(mut s, mut cmds)
+    derives_audio_init(s, mut cmds); derives_paint(mut s, mut cmds); derives_wake(mut s, mut cmds)
 }
 pub fn derives_on(mut s: DerivesState, move msg: DerivesMsg, ev: web.Event, mut cmds: web.Cmds<DerivesMsg>) -> bool {
     let changed = false
@@ -111,6 +116,10 @@ pub fn derives_notify(mut s: DerivesState, kind: u32, req_id: u32, payload: str,
     }
     if kind == web.HOST_MEDIA.to_u32() {
         s.reduced = payload.trim() == "1"
+        if s.reduced && s.dancing {
+            cmds.set_style_sel(".sky-paper", "transform", "")
+            s.dancing = false
+        }
         return false
     }
     if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
@@ -124,9 +133,46 @@ pub fn derives_notify(mut s: DerivesState, kind: u32, req_id: u32, payload: str,
             s.muted = next
             let a = web.AudioBuf.new(); a.unlock(); a.set_muted(next); let ab = a.to_vec(); cmds.audio_bytes(ab)
         }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.dance.on_kawaii(on)
+                derives_paint(mut s, mut cmds)
+                derives_wake(mut s, mut cmds)
+            }
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active || s.dancing { derives_wake(mut s, mut cmds) }
+        }
+        return false
+    }
+    if kind == web.HOST_RAF.to_u32() {
+        s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.df = df
+        if !s.reduced && df.active {
+            cmds.set_style_sel(".sky-paper", "transform", kw_stage_transform(df, 5.0, 1.4))
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel(".sky-paper", "transform", "")
+            s.dancing = false
+        }
+        derives_paint(mut s, mut cmds)
+        derives_wake(mut s, mut cmds)
         return false
     }
     false
+}
+
+priv fn derives_wake(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
+    let moving: bool = s.dance.active || s.dancing
+    if s.visible && !s.hidden && !s.reduced && moving && !s.raf_on {
+        s.raf_on = true
+        cmds.raf(10u32)
+    }
 }
 pub fn derives_draw(s: DerivesState, mut v: web.View<DerivesMsg>) {
     v.section { v =>
@@ -329,6 +375,7 @@ priv fn derives_paint(mut s: DerivesState, mut cmds: web.Cmds<DerivesMsg>) {
             }
         }
     }
+    kw_dance_overlay(mut c, cw, ch, s.df, s.kawaii, 7.1)
     let cb = c.to_vec()
     cmds.canvas2d_bytes("#cv-derives", cb)
 }

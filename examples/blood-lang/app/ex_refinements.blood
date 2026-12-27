@@ -1,7 +1,6 @@
 /// Refinement types exhibit: Month (1..12) halftone moon phases with a draggable 14-stop slider.
 namespace bl_app
 
-@derive(Copy)
 pub struct RefineState {
     pub value: u32,
     pub pos: f32,
@@ -11,6 +10,7 @@ pub struct RefineState {
     pub visible: bool, pub hidden: bool, pub reduced: bool, pub muted: bool,
     pub animating: bool, pub raf_on: bool,
     pub plate_ready: bool, pub plate_w: f32, pub plate_h: f32, pub plate_dpr: f32,
+    pub kawaii: bool, pub dance: DanceClock, pub dancing: bool, pub df: DanceFrame,
 }
 
 @derive(Copy, Eq, Show)
@@ -31,6 +31,7 @@ pub fn refine_new(init: str) -> RefineState {
         visible: true, hidden: false, reduced: false, muted: true,
         animating: false, raf_on: false,
         plate_ready: false, plate_w: 0.0, plate_h: 0.0, plate_dpr: 0.0,
+        kawaii: false, dance: DanceClock.new(), dancing: false, df: kw_rest_frame(),
     }
 }
 
@@ -39,7 +40,7 @@ pub fn refine_init(mut s: RefineState, mut cmds: web.Cmds<RefineMsg>) {
     cmds.observe_visible(2u32, "")
     cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
     cmds.subscribe(4u32, "visibility")
-    refine_paint(mut s, mut cmds)
+    refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
     refine_wake(mut s, mut cmds)
 }
 
@@ -60,7 +61,7 @@ pub fn refine_on(mut s: RefineState, move msg: RefineMsg, ev: web.Event, mut cmd
                 s.value = slot
                 s.animating = !s.reduced && std.f32.abs(s.value.to_f32() - s.pos) > 0.0005
                 cmds.pointer_capture_sel("#refinements .month-row", pe.pointer_id, true)
-                refine_paint(mut s, mut cmds)
+                refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
                 refine_wake(mut s, mut cmds)
                 changed = true
             }
@@ -84,7 +85,7 @@ pub fn refine_on(mut s: RefineState, move msg: RefineMsg, ev: web.Event, mut cmd
                         changed = true
                     }
                     s.animating = !s.reduced
-                    refine_paint(mut s, mut cmds)
+                    refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
                     refine_wake(mut s, mut cmds)
                 }
             }
@@ -103,7 +104,7 @@ pub fn refine_on(mut s: RefineState, move msg: RefineMsg, ev: web.Event, mut cmd
                 } else {
                     s.animating = std.f32.abs(goal - s.pos) > 0.0005
                 }
-                refine_paint(mut s, mut cmds)
+                refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
                 refine_wake(mut s, mut cmds)
                 changed = true
             }
@@ -133,7 +134,7 @@ pub fn refine_on(mut s: RefineState, move msg: RefineMsg, ev: web.Event, mut cmd
                     } else {
                         s.animating = std.f32.abs(goal - s.pos) > 0.0005
                     }
-                    refine_paint(mut s, mut cmds)
+                    refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
                     refine_wake(mut s, mut cmds)
                 }
                 changed = true
@@ -149,13 +150,13 @@ pub fn refine_notify(mut s: RefineState, kind: u32, _req_id: u32, payload: str, 
         s.w = std.f32.max(100.0, r.width.to_f32())
         s.h = std.f32.max(40.0, r.height.to_f32())
         s.dpr = std.f32.min(3.0, std.f32.max(1.0, r.dpr.to_f32()))
-        refine_paint(mut s, mut cmds)
+        refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
         return true
     }
     if kind == web.HOST_VISIBLE.to_u32() {
         let ve = web.VisibleEvent.parse(payload)
         s.visible = ve.visible
-        if s.visible { refine_paint(mut s, mut cmds); refine_wake(mut s, mut cmds) }
+        if s.visible { refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds); refine_wake(mut s, mut cmds) }
         return false
     }
     if kind == web.HOST_MEDIA.to_u32() {
@@ -163,41 +164,72 @@ pub fn refine_notify(mut s: RefineState, kind: u32, _req_id: u32, payload: str, 
         if s.reduced {
             s.pos = refine_goal(s)
             s.animating = false
+            if s.dancing {
+                cmds.set_style_sel(".month-row", "transform", "")
+                s.dancing = false
+            }
         }
-        refine_paint(mut s, mut cmds)
+        refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
         if !s.reduced { refine_wake(mut s, mut cmds) }
         return false
     }
     if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
         s.hidden = payload.trim() == "0"
-        if !s.hidden { refine_paint(mut s, mut cmds); refine_wake(mut s, mut cmds) }
+        if !s.hidden { refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds); refine_wake(mut s, mut cmds) }
         return false
     }
     if kind == web.HOST_CUSTOM.to_u32() {
         let bm = web.BroadcastMsg.parse(payload)
         if bm.topic == "mute" { s.muted = bm.data == "1" }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.dance.on_kawaii(on)
+                refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
+                refine_wake(mut s, mut cmds)
+            }
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active || s.dancing { refine_wake(mut s, mut cmds) }
+        }
         return false
     }
     if kind == web.HOST_RAF.to_u32() {
         s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.df = df
+        let was_dancing: bool = s.dancing
+        if !s.reduced && df.active {
+            cmds.set_style_sel(".month-row", "transform", kw_stage_transform(df, 3.5, 0.9))
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel(".month-row", "transform", "")
+            s.dancing = false
+        }
         if s.reduced {
             s.pos = refine_goal(s)
             s.animating = false
             return false
         }
-        if s.visible && !s.hidden && s.animating {
-            let fe = web.FrameEvent.parse(payload)
-            let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
-            let goal: f32 = refine_goal(s)
-            let k: f32 = if s.dragging && s.has_exact { 34.0 } else { 17.0 }
-            let alpha: f32 = 1.0 - std.f32.exp(0.0 - k * dt)
-            s.pos += (goal - s.pos) * alpha
-            if std.f32.abs(goal - s.pos) < 0.0008 {
-                s.pos = goal
-                s.animating = false
+        if s.visible && !s.hidden && (s.animating || s.dancing || was_dancing) {
+            if s.animating {
+                let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
+                let goal: f32 = refine_goal(s)
+                let k: f32 = if s.dragging && s.has_exact { 34.0 } else { 17.0 }
+                let alpha: f32 = 1.0 - std.f32.exp(0.0 - k * dt)
+                s.pos += (goal - s.pos) * alpha
+                if std.f32.abs(goal - s.pos) < 0.0008 {
+                    s.pos = goal
+                    s.animating = false
+                }
+                refine_paint(mut s, mut cmds); refine_kawaii_paint(s, mut cmds)
+            } else {
+                refine_kawaii_paint(s, mut cmds)
             }
-            refine_paint(mut s, mut cmds)
-            if s.animating { refine_wake(mut s, mut cmds) }
+            refine_wake(mut s, mut cmds)
             return true
         }
         return false
@@ -259,6 +291,12 @@ pub fn refine_draw(s: RefineState, mut v: web.View<RefineMsg>) {
                         v.canvas { v =>
                             v.id("cv-refine")
                             v.class("month-canvas")
+                        }
+                        v.canvas { v =>
+                            v.id("cv-refine-kw")
+                            v.class("month-canvas")
+                            v.attr("style", "position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none")
+                            v.aria_hidden()
                         }
                     }
                     v.div { v =>
@@ -343,8 +381,21 @@ priv fn refine_goal(s: RefineState) -> f32 {
     if s.dragging && s.has_exact { s.exact } else { s.value.to_f32() }
 }
 priv fn refine_wake(mut s: RefineState, mut cmds: web.Cmds<RefineMsg>) {
-    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on {
+    let moving: bool = s.animating || s.dance.active || s.dancing
+    if s.visible && !s.hidden && !s.reduced && moving && !s.raf_on {
         s.raf_on = true
         cmds.raf(10u32)
     }
+}
+
+priv fn refine_kawaii_paint(s: RefineState, mut cmds: web.Cmds<RefineMsg>) {
+    let w: f32 = if s.w < 1.0 { 880.0 } else { s.w }
+    let h: f32 = if s.h < 1.0 { 100.0 } else { s.h }
+    let c = web.Canvas2d.new()
+    let scale: f32 = if s.dpr > 2.0 { 3.0 } else { 2.0 }
+    c.size(w, h, scale)
+    c.clear_rect(0.0, 0.0, w, h)
+    if s.kawaii { kw_dance_overlay(mut c, w, h, s.df, true, 5.3) }
+    let kb = c.to_vec()
+    cmds.canvas2d_bytes("#cv-refine-kw", kb.view_of())
 }

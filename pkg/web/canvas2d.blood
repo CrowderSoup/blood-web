@@ -60,6 +60,9 @@ pub const C2D_OP_OFFSCREEN_BEGIN: u8 = 44u8
 pub const C2D_OP_OFFSCREEN_END: u8 = 45u8
 pub const C2D_OP_DRAW_OFFSCREEN: u8 = 46u8
 pub const C2D_OP_FILL_RECTS_BATCH: u8 = 47u8
+pub const C2D_OP_TRANSFORM: u8 = 48u8
+pub const C2D_OP_LINEAR_GRAD_STOPS: u8 = 49u8
+pub const C2D_OP_RADIAL_GRAD_STOPS: u8 = 50u8
 
 /// Reusable encoder for `BWC2` v1 command buffers.
 pub struct Canvas2d {
@@ -282,6 +285,17 @@ pub fn Canvas2d.set_transform(mut c: Canvas2d, a: f32, b: f32, dd: f32, e: f32, 
     c.count += 1u32
 }
 
+pub fn Canvas2d.transform(mut c: Canvas2d, a: f32, b: f32, dd: f32, e: f32, ff: f32, g: f32) {
+    c.ops.push_byte(C2D_OP_TRANSFORM)
+    c2d_f(mut c, a)
+    c2d_f(mut c, b)
+    c2d_f(mut c, dd)
+    c2d_f(mut c, e)
+    c2d_f(mut c, ff)
+    c2d_f(mut c, g)
+    c.count += 1u32
+}
+
 pub fn Canvas2d.reset_transform(mut c: Canvas2d) {
     c.ops.push_byte(C2D_OP_RESET_TRANSFORM)
     c.count += 1u32
@@ -464,6 +478,44 @@ pub fn Canvas2d.fill_rects_batch(mut c: Canvas2d, xywh: [f32]) {
         c2d_f(mut c, xywh[base + 1u64])
         c2d_f(mut c, xywh[base + 2u64])
         c2d_f(mut c, xywh[base + 3u64])
+        i += 1u64
+    }
+    c.count += 1u32
+}
+
+pub fn Canvas2d.linear_grad_stops(
+    mut c: Canvas2d, x0: f32, y0: f32, x1: f32, y1: f32, stops: [f32]
+) {
+    c.ops.push_byte(C2D_OP_LINEAR_GRAD_STOPS)
+    c2d_f(mut c, x0)
+    c2d_f(mut c, y0)
+    c2d_f(mut c, x1)
+    c2d_f(mut c, y1)
+    let n = stops.len() / 5u64
+    c2d_var(mut c, n.to_u32())
+    let i: u64 = 0u64
+    while i < n * 5u64 {
+        c2d_f(mut c, stops[i])
+        i += 1u64
+    }
+    c.count += 1u32
+}
+
+pub fn Canvas2d.radial_grad_stops(
+    mut c: Canvas2d, x0: f32, y0: f32, r0: f32, x1: f32, y1: f32, r1: f32, stops: [f32]
+) {
+    c.ops.push_byte(C2D_OP_RADIAL_GRAD_STOPS)
+    c2d_f(mut c, x0)
+    c2d_f(mut c, y0)
+    c2d_f(mut c, r0)
+    c2d_f(mut c, x1)
+    c2d_f(mut c, y1)
+    c2d_f(mut c, r1)
+    let n = stops.len() / 5u64
+    c2d_var(mut c, n.to_u32())
+    let i: u64 = 0u64
+    while i < n * 5u64 {
+        c2d_f(mut c, stops[i])
         i += 1u64
     }
     c.count += 1u32

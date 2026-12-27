@@ -1,7 +1,6 @@
 /// Borrowing exhibit: exact blood-lang.org #borrowing band (halftone orbs, comet, stamps).
 namespace bl_app
 
-@derive(Copy)
 pub struct BorrowState {
     pub tab: u32
     pub flip: bool
@@ -19,6 +18,11 @@ pub struct BorrowState {
     pub muted: bool
     pub animating: bool
     pub raf_live: bool
+    pub kawaii: bool
+    pub dancing: bool
+    pub dance: DanceClock
+    pub pulse: f32
+    pub beat_seen: i32
 }
 
 @derive(Copy, Eq, Show)
@@ -55,8 +59,9 @@ priv fn borrow_hash(a: u32, b: u32) -> f32 {
     (h2 ^ (h2 >> 16u32)).to_f32() / 4294967296.0
 }
 
-priv fn borrow_orb_buf(index: u64, r: f32) -> Vec<u8> {
+priv fn borrow_orb_buf(index: u64, r: f32, kawaii: bool) -> Vec<u8> {
     let psize: u64 = 128u64; let bytes: Vec<u8> = Vec.filled<u8>(psize * psize * 4u64, 0u8); let size = std.f32.ceil(r + 2.0); let k = psize.to_f32() / (size * 2.0)
+    let (cr, cg, cb) = borrow_orb_col(index.to_u32(), kawaii)
     let step: f32 = if r < 22.0 { 1.3 } else { 1.65 }; let n = std.f32.floor((r + 1.0) / step).to_i64(); let idxf: f32 = index.to_f32(); let j: i64 = -n
     while j <= n {
         let oddf: f32 = if j % 2i64 != 0i64 { 0.5 } else { 0.0 }; let y = j.to_f32() * step; let i: i64 = -n
@@ -72,7 +77,7 @@ priv fn borrow_orb_buf(index: u64, r: f32) -> Vec<u8> {
                         let xx = x0
                         while xx < x0 + sw {
                             if xx >= 0i64 && yy >= 0i64 && xx < psize.to_i64() && yy < psize.to_i64() {
-                                let off = (yy.to_u64() * psize + xx.to_u64()) * 4u64; bytes[off] = 237u8; bytes[off + 1u64] = 236u8; bytes[off + 2u64] = 231u8; bytes[off + 3u64] = 255u8
+                                let off = (yy.to_u64() * psize + xx.to_u64()) * 4u64; bytes[off] = cr; bytes[off + 1u64] = cg; bytes[off + 2u64] = cb; bytes[off + 3u64] = 255u8
                             }
                             xx += 1i64
                         }
@@ -90,13 +95,13 @@ priv fn borrow_orb_buf(index: u64, r: f32) -> Vec<u8> {
 priv fn borrow_build_plates(s: BorrowState, mut c: web.Canvas2d) {
     let r = s.w * 0.091 * 0.435
     for k in 0..8u64 {
-        let buf = borrow_orb_buf(k, r); c.offscreen_begin(1u32 + k.to_u32(), 128u32, 128u32); c.put_rgba(0u32, 0u32, 128u32, 128u32, buf.view_of()); c.offscreen_end()
+        let buf = borrow_orb_buf(k, r, s.kawaii); c.offscreen_begin(1u32 + k.to_u32(), 128u32, 128u32); c.put_rgba(0u32, 0u32, 128u32, 128u32, buf.view_of()); c.offscreen_end()
     }
 }
 
 priv fn borrow_sky(s: BorrowState, mut c: web.Canvas2d) {
     let w = s.w; let h = s.h; let loops = (w * 0.22).to_u64(); let st: u32 = 7523u32; c.fill_rgba(237u8, 236u8, 231u8, 1.0)
-    for _i in 0..loops {
+    for i in 0..loops {
         st = std.u32.wrapping_mul(st, 16807u32)
         let r1 = st.to_f32() / 4294967296.0
         st = std.u32.wrapping_mul(st, 16807u32)
@@ -105,13 +110,22 @@ priv fn borrow_sky(s: BorrowState, mut c: web.Canvas2d) {
         let r3 = st.to_f32() / 4294967296.0
         st = std.u32.wrapping_mul(st, 16807u32)
         let r4 = st.to_f32() / 4294967296.0; let x = r1 * w * 0.75; let y = r2 * h; let r3sq = r3 * r3; let d = 0.6 + r3sq * r3sq * 1.45
-        let edge = std.f32.min(std.f32.min(x, y), std.f32.min(w - x, h - y)) / 30.0; let a = (0.26 + 0.58 * r4) * borrow_clamp(edge, 0.0, 1.0); c.alpha(a); c.fill_rect(x, y, d, d)
+        let edge = std.f32.min(std.f32.min(x, y), std.f32.min(w - x, h - y)) / 30.0; let a = (0.26 + 0.58 * r4) * borrow_clamp(edge, 0.0, 1.0)
+        if s.kawaii {
+            let (cr, cg, cb) = borrow_kcol(i.to_u32()); c.fill_rgba(cr, cg, cb, a); c.fill_rect(x, y, d, d)
+        } else {
+            c.alpha(a); c.fill_rect(x, y, d, d)
+        }
     }
     c.alpha(1.0)
 }
 
-priv fn borrow_dust(idx: u32, cx: f32, cy: f32, r: f32, gone: f32, mut c: web.Canvas2d) {
-    c.alpha(1.0 - gone * 0.85)
+priv fn borrow_dust(idx: u32, cx: f32, cy: f32, r: f32, gone: f32, kawaii: bool, mut c: web.Canvas2d) {
+    if kawaii {
+        let (cr, cg, cb) = borrow_kcol(idx); c.fill_rgba(cr, cg, cb, 1.0 - gone * 0.85)
+    } else {
+        c.alpha(1.0 - gone * 0.85)
+    }
     for k in 0..26u64 {
         let h1 = borrow_hash(idx * 97u32 + k.to_u32(), 11u32); let h2 = borrow_hash(idx * 97u32 + k.to_u32(), 23u32); let h3 = borrow_hash(idx * 97u32 + k.to_u32(), 37u32)
         let ax = (h1 - 0.5) * r * 1.4; let ay = (h2 - 0.5) * r * 1.4; let sz = 1.6 + h3 * 2.6; let drift = 0.4 + h1 * 1.3; let tilt = (h2 - 0.5) * 2.0
@@ -131,7 +145,7 @@ priv fn borrow_draw_orbs(s: BorrowState, mut c: web.Canvas2d) {
         let cx = x0 + i.to_f32() * pitch; let gone = borrow_breakup(i.to_u32(), s.q); if gone <= 0.004 {
             c.draw_offscreen(1u32 + i.to_u32(), cx - size, y - size, size * 2.0, size * 2.0)
         } else {
-            borrow_dust(i.to_u32(), cx, y, r, gone, mut c); c.alpha(1.0)
+            borrow_dust(i.to_u32(), cx, y, r, gone, s.kawaii, mut c); c.alpha(1.0); c.fill_rgba(237u8, 236u8, 231u8, 1.0)
         }
     }
 }
@@ -162,24 +176,37 @@ priv fn borrow_draw_tail(s: BorrowState, mut c: web.Canvas2d) {
             j += 1i64
         }
     }
-    c.fill_rgba(247u8, 48u8, 74u8, 0.86); c.fill_rects_batch(rects.view_of()); c.fill_rgba(255u8, 138u8, 150u8, 0.88); c.fill_rects_batch(glints.view_of())
+    if s.kawaii {
+        c.fill_rgba(255u8, 143u8, 177u8, 0.9); c.fill_rects_batch(rects.view_of()); c.fill_rgba(255u8, 230u8, 163u8, 0.92); c.fill_rects_batch(glints.view_of())
+    } else {
+        c.fill_rgba(247u8, 48u8, 74u8, 0.86); c.fill_rects_batch(rects.view_of()); c.fill_rgba(255u8, 138u8, 150u8, 0.88); c.fill_rects_batch(glints.view_of())
+    }
 }
 
-priv fn borrow_draw_star(tipx: f32, tipy: f32, r: f32, is_fail: bool, alpha: f32, mut c: web.Canvas2d) {
+priv fn borrow_draw_star(tipx: f32, tipy: f32, r: f32, is_fail: bool, alpha: f32, kawaii: bool, mut c: web.Canvas2d) {
     if alpha <= 0.01 { return }; c.save(); c.translate(tipx, tipy); c.alpha(alpha); if is_fail {
-        c.shadow(r * 0.6, 0.0, 0.0, "rgba(255,60,86,0.8)"); c.radial_grad_fill(0.0, 0.0, 1.0, 0.0, 0.0, r * 0.9, "rgba(255,120,136,0.85)", "rgba(255,60,86,0.0)"); c.begin_path()
-        c.arc(0.0, 0.0, r * 0.85, 0.0, std.f32.PI * 2.0, false); c.fill(); c.shadow(0.0, 0.0, 0.0, "rgba(0,0,0,0)"); c.rotate(std.f32.PI * 0.25); c.fill_style("#ff4b64")
+        let sh: str = if kawaii { "rgba(255,143,177,0.82)" } else { "rgba(255,60,86,0.8)" }
+        let g0: str = if kawaii { "rgba(255,196,213,0.88)" } else { "rgba(255,120,136,0.85)" }
+        let g1: str = if kawaii { "rgba(255,143,177,0.0)" } else { "rgba(255,60,86,0.0)" }
+        let body: str = if kawaii { "#ff8fb1" } else { "#ff4b64" }
+        c.shadow(r * 0.6, 0.0, 0.0, sh); c.radial_grad_fill(0.0, 0.0, 1.0, 0.0, 0.0, r * 0.9, g0, g1); c.begin_path()
+        c.arc(0.0, 0.0, r * 0.85, 0.0, std.f32.PI * 2.0, false); c.fill(); c.shadow(0.0, 0.0, 0.0, "rgba(0,0,0,0)"); c.rotate(std.f32.PI * 0.25); c.fill_style(body)
         for _i in 0..4u64 {
             c.rotate(std.f32.PI * 0.5); c.begin_path(); c.move_to(-1.25, 0.0); c.line_to(0.0, r * 0.62); c.line_to(1.25, 0.0); c.close_path(); c.fill()
         }
-        c.fill_rgba(255u8, 208u8, 214u8, 1.0); c.begin_path(); c.arc(0.0, 0.0, r * 0.11, 0.0, std.f32.PI * 2.0, false); c.fill()
+        if kawaii { c.fill_rgba(255u8, 243u8, 236u8, 1.0) } else { c.fill_rgba(255u8, 208u8, 214u8, 1.0) }
+        c.begin_path(); c.arc(0.0, 0.0, r * 0.11, 0.0, std.f32.PI * 2.0, false); c.fill()
     } else {
-        c.shadow(r * 0.55, 0.0, 0.0, "rgba(255,255,255,0.9)"); c.radial_grad_fill(0.0, 0.0, 1.0, 0.0, 0.0, r, "rgba(255,255,255,0.9)", "rgba(255,255,255,0.0)"); c.begin_path()
-        c.arc(0.0, 0.0, r, 0.0, std.f32.PI * 2.0, false); c.fill(); c.fill_style("#ffffff")
+        let sh: str = if kawaii { "rgba(255,230,163,0.9)" } else { "rgba(255,255,255,0.9)" }
+        let g0: str = if kawaii { "rgba(255,230,163,0.92)" } else { "rgba(255,255,255,0.9)" }
+        let g1: str = if kawaii { "rgba(255,230,163,0.0)" } else { "rgba(255,255,255,0.0)" }
+        let body: str = if kawaii { "#ffe6a3" } else { "#ffffff" }
+        c.shadow(r * 0.55, 0.0, 0.0, sh); c.radial_grad_fill(0.0, 0.0, 1.0, 0.0, 0.0, r, g0, g1); c.begin_path()
+        c.arc(0.0, 0.0, r, 0.0, std.f32.PI * 2.0, false); c.fill(); c.fill_style(body)
         for _i in 0..4u64 {
             c.rotate(std.f32.PI * 0.5); c.begin_path(); c.move_to(-1.35, 0.0); c.line_to(0.0, r * 0.9); c.line_to(1.35, 0.0); c.close_path(); c.fill()
         }
-        c.begin_path(); c.arc(0.0, 0.0, r * 0.16, 0.0, std.f32.PI * 2.0, false); c.fill()
+        if kawaii { c.fill_rgba(255u8, 243u8, 236u8, 1.0) }; c.begin_path(); c.arc(0.0, 0.0, r * 0.16, 0.0, std.f32.PI * 2.0, false); c.fill()
     }
     c.restore()
 }
@@ -190,12 +217,15 @@ priv fn borrow_paint(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
     }
     c.size(s.w, s.h, s.dpr); c.clear_rect(0.0, 0.0, s.w, s.h); borrow_sky(s, mut c); borrow_draw_orbs(s, mut c); borrow_draw_tail(s, mut c); let w = s.w; let h = s.h
     let y_tip = h * borrow_row(s.p); let scale = (0.58 + 0.65 * borrow_clamp(w / 850.0, 0.0, 1.0)) * (1.0 + 0.2 * s.q); let r = scale * (20.0 + 4.0 * s.q)
-    borrow_draw_star(w * 0.552, y_tip, r, false, 1.0 - s.q, mut c); borrow_draw_star(w * 0.552, y_tip, r * 0.9, true, s.q, mut c); let bytes = c.to_vec()
+    borrow_draw_star(w * 0.552, y_tip, r, false, 1.0 - s.q, s.kawaii, mut c); borrow_draw_star(w * 0.552, y_tip, r * 0.9, true, s.q, s.kawaii, mut c)
+    if s.kawaii { borrow_kawaii_decor(s, mut c) }
+    let bytes = c.to_vec()
     cmds.canvas2d_bytes("#cv-borrow", bytes.view_of())
 }
 
 priv fn borrow_kick(mut s: BorrowState, mut cmds: web.Cmds<BorrowMsg>) {
-    if s.animating && s.visible && !s.hidden && !s.reduced && !s.raf_live {
+    let moving: bool = s.animating || s.dance.active || s.dancing
+    if moving && s.visible && !s.hidden && !s.reduced && !s.raf_live {
         cmds.raf(10u32)
         s.raf_live = true
     }
@@ -209,6 +239,7 @@ pub fn borrow_new(init: str) -> BorrowState {
         w: 873.0, h: 244.4, dpr: 2.0, plates_dirty: true,
         visible: true, hidden: false, reduced: false, muted: true,
         animating: false, raf_live: false,
+        kawaii: false, dancing: false, dance: DanceClock.new(), pulse: 0.0, beat_seen: -1i32,
     }
 }
 
@@ -255,19 +286,41 @@ pub fn borrow_notify(mut s: BorrowState, kind: u32, _req_id: u32, payload: str, 
     }
     if kind == web.HOST_MEDIA.to_u32() {
         s.reduced = payload.trim() == "1"; if s.reduced {
-            s.p = s.p_target; s.q = s.q_target; s.animating = false
+            s.p = s.p_target; s.q = s.q_target; s.animating = false; s.pulse = 0.0
+            if s.dancing { cmds.set_style_sel(".loan-art", "transform", ""); s.dancing = false }
         }
         borrow_paint(mut s, mut cmds); if !s.reduced { borrow_kick(mut s, mut cmds) }; return true
     }
     if kind == web.HOST_CUSTOM.to_u32() {
-        let bm = web.BroadcastMsg.parse(payload); if bm.topic == "mute" { s.muted = bm.data == "1" }; return false
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "mute" { s.muted = bm.data == "1"; return false }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            s.kawaii = on
+            s.dance.on_kawaii(on)
+            s.plates_dirty = true
+            borrow_paint(mut s, mut cmds)
+            borrow_kick(mut s, mut cmds)
+            return true
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active { borrow_kick(mut s, mut cmds) }
+            return false
+        }
+        return false
     }
     if kind == web.HOST_RAF.to_u32() {
-        s.raf_live = false; let changed = false; if s.reduced {
+        s.raf_live = false; let changed = false
+        let fe = web.FrameEvent.parse(payload)
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.pulse = if df.active { df.kick + df.snare * 0.5 + df.bounce * 0.3 } else { 0.0 }
+        if df.active { s.beat_seen = df.beat }
+        if s.reduced {
             let done = s.p != s.p_target || s.q != s.q_target; s.p = s.p_target; s.q = s.q_target; s.animating = false
             changed = done
         } else if s.visible && !s.hidden {
-            let fe = web.FrameEvent.parse(payload); let dt = borrow_clamp(fe.dt_ms.to_f32(), 0.0, 50.0) / 1000.0; let k = 1.0 - std.f32.exp(-12.0 * dt)
+            let dt = borrow_clamp(fe.dt_ms.to_f32(), 0.0, 50.0) / 1000.0; let k = 1.0 - std.f32.exp(-12.0 * dt)
             if std.f32.abs(s.p_target - s.p) > 0.0002 {
                 s.p += (s.p_target - s.p) * k; if std.f32.abs(s.p_target - s.p) < 0.002 { s.p = s.p_target }
                 changed = true
@@ -278,9 +331,83 @@ pub fn borrow_notify(mut s: BorrowState, kind: u32, _req_id: u32, payload: str, 
             } else { s.q = s.q_target }
             s.animating = std.f32.abs(s.p_target - s.p) > 0.002 || std.f32.abs(s.q_target - s.q) > 0.002
         }
-        borrow_paint(mut s, mut cmds); if s.visible && !s.hidden && !s.reduced && s.animating { cmds.raf(10u32); s.raf_live = true }; return changed
+        if !s.reduced && df.active && s.visible && !s.hidden {
+            let ty: f32 = 0.0 - 5.0 * df.bounce + 2.0 * df.kick
+            let factor: f32 = if s.kawaii { 1.6 } else { 0.9 }
+            let rot: f32 = df.sway * factor
+            let tr = "translateY(${borrow_fmt(ty, 2u64)}px) rotate(${borrow_fmt(rot, 2u64)}deg)"
+            cmds.set_style_sel(".loan-art", "transform", tr)
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel(".loan-art", "transform", "")
+            s.dancing = false
+        }
+        borrow_paint(mut s, mut cmds)
+        let moving: bool = s.animating || s.dance.active || s.dancing
+        if s.visible && !s.hidden && !s.reduced && moving { cmds.raf(10u32); s.raf_live = true }
+        return changed
     }
     false
+}
+
+priv fn borrow_kcol(i: u32) -> (u8, u8, u8) {
+    let k: u32 = i % 5u32
+    if k == 0u32 { return (255u8, 143u8, 177u8) }
+    if k == 1u32 { return (255u8, 230u8, 163u8) }
+    if k == 2u32 { return (205u8, 184u8, 255u8) }
+    if k == 3u32 { return (168u8, 224u8, 255u8) }
+    (159u8, 240u8, 208u8)
+}
+
+priv fn borrow_orb_col(index: u32, kawaii: bool) -> (u8, u8, u8) {
+    if kawaii { return borrow_kcol(index) }
+    (237u8, 236u8, 231u8)
+}
+
+priv fn borrow_sparkle(mut c: web.Canvas2d, x: f32, y: f32, r: f32, col: u32, a: f32, rot: f32) {
+    if r <= 0.2 || a <= 0.01 { return }
+    let (cr, cg, cb) = borrow_kcol(col)
+    let w: f32 = r * 0.24
+    c.save(); c.translate(x, y); c.rotate(rot); c.fill_rgba(cr, cg, cb, a); c.begin_path()
+    c.move_to(0.0, 0.0 - r)
+    c.quad_to(w * 0.5, 0.0 - w * 0.5, r * 0.86, 0.0)
+    c.quad_to(w * 0.5, w * 0.5, 0.0, r)
+    c.quad_to(0.0 - w * 0.5, w * 0.5, 0.0 - r * 0.86, 0.0)
+    c.quad_to(0.0 - w * 0.5, 0.0 - w * 0.5, 0.0, 0.0 - r)
+    c.close_path(); c.fill(); c.restore()
+}
+
+priv fn borrow_heart(mut c: web.Canvas2d, x: f32, y: f32, r: f32, col: u32, a: f32, rot: f32) {
+    if r <= 0.2 || a <= 0.01 { return }
+    let (cr, cg, cb) = borrow_kcol(col)
+    c.save(); c.translate(x, y); c.rotate(rot); c.fill_rgba(cr, cg, cb, a); c.begin_path()
+    c.move_to(0.0, r * 0.88)
+    c.bezier_to(0.0 - r * 1.15, r * 0.25, 0.0 - r * 1.18, 0.0 - r * 0.82, 0.0 - r * 0.48, 0.0 - r * 0.82)
+    c.bezier_to(0.0 - r * 0.16, 0.0 - r * 0.82, 0.0, 0.0 - r * 0.56, 0.0, 0.0 - r * 0.36)
+    c.bezier_to(0.0, 0.0 - r * 0.56, r * 0.16, 0.0 - r * 0.82, r * 0.48, 0.0 - r * 0.82)
+    c.bezier_to(r * 1.18, 0.0 - r * 0.82, r * 1.15, r * 0.25, 0.0, r * 0.88)
+    c.close_path(); c.fill(); c.restore()
+}
+
+priv fn borrow_kawaii_decor(s: BorrowState, mut c: web.Canvas2d) {
+    let p: f32 = std.f32.min(1.0, std.f32.max(0.0, s.pulse))
+    if !s.dancing || s.pulse <= 0.01 { return }
+    let w = s.w; let h = s.h; let r = w * 0.091 * 0.435; let pitch = w * 0.091; let x0 = w * 0.138; let y = h * borrow_row(s.p)
+    let beat = s.beat_seen.to_f32() * 0.75
+    for i in 0..5u64 {
+        let cx = x0 + i.to_f32() * pitch
+        let ang = beat + i.to_f32() * 1.21
+        let rad = r * 0.92 + 3.0 + 5.0 * p
+        let sx = cx + std.f32.cos(ang) * rad
+        let sy = y + std.f32.sin(ang) * rad * 0.62 - 2.0
+        let sz = 2.4 + 3.6 * p
+        let a = 0.25 + 0.75 * p
+        if i % 2u64 == 0u64 { borrow_heart(mut c, sx, sy, sz * 0.9, i.to_u32(), a, std.f32.sin(ang) * 0.3) }
+        else { borrow_sparkle(mut c, sx, sy, sz * 1.25, i.to_u32() + 1u32, a, ang) }
+    }
+    let tipx = w * 0.552; let tipy = h * borrow_row(s.p)
+    borrow_heart(mut c, tipx - 18.0 - 6.0 * p, tipy - 14.0 - 4.0 * p, 2.6 + 2.4 * p, 0u32, 0.3 + 0.7 * p, 0.15)
+    borrow_sparkle(mut c, tipx + 16.0 + 4.0 * p, tipy - 16.0, 2.8 + 3.2 * p, 1u32, 0.3 + 0.7 * p, 0.7)
 }
 
 priv fn borrow_tab_btn(active: bool, idx: u32, label: str, mut v: web.View<BorrowMsg>) {

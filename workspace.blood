@@ -7,6 +7,9 @@ Workspace {
         "examples/landing",
         "examples/blood-lang/worker",
         "examples/blood-lang/app",
+        "examples/blood-lang/seq",
+        "examples/blood-lang/anime_seq",
+        "examples/blood-lang/requiem",
         "examples/blood-lang/site",
     ]
     default: [
@@ -17,6 +20,9 @@ Workspace {
         "examples/landing",
         "examples/blood-lang/worker",
         "examples/blood-lang/app",
+        "examples/blood-lang/seq",
+        "examples/blood-lang/anime_seq",
+        "examples/blood-lang/requiem",
         "examples/blood-lang/site",
     ]
 }

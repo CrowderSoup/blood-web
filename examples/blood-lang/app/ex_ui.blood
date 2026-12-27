@@ -9,7 +9,6 @@ pub enum BeatMsg {
     Tap
 }
 
-@derive(Copy)
 pub struct BeatState {
     pub os: u8
     pub rows: [[u8; 4]; 4]
@@ -33,6 +32,9 @@ pub struct BeatState {
     pub started: bool
     pub raf_on: bool
     pub sprites_ready: bool
+    pub kawaii: bool
+    pub dancing: bool
+    pub dance: DanceClock
 }
 
 priv fn beat_patterns() -> [[u8; 4]; 4] {
@@ -69,6 +71,9 @@ pub fn beat_new(init: str) -> BeatState {
         started: false,
         raf_on: false,
         sprites_ready: false,
+        kawaii: false,
+        dancing: false,
+        dance: DanceClock.new(),
     }
 }
 
@@ -137,10 +142,16 @@ pub fn beat_notify(mut s: BeatState, kind: u32, req_id: u32, payload: str, mut c
         let red: bool = payload.trim() == "1"
         if red == s.reduced { return false }
         s.reduced = red
-        if red && s.playing {
-            s.playing = false
-            s.phase_ms = 0.0
-            beat_art_paint(s, false, mut cmds)
+        if red {
+            if s.dancing {
+                s.dancing = false
+                cmds.set_style_sel(".ui-window", "transform", "")
+            }
+            if s.playing {
+                s.playing = false
+                s.phase_ms = 0.0
+                beat_art_paint(s, false, mut cmds)
+            }
         }
         return false
     }
@@ -153,6 +164,17 @@ pub fn beat_notify(mut s: BeatState, kind: u32, req_id: u32, payload: str, mut c
         if bm.topic == "mute" {
             let next: bool = bm.data == "1"
             if next != s.muted { s.muted = next; return true }
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii { s.kawaii = on; return true }
+            return false
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active { beat_wake(mut s, mut cmds) }
+            return false
         }
         return false
     }
@@ -160,6 +182,7 @@ pub fn beat_notify(mut s: BeatState, kind: u32, req_id: u32, payload: str, mut c
         s.raf_on = false
         let fe = web.FrameEvent.parse(payload)
         let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32()))
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
         if !s.reduced { s.time += dt / 1000.0 }
         s.hit_age += dt
         s.tap_age += dt
@@ -171,11 +194,22 @@ pub fn beat_notify(mut s: BeatState, kind: u32, req_id: u32, payload: str, mut c
                 s.phase_ms -= step_ms
                 s.step = (s.step + 1u32) % 8u32
                 s.hit_age = 0.0
-                beat_emit_step(s, s.step, mut cmds)
+                if !s.dance.active { beat_emit_step(s, s.step, mut cmds) }
                 guard += 1u32
             }
         }
         beat_art_paint(s, false, mut cmds)
+        if !s.reduced && df.active {
+            let ty: f32 = 0.0 - 6.0 * df.bounce + 2.0 * df.kick
+            let factor: f32 = if s.kawaii { 2.0 } else { 1.2 }
+            let rot: f32 = df.sway * factor
+            let tr = "translateY(${beat_fmt(ty)}px) rotate(${beat_fmt(rot)}deg)"
+            cmds.set_style_sel(".ui-window", "transform", tr)
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel(".ui-window", "transform", "")
+            s.dancing = false
+        }
         beat_wake(mut s, mut cmds)
         return false
     }
@@ -336,7 +370,7 @@ priv fn beat_toggle_pad(mut s: BeatState, row: u64, col: u64, mut cmds: web.Cmds
     s.tap_age = 0.0
     if !was {
         beat_arm_audio(mut s, mut cmds)
-        beat_voice(s, row.to_u32(), s.step, mut cmds)
+        if !s.dance.active { beat_voice(s, row.to_u32(), s.step, mut cmds) }
     }
 }
 
@@ -346,7 +380,7 @@ priv fn beat_toggle_play(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
         s.phase_ms = 0.0
     } else if s.reduced {
         beat_arm_audio(mut s, mut cmds)
-        beat_emit_step(s, s.step, mut cmds)
+        if !s.dance.active { beat_emit_step(s, s.step, mut cmds) }
     } else {
         s.playing = true
         s.started = true
@@ -356,11 +390,21 @@ priv fn beat_toggle_play(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
 }
 
 priv fn beat_wake(mut s: BeatState, mut cmds: web.Cmds<BeatMsg>) {
-    let moving: bool = s.playing || s.hit_age < 640.0 || s.tap_age < 640.0
+    let moving: bool = s.playing || s.hit_age < 640.0 || s.tap_age < 640.0 || s.dance.active || s.dancing
     if s.visible && !s.hidden && !s.reduced && moving && !s.raf_on {
         cmds.raf(10u32)
         s.raf_on = true
     }
+}
+
+priv fn beat_fmt(v: f32) -> str {
+    let sc = (v * 100.0).to_i32()
+    let neg = sc < 0i32
+    let a = if neg { 0i32 - sc } else { sc }
+    let whole = a / 100i32
+    let frac = a % 100i32
+    let sign = if neg { "-" } else { "" }
+    if frac < 10i32 { "${sign}${whole}.0${frac}" } else { "${sign}${whole}.${frac}" }
 }
 
 priv fn beat_clamp(v: f32) -> f32 { if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v } }

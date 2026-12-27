@@ -1,7 +1,6 @@
 /// Incremental compilation exhibit: 9-node online-order DAG with halftone comet pulses (BWC2).
 namespace bl_app
 
-@derive(Copy)
 pub struct IncrState {
     pub w: f32, pub h: f32, pub dpr: f32,
     pub mode: u32, pub sel: u32, pub narrow: bool,
@@ -9,6 +8,8 @@ pub struct IncrState {
     pub animating: bool, pub raf_on: bool, pub wave_t: f32,
     pub track_w: f32, pub track_h: f32, pub track_dpr: f32, pub track_narrow: bool, pub track_ready: bool,
     pub overlay_key: u32, pub overlay_w: f32, pub overlay_h: f32, pub overlay_dpr: f32, pub overlay_narrow: bool,
+    pub kawaii: bool, pub dancing: bool, pub dance: DanceClock,
+    pub pulse: f32, pub beat_seen: i32,
 }
 
 @derive(Copy, Eq, Show)
@@ -30,6 +31,8 @@ pub fn incr_new(init: str) -> IncrState {
         animating: false, raf_on: false, wave_t: 999.0,
         track_w: 0.0, track_h: 0.0, track_dpr: 0.0, track_narrow: false, track_ready: false,
         overlay_key: 99u32, overlay_w: 0.0, overlay_h: 0.0, overlay_dpr: 0.0, overlay_narrow: false,
+        kawaii: false, dancing: false, dance: DanceClock.new(),
+        pulse: 0.0, beat_seen: -1i32,
     }
 }
 
@@ -39,7 +42,7 @@ pub fn incr_init(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
     cmds.match_media(3u32, "(prefers-reduced-motion: reduce)")
     cmds.match_media(5u32, "(max-width: 640px)")
     cmds.subscribe(4u32, "visibility")
-    incr_paint(mut s, mut cmds)
+    incr_refresh(mut s, mut cmds)
     incr_wake(mut s, mut cmds)
 }
 
@@ -85,13 +88,13 @@ pub fn incr_notify(mut s: IncrState, kind: u32, req_id: u32, payload: str, mut c
         s.w = std.f32.max(100.0, r.width.to_f32())
         s.h = std.f32.max(80.0, r.height.to_f32())
         s.dpr = std.f32.min(3.0, std.f32.max(1.0, r.dpr.to_f32()))
-        incr_paint(mut s, mut cmds)
+        incr_refresh(mut s, mut cmds)
         return false
     }
     if kind == web.HOST_VISIBLE.to_u32() {
         let ve = web.VisibleEvent.parse(payload)
         s.visible = ve.visible
-        if s.visible { incr_paint(mut s, mut cmds); incr_wake(mut s, mut cmds) }
+        if s.visible { incr_refresh(mut s, mut cmds); incr_wake(mut s, mut cmds) }
         return false
     }
     if kind == web.HOST_MEDIA.to_u32() {
@@ -99,14 +102,17 @@ pub fn incr_notify(mut s: IncrState, kind: u32, req_id: u32, payload: str, mut c
         if req_id == 5u32 {
             if on != s.narrow {
                 s.narrow = on
-                incr_paint(mut s, mut cmds)
+                incr_refresh(mut s, mut cmds)
                 return true
             }
             return false
         }
         s.reduced = on
-        if s.reduced { s.wave_t = 999.0; s.animating = false }
-        incr_paint(mut s, mut cmds)
+        if s.reduced {
+            s.wave_t = 999.0; s.animating = false
+            if s.dancing { cmds.set_style_sel(".ic-stage", "transform", ""); s.dancing = false }
+        }
+        incr_refresh(mut s, mut cmds)
         if !s.reduced { incr_wake(mut s, mut cmds) }
         return false
     }
@@ -117,18 +123,49 @@ pub fn incr_notify(mut s: IncrState, kind: u32, req_id: u32, payload: str, mut c
     }
     if kind == web.HOST_CUSTOM.to_u32() {
         let bm = web.BroadcastMsg.parse(payload)
-        if bm.topic == "mute" { s.muted = bm.data == "1" }
+        if bm.topic == "mute" {
+            s.muted = bm.data == "1"
+            return false
+        }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            s.kawaii = on
+            s.dance.on_kawaii(on)
+            incr_kawaii_style(s, mut cmds)
+            incr_refresh(mut s, mut cmds)
+            incr_wake(mut s, mut cmds)
+            return true
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active { incr_wake(mut s, mut cmds) }
+            return false
+        }
         return false
     }
     if kind == web.HOST_RAF.to_u32() {
         s.raf_on = false
+        let fe = web.FrameEvent.parse(payload)
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.pulse = if df.active { df.kick + df.snare * 0.5 + df.bounce * 0.3 } else { 0.0 }
+        if df.active { s.beat_seen = df.beat }
         if s.animating && !s.reduced && s.visible && !s.hidden {
-            let fe = web.FrameEvent.parse(payload)
             let dt: f32 = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32())) / 1000.0
             s.wave_t += dt
             if s.wave_t >= 0.95 { s.wave_t = 0.95; s.animating = false }
         }
-        incr_paint(mut s, mut cmds)
+        if !s.reduced && df.active && s.visible && !s.hidden {
+            let ty: f32 = 0.0 - 5.0 * df.bounce + 2.0 * df.kick
+            let factor: f32 = if s.kawaii { 1.6 } else { 0.9 }
+            let rot: f32 = df.sway * factor
+            let tr = "translateY(${incr_fmt(ty)}px) rotate(${incr_fmt(rot)}deg)"
+            cmds.set_style_sel(".ic-stage", "transform", tr)
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel(".ic-stage", "transform", "")
+            s.dancing = false
+        }
+        incr_refresh(mut s, mut cmds)
         incr_wake(mut s, mut cmds)
         return false
     }
@@ -235,6 +272,13 @@ priv fn incr_view_stage(s: IncrState, mut v: web.View<IncrMsg>) {
             v.class("ic-canvas")
             v.width_attr(if narrow { "680" } else { "1760" })
             v.height_attr(if narrow { "880" } else { "464" })
+            v.aria_hidden()
+        }
+        v.canvas { v =>
+            v.id("cv-incr-kawaii")
+            v.width_attr(if narrow { "680" } else { "1760" })
+            v.height_attr(if narrow { "880" } else { "464" })
+            v.attr("style", "position:absolute;inset:0;width:100%;height:100%;pointer-events:none")
             v.aria_hidden()
         }
         let vb: str = if narrow { "0 0 340 440" } else { "0 0 880 232" }
@@ -552,14 +596,91 @@ priv fn incr_stat_text(sel: u32, mode: u32) -> str {
 
 priv fn incr_restart(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
     if s.reduced { s.wave_t = 999.0; s.animating = false } else { s.wave_t = 0.0; s.animating = true }
-    incr_paint(mut s, mut cmds)
+    incr_refresh(mut s, mut cmds)
     incr_wake(mut s, mut cmds)
 }
+priv fn incr_refresh(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    incr_paint(mut s, mut cmds)
+    incr_kawaii_paint(s, mut cmds)
+}
 priv fn incr_wake(mut s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
-    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on {
+    let moving: bool = s.animating || s.dance.active || s.dancing
+    if s.visible && !s.hidden && !s.reduced && moving && !s.raf_on {
         s.raf_on = true
         cmds.raf(10u32)
     }
+}
+
+priv fn incr_fmt(v: f32) -> str { std.text.fmt_f32_fixed(v, 2u64) }
+
+priv fn incr_kcol(i: u32) -> (u8, u8, u8) {
+    let k: u32 = i % 5u32
+    if k == 0u32 { return (255u8, 143u8, 177u8) }
+    if k == 1u32 { return (255u8, 230u8, 163u8) }
+    if k == 2u32 { return (205u8, 184u8, 255u8) }
+    if k == 3u32 { return (168u8, 224u8, 255u8) }
+    (159u8, 240u8, 208u8)
+}
+
+priv fn incr_kawaii_style(s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    let fl: str = if s.kawaii { "saturate(0.76) brightness(1.12) hue-rotate(335deg) sepia(0.15)" } else { "" }
+    cmds.set_style_sel("#cv-incr", "filter", fl)
+}
+
+priv fn incr_sparkle(mut c: web.Canvas2d, x: f32, y: f32, r: f32, col: u32, a: f32, rot: f32) {
+    if r <= 0.2 || a <= 0.01 { return }
+    let (cr, cg, cb) = incr_kcol(col)
+    let w: f32 = r * 0.24
+    c.save(); c.translate(x, y); c.rotate(rot); c.fill_rgba(cr, cg, cb, a); c.begin_path()
+    c.move_to(0.0, 0.0 - r)
+    c.quad_to(w * 0.5, 0.0 - w * 0.5, r * 0.86, 0.0)
+    c.quad_to(w * 0.5, w * 0.5, 0.0, r)
+    c.quad_to(0.0 - w * 0.5, w * 0.5, 0.0 - r * 0.86, 0.0)
+    c.quad_to(0.0 - w * 0.5, 0.0 - w * 0.5, 0.0, 0.0 - r)
+    c.close_path(); c.fill(); c.restore()
+}
+
+priv fn incr_heart(mut c: web.Canvas2d, x: f32, y: f32, r: f32, col: u32, a: f32, rot: f32) {
+    if r <= 0.2 || a <= 0.01 { return }
+    let (cr, cg, cb) = incr_kcol(col)
+    c.save(); c.translate(x, y); c.rotate(rot); c.fill_rgba(cr, cg, cb, a); c.begin_path()
+    c.move_to(0.0, r * 0.88)
+    c.bezier_to(0.0 - r * 1.15, r * 0.25, 0.0 - r * 1.18, 0.0 - r * 0.82, 0.0 - r * 0.48, 0.0 - r * 0.82)
+    c.bezier_to(0.0 - r * 0.16, 0.0 - r * 0.82, 0.0, 0.0 - r * 0.56, 0.0, 0.0 - r * 0.36)
+    c.bezier_to(0.0, 0.0 - r * 0.56, r * 0.16, 0.0 - r * 0.82, r * 0.48, 0.0 - r * 0.82)
+    c.bezier_to(r * 1.18, 0.0 - r * 0.82, r * 1.15, r * 0.25, 0.0, r * 0.88)
+    c.close_path(); c.fill(); c.restore()
+}
+
+priv fn incr_kawaii_paint(s: IncrState, mut cmds: web.Cmds<IncrMsg>) {
+    let c = web.Canvas2d.new()
+    let view_w: f32 = if s.narrow { 340.0 } else { 880.0 }
+    let bake: f32 = if s.dpr > 2.0 { 3.0 } else { 2.0 }
+    c.size(s.w, s.h, bake)
+    c.clear_rect(0.0, 0.0, s.w, s.h)
+    if s.kawaii && s.dancing && s.pulse > 0.01 && !s.reduced {
+        let k: f32 = s.w / view_w
+        c.scale(k, k)
+        let p: f32 = std.f32.min(1.0, std.f32.max(0.0, s.pulse))
+        for i in 0..9u64 {
+            let iu: u32 = i.to_u32()
+            let x: f32 = incr_xh(iu, s.narrow).to_f32() / 100.0
+            let y: f32 = incr_yh(iu, s.narrow).to_f32() / 100.0
+            let ang: f32 = s.beat_seen.to_f32() * 0.75 + i.to_f32() * 1.37
+            let rad: f32 = 10.0 + 6.0 * p + (iu % 3u32).to_f32()
+            let sx: f32 = x + std.f32.cos(ang) * rad
+            let sy: f32 = y + std.f32.sin(ang) * rad * 0.72
+            let sz: f32 = 2.2 + 3.4 * p
+            let a: f32 = 0.25 + 0.75 * p
+            if i % 3u64 == 0u64 {
+                incr_heart(mut c, sx, sy, sz * 0.9, iu, a, std.f32.sin(ang) * 0.35)
+            } else {
+                incr_sparkle(mut c, sx, sy, sz, iu + 1u32, a, ang)
+            }
+        }
+    }
+    let bytes = c.to_vec()
+    cmds.canvas2d_bytes("#cv-incr-kawaii", bytes.view_of())
 }
 
 priv const incr_EDGE_A: [u32; 9] = [0u32, 0u32, 1u32, 1u32, 3u32, 4u32, 5u32, 4u32, 2u32]

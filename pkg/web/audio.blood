@@ -24,6 +24,9 @@ pub const AUD_OP_STOP: u8 = 6u8
 pub const AUD_OP_SET_VOICE_GAIN: u8 = 7u8
 pub const AUD_OP_SET_VOICE_RATE: u8 = 8u8
 pub const AUD_OP_UNLOAD: u8 = 9u8
+pub const AUD_OP_LOAD_URL: u8 = 10u8
+pub const AUD_OP_WORKLET_START: u8 = 11u8
+pub const AUD_OP_WORKLET_CMD: u8 = 12u8
 
 /// Reusable batch encoder for `BWAU` v1 frames.
 pub struct AudioBuf {
@@ -79,6 +82,13 @@ priv fn aud_var(mut b: AudioBuf, val: u32) {
 
 priv fn aud_f32(mut b: AudioBuf, v: f32) {
     b.ops.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn aud_push_str(mut b: AudioBuf, s: str) -> (u32, u32) {
+    let off = b.data.len().to_u32()
+    let len = s.len().to_u32()
+    b.data.push_str(s)
+    (off, len)
 }
 
 pub fn AudioBuf.unlock(mut b: AudioBuf) {
@@ -151,6 +161,51 @@ pub fn AudioBuf.set_voice_rate(mut b: AudioBuf, voice_id: u32, rate: f32, ramp_s
 pub fn AudioBuf.unload(mut b: AudioBuf, id: u32) {
     b.ops.push_byte(AUD_OP_UNLOAD)
     aud_var(mut b, id)
+    b.count += 1u32
+}
+
+/// Fetches and decodes an audio URL into sample id (deduped per id in the host).
+pub fn AudioBuf.load_url(mut b: AudioBuf, id: u32, url: str) {
+    let (off, len) = aud_push_str(mut b, url)
+    b.ops.push_byte(AUD_OP_LOAD_URL)
+    aud_var(mut b, id)
+    aud_var(mut b, off)
+    aud_var(mut b, len)
+    b.count += 1u32
+}
+
+/// Starts a zero-import audio worklet (blood-worklet.js) hosting a blood_seq_* WASM.
+/// Ordered payload: two UTF-8 string refs, then fixed LE u32 track/variant/phase, then f32 gain.
+pub fn AudioBuf.worklet_start(
+    mut b: AudioBuf,
+    worklet_url: str,
+    wasm_url: str,
+    track_id: u32,
+    variant_id: u32,
+    phase_id: u32,
+    gain: f32,
+) {
+    let (off1, len1) = aud_push_str(mut b, worklet_url)
+    let (off2, len2) = aud_push_str(mut b, wasm_url)
+    b.ops.push_byte(AUD_OP_WORKLET_START)
+    aud_var(mut b, off1)
+    aud_var(mut b, len1)
+    aud_var(mut b, off2)
+    aud_var(mut b, len2)
+    b.ops.push_u32_le(track_id)
+    b.ops.push_u32_le(variant_id)
+    b.ops.push_u32_le(phase_id)
+    aud_f32(mut b, gain)
+    b.count += 1u32
+}
+
+/// Sends a control command to the running worklet.
+/// 0=stop, 1=release, 2=jump(a=phase), 3=start(a=track, arg_b=phase), 4=setVariant(a), 5=stepLead, 6=setGain(a/1000).
+pub fn AudioBuf.worklet_cmd(mut b: AudioBuf, cmd: u32, a: u32, arg_b: u32) {
+    b.ops.push_byte(AUD_OP_WORKLET_CMD)
+    aud_var(mut b, cmd)
+    aud_var(mut b, a)
+    aud_var(mut b, arg_b)
     b.count += 1u32
 }
 

@@ -8,12 +8,12 @@ pub enum ShrinkMsg {
     TogglePlay
 }
 
-@derive(Copy)
 pub struct ShrinkState {
     pub mode: u8, pub index: u32, pub next: i32, pub elapsed: f32, pub rev: f32, pub opacity: f32,
     pub target: f32, pub sx: f32, pub sv: f32, pub visible: bool, pub hidden: bool, pub reduced: bool,
     pub animating: bool, pub raf_on: bool, pub gpu_init: bool, pub muted: bool, pub narrow: bool,
     pub css_w: f32, pub css_h: f32, pub dpr: f32,
+    pub kawaii: bool, pub dance: DanceClock, pub dancing: bool, pub df: DanceFrame,
 }
 
 @derive(Copy)
@@ -36,6 +36,7 @@ pub fn shrink_new(init: str) -> ShrinkState {
         target: if start_min { 1.0 } else { 0.0 }, sx: if start_min { 1.0 } else { 0.0 }, sv: 0.0,
         visible: true, hidden: false, reduced: false, animating: false, raf_on: false,
         gpu_init: false, muted: true, narrow: false, css_w: 880.0, css_h: 260.0, dpr: 1.0,
+        kawaii: false, dance: DanceClock.new(), dancing: false, df: kw_rest_frame(),
     }
 }
 
@@ -109,6 +110,10 @@ pub fn shrink_notify(mut s: ShrinkState, kind: u32, req_id: u32, payload: str, m
         }
         if req_id == 3u32 && on != s.reduced {
             s.reduced = on
+            if on && s.dancing {
+                cmds.set_style_sel("#shrinking .vault", "transform", "")
+                s.dancing = false
+            }
             if on && (s.mode == 1u8 || s.mode == 2u8 || s.sx != s.target || s.rev < 1.0 || s.opacity < 1.0) {
                 s.mode = 0u8; s.next = -1i32; s.index = 5u32; s.rev = 1.0; s.opacity = 1.0
                 s.sx = s.target; s.sv = 0.0; s.animating = false
@@ -130,6 +135,19 @@ pub fn shrink_notify(mut s: ShrinkState, kind: u32, req_id: u32, payload: str, m
             let next = bm.data == "1"
             if next != s.muted { s.muted = next; return true }
         }
+        if bm.topic == "kawaii" {
+            let on: bool = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                s.dance.on_kawaii(on)
+                shrink_paint(mut s, mut cmds)
+                shrink_wake(mut s, mut cmds)
+            }
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active || s.dancing { shrink_wake(mut s, mut cmds) }
+        }
         return false
     }
     if kind == web.HOST_GPU_CONTEXT_LOST.to_u32() {
@@ -142,6 +160,15 @@ pub fn shrink_notify(mut s: ShrinkState, kind: u32, req_id: u32, payload: str, m
         let fe = web.FrameEvent.parse(payload)
         let dt_ms = std.f32.min(50.0, std.f32.max(0.0, fe.dt_ms.to_f32()))
         let dt = dt_ms / 1000.0
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        s.df = df
+        if !s.reduced && df.active {
+            cmds.set_style_sel("#shrinking .vault", "transform", kw_stage_transform(df, 4.0, 0.9))
+            s.dancing = true
+        } else if s.dancing {
+            cmds.set_style_sel("#shrinking .vault", "transform", "")
+            s.dancing = false
+        }
         let active = false
         if s.mode == 1u8 || s.mode == 2u8 || s.sx != s.target || s.sv != 0.0 || s.rev < 1.0 || s.opacity < 1.0 {
             active = shrink_tick(mut s, dt, s.reduced)
@@ -230,7 +257,8 @@ priv fn shrink_tick(mut s: ShrinkState, dt: f32, still: bool) -> bool {
 }
 
 priv fn shrink_wake(mut s: ShrinkState, mut cmds: web.Cmds<ShrinkMsg>) {
-    if s.visible && !s.hidden && !s.reduced && s.animating && !s.raf_on {
+    let moving: bool = s.animating || s.dance.active || s.dancing
+    if s.visible && !s.hidden && !s.reduced && moving && !s.raf_on {
         cmds.raf(10u32)
         s.raf_on = true
     }
@@ -391,6 +419,15 @@ priv fn shrink_paint(mut s: ShrinkState, mut cmds: web.Cmds<ShrinkMsg>) {
     shrink_draw_gpu(mut s, mut g)
     let gb = g.to_vec()
     cmds.gpu_bytes("#cv-shrink", gb.view_of())
+    let lw: f32 = if s.narrow { 360.0 } else { 880.0 }
+    let lh: f32 = if s.narrow { 220.0 } else { 260.0 }
+    let scale: f32 = if s.dpr > 2.0 { std.f32.min(3.0, s.dpr) } else { 2.0 }
+    let kc = web.Canvas2d.new()
+    kc.size(lw, lh, scale)
+    kc.clear_rect(0.0, 0.0, lw, lh)
+    if s.kawaii { kw_dance_overlay(mut kc, lw, lh, s.df, true, 4.9) }
+    let kb = kc.to_vec()
+    cmds.canvas2d_bytes("#cv-shrink-kw", kb.view_of())
 }
 
 priv fn shrink_draw_gpu(mut s: ShrinkState, mut g: web.GpuBuf) {
@@ -407,11 +444,13 @@ priv fn shrink_draw_gpu(mut s: ShrinkState, mut g: web.GpuBuf) {
     g.uniform_1fv("uX", xs)
     g.uniform_4f("uY", geo.y0, geo.y_lock, geo.y_bad, geo.y_base)
     let drift: f32 = if s.index == 5u32 && s.next < 0i32 && !s.reduced && (s.mode == 1u8 || s.mode == 2u8) { std.f32.min(0.0, s.elapsed - 3.76) } else { 0.0 }
-    g.uniform_4f("uState", geo.u, geo.front_x, geo.lock_drop, 2.41 + drift)
+    let dg: f32 = if s.df.active { s.df.gain } else { 0.0 }
+    let beat_add: f32 = if s.df.active { s.df.beat_pos * dg } else { 0.0 }
+    g.uniform_4f("uState", geo.u, geo.front_x, geo.lock_drop, 2.41 + drift + beat_add)
     g.uniform_4f("uShutter", geo.shutter_gap, geo.shutter_thick, geo.start_x, shrink_clamp01(geo.rev))
     let nr: f32 = if geo.narrow { 1.0 } else { 0.0 }
     g.uniform_4f("uMeta", nr, geo.bad_prog, geo.end_prog, geo.lock_x)
-    g.uniform_4f("uDance", 0.0, 0.0, 0.0, 0.0)
+    g.uniform_4f("uDance", if s.kawaii { 1.0 } else { 0.0 }, s.df.kick, s.df.snare, dg)
     g.draw_fullscreen()
 }
 
@@ -471,6 +510,9 @@ priv fn shrink_vault(s: ShrinkState, mut v: web.View<ShrinkMsg>) {
         v.role("img"); v.aria_label(desc); v.style_attr("opacity: ${op};")
         v.canvas { v =>
             v.width_attr("1760"); v.height_attr("520"); v.aria_hidden(); v.id("cv-shrink")
+        }
+        v.canvas { v =>
+            v.id("cv-shrink-kw"); v.aria_hidden(); v.style_attr("position:absolute;inset:0;width:100%;height:100%;display:block;pointer-events:none")
         }
         v.svg(vb) { v =>
             v.aria_hidden()

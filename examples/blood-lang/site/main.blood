@@ -85,6 +85,8 @@ priv fn home_page(
     gpu_url: str,
     audio_url: str,
     page_wasm: str,
+    requiem_wasm: str,
+    requiem_state: str,
     canonical: str,
 ) -> web.Document {
     let v = web.View.new<web.NoMsg>()
@@ -103,11 +105,25 @@ priv fn home_page(
             }
             v.div { v =>
                 v.class("blood-sheet bs-has-ink bs-full bs-home rd-page")
+                v.attr("data-rqfx-root", "")
                 v.main_el { v =>
                     v.class("bs-wide-main")
                     site_home_islands(page_wasm.clone(), mut v)
                 }
                 v.raw_html(web.SafeHtml.raw_trusted(SITE_FOOTER_HTML.clone()))
+            }
+            if !requiem_wasm.is_empty() {
+                v.island<web.NoMsg, web.NoMsg>(
+                    web.IslandSpec {
+                        name: "requiem",
+                        src: requiem_wasm.clone(),
+                        trigger: .Manual,
+                        state: requiem_state.clone(),
+                        entry: "requiem",
+                        resume: false,
+                    },
+                    { _iv => () },
+                )
             }
         }
     }
@@ -280,6 +296,8 @@ priv fn site_copy_blood_assets(
     let root = "$blood_repo/site"
     if !std.sys.Fs.exists(root)? { return }
     site_copy_fonts(mut site, "$root/vendor/landing-base/public/fonts", "fonts/")?
+    site_copy_fonts(mut site, "$root/vendor/landing-base/public/audio", "audio/")?
+    site_copy_fonts(mut site, "$root/vendor/landing-base/public/stickers/hemo", "stickers/hemo/")?
     site_copy_if_exists(mut site, "favicon.svg", "$root/public/favicon.svg")?
     site_copy_if_exists(mut site, "favicon-32.png", "$root/public/favicon-32.png")?
     site_copy_if_exists(mut site, "apple-touch-icon.png", "$root/public/apple-touch-icon.png")?
@@ -349,6 +367,26 @@ priv fn site_run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
     let audio_url = site.add_asset("blood-audio.js", "js/blood-audio.min.js")?
     let page_wasm_url = site.add_asset("page.wasm", "target/blood-lang-page.wasm")?
 
+    let hemo_css_url = if std.sys.Fs.exists("examples/blood-lang/site/hemo.css")? {
+        site.add_asset("hemo.css", "examples/blood-lang/site/hemo.css")?
+    } else { "" }
+    let rqfx_css_url = if std.sys.Fs.exists("examples/blood-lang/site/rqfx.css")? {
+        site.add_asset("rqfx.css", "examples/blood-lang/site/rqfx.css")?
+    } else { "" }
+    let worklet_url = if std.sys.Fs.exists("js/blood-worklet.min.js")? {
+        site.add_asset("blood-worklet.js", "js/blood-worklet.min.js")?
+    } else { "" }
+    let seq_wasm_url = if std.sys.Fs.exists("target/blood-lang-seq.wasm")? {
+        site.add_asset("blood-seq.wasm", "target/blood-lang-seq.wasm")?
+    } else { "" }
+    let anime_wasm_url = if std.sys.Fs.exists("target/blood-lang-anime-seq.wasm")? {
+        site.add_asset("blood-anime-seq.wasm", "target/blood-lang-anime-seq.wasm")?
+    } else { "" }
+    let requiem_wasm_url = if std.sys.Fs.exists("target/blood-lang-requiem.wasm")? {
+        site.add_asset("requiem.wasm", "target/blood-lang-requiem.wasm")?
+    } else { "" }
+    let requiem_state = "$hemo_css_url|$rqfx_css_url|$worklet_url|$seq_wasm_url|$anime_wasm_url"
+
     site.add_raw_file("server/server.wasm", "target/blood-lang-worker.wasm")?
     site.add_raw_file("server/blood-worker.js", "js/blood-worker.min.js")?
     site.add_raw("server/README.txt", site_server_readme())
@@ -364,6 +402,8 @@ priv fn site_run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env 
             gpu_url,
             audio_url,
             page_wasm_url,
+            requiem_wasm_url,
+            requiem_state,
             site.canonical("/"),
         ),
     )

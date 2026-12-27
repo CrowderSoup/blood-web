@@ -25,6 +25,10 @@ pub struct BenchState {
     pub reduced: bool
     pub animating: bool
     pub raf_on: bool
+    pub summoned: bool
+    pub held_dir: i32
+    pub groove_active: bool
+    pub tab_gain: f32
 }
 
 @derive(Copy, Eq, Show)
@@ -43,8 +47,9 @@ pub fn bench_new(init: str) -> BenchState {
         v0: 0.0, v1: 0.0, v2: 0.0, v3: 0.0,
         t0: bench_target(tab, 0u64), t1: bench_target(tab, 1u64),
         t2: bench_target(tab, 2u64), t3: bench_target(tab, 3u64),
-        phone: false, muted: true, visible: true, hidden: false,
+        phone: false, muted: false, visible: true, hidden: false,
         reduced: false, animating: false, raf_on: false,
+        summoned: false, held_dir: 0i32, groove_active: false, tab_gain: 1.0,
     }
 }
 
@@ -55,6 +60,8 @@ pub fn bench_init(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
     cmds.subscribe(4u32, "visibility")
     cmds.match_media(5u32, "(max-width: 640px)")
     cmds.subscribe(6u32, "keydown")
+    cmds.subscribe(7u32, "keyup")
+    cmds.subscribe(8u32, "blur")
     bench_wake(mut s, mut cmds)
 }
 
@@ -64,7 +71,7 @@ pub fn bench_on(mut s: BenchState, move msg: BenchMsg, ev: web.Event, mut cmds: 
         .Tab(next) => { changed = bench_choose(mut s, next, mut cmds) }
         .Key => {
             let ke = web.KeyEvent.parse(ev.value)
-            changed = bench_key(mut s, ke.key, ke.mods, mut cmds)
+            changed = bench_key(mut s, ke.key, ke.mods, ke.repeat, mut cmds)
         }
     }
     changed
@@ -98,6 +105,7 @@ pub fn bench_notify(mut s: BenchState, kind: u32, req_id: u32, payload: str, mut
             if on {
                 bench_snap(mut s)
                 s.animating = false
+                bench_stop_groove(mut s, mut cmds)
                 return true
             }
         }
@@ -105,7 +113,11 @@ pub fn bench_notify(mut s: BenchState, kind: u32, req_id: u32, payload: str, mut
     }
     if kind == web.HOST_VISIBILITY_CHANGE.to_u32() {
         s.hidden = payload.trim() == "0"
-        if !s.hidden { bench_wake(mut s, mut cmds) }
+        if s.hidden {
+            bench_stop_groove(mut s, mut cmds)
+        } else {
+            bench_wake(mut s, mut cmds)
+        }
         return false
     }
     if kind == web.HOST_CUSTOM.to_u32() {
@@ -116,12 +128,40 @@ pub fn bench_notify(mut s: BenchState, kind: u32, req_id: u32, payload: str, mut
             a.set_muted(s.muted)
             let ab = a.to_vec()
             cmds.audio_bytes(ab.view_of())
+            if s.muted { bench_stop_groove(mut s, mut cmds) }
+            return false
         }
+        if bm.topic == "step_tab" {
+            let p = bm.data.split(",")
+            let n = p.len()
+            let dir: i32 = if n > 0u64 { std.num.parse_i32(p[0]) ?? 0i32 } else { 0i32 }
+            let gain: f32 = if n > 1u64 { std.num.parse_f32(p[1]) ?? 1.0 } else { 1.0 }
+            if dir != 1i32 && dir != -1i32 { return false }
+            s.tab_gain = gain
+            return bench_step(mut s, dir, mut cmds)
+        }
+        if bm.topic == "groove" {
+            let p = bm.data.split(",")
+            let on = if p.len() > 0u64 { p[0] == "1" } else { false }
+            s.groove_active = on
+            if !on {
+                s.tab_gain = 1.0
+                s.summoned = false
+            }
+            return false
+        }
+        return false
+    }
+    if kind == web.HOST_WINDOW_BLUR.to_u32() {
+        bench_stop_groove(mut s, mut cmds)
         return false
     }
     if kind == web.HOST_WINDOW_KEY.to_u32() {
         let ke = web.KeyEvent.parse(payload)
-        return bench_key(mut s, ke.key, ke.mods, mut cmds)
+        if req_id == 7u32 {
+            return bench_key_up(mut s, ke.key, mut cmds)
+        }
+        return bench_key(mut s, ke.key, ke.mods, ke.repeat, mut cmds)
     }
     if kind == web.HOST_RAF.to_u32() {
         s.raf_on = false
@@ -164,13 +204,51 @@ pub fn bench_draw(s: BenchState, mut v: web.View<BenchMsg>) {
     }
 }
 
-priv fn bench_key(mut s: BenchState, key: str, mods: u32, mut cmds: web.Cmds<BenchMsg>) -> bool {
-    if mods != 0u32 || !s.visible { return false }
-    let step: i32 = if key == "ArrowRight" { 1i32 } else if key == "ArrowLeft" { -1i32 } else { 0i32 }
-    if step == 0i32 { return false }
+priv fn bench_key(mut s: BenchState, key: str, mods: u32, repeat: bool, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    if mods != 0u32 { return false }
+    let dir: i32 = if key == "ArrowRight" { 1i32 } else if key == "ArrowLeft" { -1i32 } else { 0i32 }
+    if dir == 0i32 { return false }
+    if repeat && !s.muted && !s.reduced {
+        if !s.summoned {
+            s.summoned = true
+            s.held_dir = dir
+            cmds.boot_island("requiem", if dir > 0i32 { "groove_start\n1" } else { "groove_start\n-1" })
+        } else if dir != s.held_dir {
+            s.held_dir = dir
+            cmds.broadcast("groove_dir", if dir > 0i32 { "1" } else { "-1" })
+        }
+        return false
+    }
+    if !repeat && (s.summoned || s.groove_active) && s.held_dir != dir {
+        s.held_dir = dir
+        cmds.broadcast("groove_dir", if dir > 0i32 { "1" } else { "-1" })
+    }
+    if !s.visible { return false }
+    bench_step(mut s, dir, mut cmds)
+}
+
+priv fn bench_step(mut s: BenchState, dir: i32, mut cmds: web.Cmds<BenchMsg>) -> bool {
     let cur: i32 = s.tab.to_i32()
-    let next: i32 = (cur + step + 7i32) % 7i32
+    let next: i32 = (cur + dir + 7i32) % 7i32
     bench_choose(mut s, next.to_u32(), mut cmds)
+}
+
+priv fn bench_key_up(mut s: BenchState, key: str, mut cmds: web.Cmds<BenchMsg>) -> bool {
+    if key != "ArrowLeft" && key != "ArrowRight" { return false }
+    if s.summoned {
+        s.summoned = false
+        s.held_dir = 0i32
+        cmds.broadcast("groove_release", "1")
+    }
+    false
+}
+
+priv fn bench_stop_groove(mut s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    if s.summoned || s.groove_active {
+        s.summoned = false
+        s.held_dir = 0i32
+        cmds.broadcast("groove_stop", "1")
+    }
 }
 
 priv fn bench_choose(mut s: BenchState, next: u32, mut cmds: web.Cmds<BenchMsg>) -> bool {
@@ -193,12 +271,13 @@ priv fn bench_choose(mut s: BenchState, next: u32, mut cmds: web.Cmds<BenchMsg>)
 }
 
 priv fn bench_click(s: BenchState, mut cmds: web.Cmds<BenchMsg>) {
+    if s.tab_gain <= 0.02 { return }
     let a = web.AudioBuf.new()
     a.unlock()
     a.set_muted(s.muted)
     let pcm = web.synth_click(980.0, 0.3)
     a.load_pcm_f32(20u32, 48000u32, 1u16, pcm)
-    a.play(20u32, 20u32, 0.9, 1.0, 0.0, false, 0.0)
+    a.play(20u32, 20u32, 0.9 * s.tab_gain, 1.0, 0.0, false, 0.0)
     let ab = a.to_vec()
     cmds.audio_bytes(ab.view_of())
 }

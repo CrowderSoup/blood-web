@@ -127,6 +127,7 @@ pub enum IslandTrigger {
     Idle
     Visible
     Interact
+    Manual
 }
 
 pub fn IslandTrigger.as_str(tr: IslandTrigger) -> str {
@@ -135,6 +136,7 @@ pub fn IslandTrigger.as_str(tr: IslandTrigger) -> str {
         .Idle => "idle",
         .Visible => "visible",
         .Interact => "interact",
+        .Manual => "manual",
     }
 }
 

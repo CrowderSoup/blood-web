@@ -22,6 +22,7 @@ pub struct FinaleState {
     pub visible: bool, pub hidden: bool, pub reduced: bool,
     pub animating: bool, pub raf_on: bool,
     pub time: f32, pub gl_ready: bool, pub gl_lost: bool, pub cpu: bool,
+    pub kawaii: bool, pub pulse: f32, pub bounce: f32, pub dance: DanceClock,
 }
 
 @derive(Copy, Eq, Show)
@@ -88,6 +89,7 @@ pub fn finale_new(init: str) -> FinaleState {
         visible: true, hidden: false, reduced: false,
         animating: true, raf_on: false,
         time: 0.0, gl_ready: false, gl_lost: false, cpu: false,
+        kawaii: false, pulse: 0.0, bounce: 0.0, dance: DanceClock.new(),
     }
 }
 
@@ -187,6 +189,23 @@ pub fn finale_notify(mut s: FinaleState, kind: u32, _req_id: u32, payload: str, 
         }
         return false
     }
+    if kind == web.HOST_CUSTOM.to_u32() {
+        let bm = web.BroadcastMsg.parse(payload)
+        if bm.topic == "kawaii" {
+            let on = bm.data == "1"
+            if on != s.kawaii {
+                s.kawaii = on
+                if !s.gl_lost { finale_paint(mut s, mut cmds) }
+            }
+            return false
+        }
+        if bm.topic == "groove" {
+            s.dance.on_groove(bm.data)
+            if s.dance.active { finale_wake(mut s, mut cmds) }
+            return false
+        }
+        return false
+    }
     if kind == web.HOST_GPU_CONTEXT_LOST.to_u32() {
         if payload.trim() == "1" {
             s.gl_lost = true
@@ -203,6 +222,14 @@ pub fn finale_notify(mut s: FinaleState, kind: u32, _req_id: u32, payload: str, 
         s.raf_on = false
         let fe = web.FrameEvent.parse(payload)
         let ems = std.f32.min(100.0, std.f32.max(0.0, fe.dt_ms.to_f32()))
+        let df = s.dance.step(fe.now_ms.to_f32(), s.reduced)
+        if s.dance.active {
+            s.pulse = df.kick
+            s.bounce = df.bounce
+        } else {
+            s.pulse = 0.0
+            s.bounce = 0.0
+        }
         if !s.reduced {
             let base = if ems <= 0.0 { 16.6667 } else { ems }
             let dt = std.f32.min(0.7, base * 0.033)
@@ -598,16 +625,17 @@ priv fn finale_wake(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
 
 priv fn finale_uniforms(s: FinaleState) -> Vec<f32> {
     let vals: Vec<f32> = Vec.with_capacity<f32>(128u64)
+    let grow: f32 = if s.dance.active { 1.0 + 0.06 * s.pulse + 0.03 * s.bounce } else { 1.0 }
     for i in 0..s.core.len() {
         let b = s.core[i]
-        vals.push(b.x); vals.push(b.y); vals.push(b.r * 1.44); vals.push(1.0)
+        vals.push(b.x); vals.push(b.y); vals.push(b.r * 1.44 * grow); vals.push(1.0)
     }
     // Two negative-weight holes carve the split openings in the sheet.
     vals.push(322.0); vals.push(248.0); vals.push(13.0 * 1.44); vals.push(-3.2)
     vals.push(504.0); vals.push(165.0); vals.push(11.0 * 1.44); vals.push(-3.2)
     for i in 0..s.spray.len() {
         let b = s.spray[i]
-        vals.push(b.x); vals.push(b.y); vals.push(b.r * 1.44); vals.push(1.0)
+        vals.push(b.x); vals.push(b.y); vals.push(b.r * 1.44 * grow); vals.push(1.0)
     }
     vals
 }
@@ -665,11 +693,91 @@ priv fn finale_paint(mut s: FinaleState, mut cmds: web.Cmds<FinaleMsg>) {
     if s.gl_lost { return }
     let g = web.GpuBuf.new()
     g.resize(s.w, s.h, s.dpr)
-    if !s.gl_ready { g.create_frag_program(1u32, finale_glsl()); s.gl_ready = true }
+    if !s.gl_ready { g.create_frag_program(1u32, finale_kawaii_glsl()); s.gl_ready = true }
     g.use_program(1u32)
+    g.uniform_1i("kawaii", if s.kawaii { 1i32 } else { 0i32 })
     let uv = finale_uniforms(s)
     g.uniform_4fv("u_blob", uv.view_of())
     g.draw_fullscreen()
     let gb = g.to_vec()
     cmds.gpu_bytes("#cv-finale", gb.view_of())
+}
+priv fn finale_kawaii_glsl() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("#version 300 es\n")
+    b.push_str("precision highp float;\n")
+    b.push_str("uniform vec4 u_blob[32];\n")
+    b.push_str("uniform int kawaii;\n")
+    b.push_str("in vec2 v_uv;\n")
+    b.push_str("out vec4 color;\n")
+    b.push_str("const vec3 paper = vec3(.97, .951, .912);\n")
+    b.push_str("vec3 hash3(vec3 p) { p = fract(p * vec3(.1031, .1030, .0973)); p += dot(p, p.yzx + 33.33); return fract(p); }\n")
+    b.push_str("vec3 fieldGrad(vec2 p) {\n")
+    b.push_str("  float f = 0.0; vec2 g = vec2(0.0);\n")
+    b.push_str("  for (int i = 0; i < 32; i++) {\n")
+    b.push_str("    vec4 b = u_blob[i]; vec2 d = p - b.xy;\n")
+    b.push_str("    float r2 = max(b.z * b.z, 0.0001);\n")
+    b.push_str("    float q = 1.0 - dot(d, d) / r2;\n")
+    b.push_str("    if (q > 0.0) { float q2 = q * q; f += b.w * q2 * q; g += (6.0 * b.w * q2 / r2) * d; }\n")
+    b.push_str("  }\n")
+    b.push_str("  return vec3(f, g);\n")
+    b.push_str("}\n")
+    b.push_str("float shine(vec3 r, vec3 c, vec3 s) { vec3 d = (r - c) / s; return exp(-dot(d, d)); }\n")
+    b.push_str("vec4 light(vec3 n) {\n")
+    b.push_str("  vec3 r = 2.0 * n * n.z - vec3(0.0, 0.0, 1.0);\n")
+    b.push_str("  float sun = max(0.0, dot(n, vec3(-.56, -.77, .30)));\n")
+    b.push_str("  float rim = pow(1.0 - n.z, 2.0);\n")
+    b.push_str("  float ruby = .43 + .48 * sun * sun + .45 * pow(max(0.0, dot(n.xy, vec2(.36, .91))), 3.0) + .31 * rim;\n")
+    b.push_str("  float spec = 1.28 * shine(r, vec3(-.41, -.78, .47), vec3(.38, .109, .6)) + .42 * shine(r, vec3(-.46, -.76, .54), vec3(.68, .29, .82)) + .91 * shine(r, vec3(-.88, -.18, -.17), vec3(.095, .31, .70)) + .64 * shine(r, vec3(.62, .63, -.44), vec3(.31, .11, .65)) + rim * sun * 1.4;\n")
+    b.push_str("  vec3 red = vec3(.97, .037, .114) * (.65 + .35 * ruby);\n")
+    b.push_str("  if (kawaii == 1) { red = mix(vec3(1.0, .28, .55), vec3(1.0, .72, .84), .3 + .7 * sun) * (.8 + .28 * ruby) + vec3(.8, .72, 1.0) * rim * .46; }\n")
+    b.push_str("  return vec4(mix(red, paper, smoothstep(.07, 1.0, spec)), .1 + .87 * ruby + .42 * spec);\n")
+    b.push_str("}\n")
+    b.push_str("float square(vec2 distance, float side) { vec2 a = clamp(.5 * side - distance + .5, 0.0, min(1.0, side)); return a.x * a.y; }\n")
+    b.push_str("float dust(vec2 px, vec2 uv) {\n")
+    b.push_str("  float pitch = kawaii == 1 ? 2.6 : 1.9; vec2 cell = floor(px / pitch); vec3 h = hash3(cell.xyx);\n")
+    b.push_str("  vec2 edge = min(uv, 1.0 - uv);\n")
+    b.push_str("  float star = smoothstep(.995, 1.0, fract((h.x + h.y) * h.z)) * smoothstep(0.0, .1, min(edge.x, edge.y));\n")
+    b.push_str("  vec2 d = abs(px - (cell + .5) * pitch);\n")
+    b.push_str("  if (kawaii == 1) { float rr = length(px / pitch - cell - .5); float dd = 1.0 - smoothstep(.12, .22, rr); return dd * star * (.22 + .65 * fract(h.x * h.y)); }\n")
+    b.push_str("  return square(d, pitch * star) * (.22 + .65 * fract(h.x * h.y));\n")
+    b.push_str("}\n")
+    b.push_str("float grain(vec2 px, float density) {\n")
+    b.push_str("  float cov = smoothstep(0.25, 0.88, density);\n")
+    b.push_str("  if (kawaii == 1) {\n")
+    b.push_str("    vec2 cell = floor(px / 3.2); vec2 f = fract(px / 3.2) - 0.5;\n")
+    b.push_str("    float r = fract(sin(dot(cell, vec2(127.1, 311.7))) * 43758.5453);\n")
+    b.push_str("    float rad = mix(0.06, 0.46, cov) * (0.72 + 0.28 * r);\n")
+    b.push_str("    return 1.0 - smoothstep(rad - 0.10, rad + 0.10, length(f));\n")
+    b.push_str("  }\n")
+    b.push_str("  vec2 c = floor(px / 1.5);\n")
+    b.push_str("  float r = fract(sin(dot(c, vec2(127.1, 311.7))) * 43758.5453);\n")
+    b.push_str("  float lo = 1.0 - cov;\n")
+    b.push_str("  return 1.0 - smoothstep(lo - 0.26, lo + 0.26, r);\n")
+    b.push_str("}\n")
+    b.push_str("void main() {\n")
+    b.push_str("  vec2 px = vec2(v_uv.x * 896.0, (1.0 - v_uv.y) * 416.0);\n")
+    b.push_str("  vec2 uv = px / vec2(896.0, 416.0);\n")
+    b.push_str("  float st = dust(px, uv);\n")
+    b.push_str("  vec3 fg = fieldGrad(px); float f = max(fg.x, 0.0);\n")
+    b.push_str("  float a = clamp((f - 0.14) * 1.15, 0.0, 1.0);\n")
+    b.push_str("  float wet = smoothstep(.035, .32, a);\n")
+    b.push_str("  float alpha = st * (1.0 - wet);\n")
+    b.push_str("  vec3 basePaper = kawaii == 1 ? vec3(1.0, .8, .73) : paper;\n")
+    b.push_str("  vec3 col = basePaper * alpha;\n")
+    b.push_str("  if (wet > 0.001) {\n")
+    b.push_str("    vec3 raw = vec3(fg.y * 175.0, fg.z * 175.0, 3.4 * sqrt(f) + 0.3);\n")
+    b.push_str("    vec4 lit = light(normalize(raw));\n")
+    b.push_str("    float gloss = smoothstep(.735, 1.16, lit.a);\n")
+    b.push_str("    float fill = mix(min(1.0, lit.a * lit.a), .012 + .988 * gloss * gloss, smoothstep(.19, .88, a));\n")
+    b.push_str("    float film = wet * fill;\n")
+    b.push_str("    col += lit.rgb * film;\n")
+    b.push_str("    alpha += film;\n")
+    b.push_str("    float sq = grain(px, lit.a) * wet;\n")
+    b.push_str("    col = lit.rgb * sq + col * (1.0 - sq);\n")
+    b.push_str("    alpha = sq + alpha * (1.0 - sq);\n")
+    b.push_str("  }\n")
+    b.push_str("  color = vec4(col, clamp(alpha, 0.0, 1.0));\n")
+    b.push_str("}")
+    std.text.from_utf8_lossy(b.view_of())
 }

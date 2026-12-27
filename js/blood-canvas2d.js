@@ -185,6 +185,43 @@ export function applyCanvas2d(canvas, bytes) {
         }
         break;
       }
+      case 48: { // transform(a, b, c, d, e, f)
+        const a = f(), b = f(), c = f(), d = f(), e = f(), g = f();
+        ctx.transform(a, b, c, d, e, g);
+        break;
+      }
+      case 49: { // linear_grad_stops(x0, y0, x1, y1, n, n*5 f32)
+        const x0 = f(), y0 = f(), x1 = f(), y1 = f();
+        const n = u();
+        const g = ctx.createLinearGradient(x0, y0, x1, y1);
+        for (let i = 0; i < n; i++) {
+          const t = f(), r = f(), gr = f(), bl = f(), a = f();
+          const tt = Math.max(0, Math.min(1, t));
+          const rr = Math.max(0, Math.min(255, Math.round(r)));
+          const gg = Math.max(0, Math.min(255, Math.round(gr)));
+          const bb = Math.max(0, Math.min(255, Math.round(bl)));
+          const aa = Math.max(0, Math.min(1, a));
+          g.addColorStop(tt, `rgba(${rr},${gg},${bb},${aa})`);
+        }
+        ctx.fillStyle = g;
+        break;
+      }
+      case 50: { // radial_grad_stops(x0, y0, r0, x1, y1, r1, n, n*5 f32)
+        const x0 = f(), y0 = f(), r0 = f(), x1 = f(), y1 = f(), r1 = f();
+        const n = u();
+        const g = ctx.createRadialGradient(x0, y0, Math.max(0, r0), x1, y1, Math.max(0, r1));
+        for (let i = 0; i < n; i++) {
+          const t = f(), r = f(), gr = f(), bl = f(), a = f();
+          const tt = Math.max(0, Math.min(1, t));
+          const rr = Math.max(0, Math.min(255, Math.round(r)));
+          const gg = Math.max(0, Math.min(255, Math.round(gr)));
+          const bb = Math.max(0, Math.min(255, Math.round(bl)));
+          const aa = Math.max(0, Math.min(1, a));
+          g.addColorStop(tt, `rgba(${rr},${gg},${bb},${aa})`);
+        }
+        ctx.fillStyle = g;
+        break;
+      }
       default:
         throw new Error(`blood-canvas2d: unknown opcode ${op}`);
     }
