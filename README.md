@@ -39,7 +39,7 @@ JS measured Dec 27, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 32,273 B | 11,283 B | **10,111 B** |
+| `blood-dom.min.js` | Tier 1 and up | 33,681 B | 11,720 B | **10,527 B** |
 | `blood-canvas2d.min.js` | Canvas 2D | 5,308 B | 1,913 B | **1,711 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
 | `blood-audio.min.js` | Web Audio | 8,306 B | 3,210 B | **2,936 B** |
@@ -50,9 +50,9 @@ WASM built with `blood 0.0.23` and `--opt z`, without `wasm-opt`:
 
 | Module | Raw | Gzip (-9) | Brotli (-11) |
 | --- | ---: | ---: | ---: |
-| `counter.wasm` | 72,543 B | 30,691 B | **26,103 B** |
-| `todo.wasm` (keyed list, forms, child component) | 89,428 B | 37,371 B | **31,934 B** |
-| `crud.wasm` (router, auth, forms, 1k-row list) | 158,566 B | 69,935 B | **60,329 B** |
+| `counter.wasm` | 125,380 B | 47,759 B | **40,043 B** |
+| `todo.wasm` (keyed list, forms, child component) | 143,726 B | 54,351 B | **45,476 B** |
+| `crud.wasm` (router, auth, forms, 1k-row list) | 209,876 B | 87,664 B | **74,367 B** |
 
 About 25 KB of Brotli is the floor for any island: it includes the allocator, the view builder, and the reconciler. For one tiny widget, hand-written JS is smaller. Islands on a page can share one module, so the floor is paid once.
 

@@ -22,6 +22,11 @@ pub fn IslandHost.new<State, Msg>(move state: State) -> IslandHost<State, Msg> {
     }
 }
 
+/// Starts a `View<Msg>` with build-skipping `View.memo` enabled (see `Reconciler.begin_view`).
+pub fn IslandHost.begin_view<State, Msg>(mut h: IslandHost<State, Msg>) -> View<Msg> {
+    h.rec.begin_view()
+}
+
 pub fn IslandHost.mount<State, Msg>(mut h: IslandHost<State, Msg>, move v: View<Msg>, mut out: [u8]) -> u32 {
     h.ops.clear()
     h.rec.mount(move v, mut h.ops)
@@ -73,9 +78,7 @@ pub fn IslandHost.flush<State, Msg>(h: IslandHost<State, Msg>, mut out: [u8]) ->
 /// Resolves an event slot sent by the browser to its current `Msg` and event kind, or `None` once
 /// the handler is gone. Slots stay stable across updates (see `Reconciler`).
 pub fn IslandHost.binding_at<State, Msg: Copy + std.Storable>(h: IslandHost<State, Msg>, slot: u32) -> Option<(Msg, u8)> {
-    let .Some(idx) = h.rec.binding_index(slot) else { return .None }
-    let b = h.rec.current.bindings[idx]
-    .Some((b.msg, b.kind))
+    h.rec.binding_at(slot)
 }
 
 /// Mounts a fresh tree after running `init` to update state and queue startup commands.
@@ -87,7 +90,7 @@ pub fn IslandHost.mount_with<State: std.Storable, Msg: std.Storable>(
 ) -> u32 {
     h.cmds.clear()
     init(mut h.state, mut h.cmds)
-    let v = View.new<Msg>()
+    let v = h.rec.begin_view()
     draw(h.state, mut v)
     h.mount(move v, mut out)
 }
@@ -123,9 +126,29 @@ pub fn IslandHost.dispatch<State: std.Storable, Msg: Copy + std.Storable>(
     draw: fn(State, mut View<Msg>) -> (),
     mut out: [u8],
 ) -> u32 {
-    let .Some(idx) = h.rec.binding_index(slot) else { return 0u32 }
-    let msg: Msg = h.rec.current.bindings[idx].msg
-    let kind: u8 = h.rec.current.bindings[idx].kind
+    let su = slot.to_u64()
+    if su >= h.rec.slot_owner.len() { return 0u32 }
+    let owner = h.rec.slot_owner[su]
+    if owner == DIFF_NO_SLOT { return 0u32 }
+    let local = h.rec.slot_local[su].to_u64()
+    if owner == 0u32 {
+        if local >= h.rec.current.bindings.len() { return 0u32 }
+        let msg: Msg = h.rec.current.bindings[local].msg
+        let kind: u8 = h.rec.current.bindings[local].kind
+        let ev = Event.text(kind, payload)
+        return h.dispatch_msg(move msg, ev, on, draw, mut out)
+    }
+    let si = (owner - 1u32).to_u64()
+    if si >= h.rec.memos.entries.len() { return 0u32 }
+    let opt = std.mem.replace(mut h.rec.memos.entries[si], .None)
+    let .Some(entry) = opt else { return 0u32 }
+    if local >= entry.sub.bindings.len() {
+        h.rec.memos.entries[si] = .Some(move entry)
+        return 0u32
+    }
+    let msg: Msg = entry.sub.bindings[local].msg
+    let kind: u8 = entry.sub.bindings[local].kind
+    h.rec.memos.entries[si] = .Some(move entry)
     let ev = Event.text(kind, payload)
     h.dispatch_msg(move msg, ev, on, draw, mut out)
 }
@@ -164,7 +187,7 @@ pub fn IslandHost.settle<State: std.Storable, Msg: std.Storable>(
     }
     h.cmds.queued.clear()
     if !redraw { return h.emit_cmds_only(mut out) }
-    let next = View.new<Msg>()
+    let next = h.rec.begin_view()
     draw(h.state, mut next)
     h.commit(move next, mut out)
 }

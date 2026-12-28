@@ -629,6 +629,111 @@ const tests = [
     }, "hook + port");
   }],
 
+  ["OP_CLONE_SEQ assigns pre-order dids, updates text, fires click, and OP_CLEAR_CHILDREN clears rows", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, SET_TEXT, APPEND, bind } = h;
+      const root = document.body.appendChild(h.div());
+      const clicks = [];
+      const host = dom.createHost(root, (slot, kind) => clicks.push([slot, kind]));
+      // Template: <tr>(0) <td class="a">(1) " "(2) <td>(3) <a>(4) " "(5)
+      host.apply(h.frame([
+        [EL, 1, "table"],
+        [EL, 2, "tbody"],
+        [APPEND, 1, 2],
+        [APPEND, 0, 1],
+        [28, 1, '<tr><td class="a"> </td><td><a> </a></td></tr>'],
+        [31, 1, 10],
+        [SET_TEXT, 12, "1"],
+        [SET_TEXT, 15, "alpha"],
+        bind(14, 1, 101),
+        [APPEND, 2, 10],
+        [31, 1, 20],
+        [SET_TEXT, 22, "2"],
+        [SET_TEXT, 25, "beta"],
+        bind(24, 1, 102),
+        [APPEND, 2, 20],
+      ]));
+      const tbody = host.nodes.get(2);
+      const a1 = host.nodes.get(14);
+      const a2 = host.nodes.get(24);
+      const tags = [10, 11, 12, 13, 14, 15].map((id) => host.nodes.get(id)?.nodeName);
+      const beforeHtml = tbody.innerHTML;
+      a1.click();
+      a2.click();
+      host.apply(h.frame([[30, 2]]));
+      const afterHtml = tbody.innerHTML;
+      const leaked = [10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25].filter((id) => host.nodes.has(id));
+      return {
+        tags,
+        beforeHtml,
+        clicks,
+        afterHtml,
+        leaked,
+        keptTbody: host.nodes.get(2) === tbody,
+        staleSlot: host.slotOf(a1, 1) === undefined,
+        errors: h.errors,
+      };
+    });
+    eq(r, {
+      tags: ["TR", "TD", "#text", "TD", "A", "#text"],
+      beforeHtml: '<tr><td class="a">1</td><td><a>alpha</a></td></tr><tr><td class="a">2</td><td><a>beta</a></td></tr>',
+      clicks: [[101, 1], [102, 1]],
+      afterHtml: "",
+      leaked: [],
+      keptTbody: true,
+      staleSlot: true,
+      errors: [],
+    }, "OP_CLONE_SEQ + OP_CLEAR_CHILDREN");
+  }],
+
+  ["MutationObserver skips normal blood-dom rows and still wires nested data-bw-island", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, ATTR, APPEND, TEXT } = h;
+      let mounted = 0;
+      h.islands.nested = {
+        mount: () => { mounted++; return [[EL, 1, "span"], [TEXT, 2, "ok"], [APPEND, 1, 2], [APPEND, 0, 1]]; },
+        resume: () => { mounted++; return []; },
+      };
+      const root = document.body.appendChild(h.div());
+      const host = dom.createHost(root, () => {});
+      await h.sleep(10);
+
+      const origQsa = Element.prototype.querySelectorAll;
+      let rowScans = 0;
+      Element.prototype.querySelectorAll = function (sel) {
+        if (sel === "[data-bw-island]" && this.__bid !== undefined) rowScans++;
+        return origQsa.call(this, sel);
+      };
+      try {
+        host.apply(h.frame([
+          [EL, 1, "div"], [ATTR, 1, "class", "row"], [APPEND, 0, 1],
+          [EL, 2, "div"], [ATTR, 2, "class", "row"], [APPEND, 0, 2],
+        ]));
+        await h.sleep(20);
+        const scansBefore = rowScans;
+
+        host.apply(h.frame([
+          [EL, 3, "div"],
+          [ATTR, 3, "data-bw-island", "nested"],
+          [ATTR, 3, "data-bw-src", "/fake.wasm"],
+          [ATTR, 3, "data-bw-on", "load"],
+          [APPEND, 0, 3],
+        ]));
+        await h.sleep(150);
+        const nested = host.nodes.get(3);
+        return {
+          scansBefore,
+          hydrated: nested.getAttribute("data-bw-hydrated") === "true",
+          mounted,
+          errors: h.errors,
+        };
+      } finally {
+        Element.prototype.querySelectorAll = origQsa;
+      }
+    });
+    eq(r, { scansBefore: 0, hydrated: true, mounted: 1, errors: [] }, "MutationObserver nested island");
+  }],
+
   ["on_scroll fires only for the scrolling element, not an ancestor scroller", "/blank", async (p) => {
     const r = await p.run(async ({ h, dom }) => {
       const { ADOPT, bind } = h;

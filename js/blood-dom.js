@@ -11,6 +11,7 @@ const docBooters = new WeakMap();
 const docSticky = new WeakMap();
 const lanes = new WeakMap();
 let earlyClickOff = null;
+let sawNestedIsland = false;
 
 // Host notification kinds (OP_CMD replies / subscriptions -> bw_notify).
 const HOST_RAF = 1;
@@ -138,9 +139,8 @@ function eventPayload(kind, ev, el) {
 
 export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNotify) {
   const nodes = new Map([[0, root]]);
-  const listeners = new Map(); // nodeId -> Map(kind, slot)
   const attached = new Map(); // kind -> root listener
-  const templates = new Map(); // tplId -> prototype Node
+  const templates = new Map(); // tplId -> { proto, hasHook, hasIsland }
   const activeHooks = new Map(); // el -> { name, hook, ctx, mounted, dead }
   let adoptMap = null;
   let adoptFallback = false;
@@ -270,19 +270,32 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
   }
 
   function dropSubtree(n) {
-    destroyHook(n);
-    if (n.__bid !== undefined) {
-      nodes.delete(n.__bid);
-      listeners.delete(n.__bid);
+    if (activeHooks.size > 0) destroyHook(n);
+    if (n.__bid !== undefined) nodes.delete(n.__bid);
+    if (n.firstChild !== undefined) {
+      for (let c = n.firstChild; c; c = c.nextSibling) dropSubtree(c);
+    } else {
+      const kids = n.childNodes || n.children;
+      if (kids) for (let i = 0; i < kids.length; i++) dropSubtree(kids[i]);
     }
-    const kids = n.childNodes || n.children || [];
-    for (let i = 0; i < kids.length; i++) dropSubtree(kids[i]);
+  }
+
+  function assignSeq(node, did) {
+    node.__bid = did;
+    nodes.set(did++, node);
+    if (node.firstChild !== undefined) {
+      for (let c = node.firstChild; c; c = c.nextSibling) did = assignSeq(c, did);
+    } else {
+      const kids = node.childNodes || node.children;
+      if (kids) for (let i = 0; i < kids.length; i++) did = assignSeq(kids[i], did);
+    }
+    return did;
   }
 
   // The slot `el` is bound to right now, or undefined once a patch has unbound or removed it.
   function slotOf(el, kind) {
     const id = el.__bid;
-    return id !== undefined && nodes.get(id) === el ? listeners.get(id)?.get(kind) : undefined;
+    return id !== undefined && nodes.get(id) === el ? el.__bl?.[kind] : undefined;
   }
 
   function ensureDelegated(kind) {
@@ -326,15 +339,19 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
     const strLen = dv.getUint32(12, true);
     const opsEnd = 16 + opsLen;
     if (opsEnd + strLen > bytes.byteLength) throw new Error("blood-dom: truncated frame");
+    const utf16 = (flags & 4) !== 0;
     const strBytes = bytes.subarray(opsEnd, opsEnd + strLen);
-    let asciiAll = null;
-    if ((flags & 3) === 0 && strLen > 0) {
+    const cmdBytes = utf16 ? bytes.subarray(opsEnd + strLen) : strBytes;
+    let decodedAll = null;
+    if (utf16) {
+      decodedAll = strLen > 0 ? td.decode(strBytes) : "";
+    } else if ((flags & 3) === 0 && strLen > 0) {
       const all = td.decode(strBytes);
-      if (all.length === strLen) asciiAll = all;
+      if (all.length === strLen) decodedAll = all;
     }
     const str = (off, len) => {
       if (len === 0) return "";
-      if (asciiAll !== null) return asciiAll.slice(off, off + len);
+      if (decodedAll !== null) return decodedAll.slice(off, off + len);
       if (len <= 16) {
         let s = "";
         let ascii = true;
@@ -360,7 +377,13 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
     const missing = [];
     const hookPending = new Set();
     const hookDirty = new Set();
-    const markDirty = (el) => { if (activeHooks.get(el)?.mounted) hookDirty.add(el); };
+    const markDirty = (el) => { if (activeHooks.size > 0 && activeHooks.get(el)?.mounted) hookDirty.add(el); };
+    const enqueueHooks = (clone) => {
+      if (clone.getAttribute?.("data-bw-hook")) hookPending.add(clone);
+      if (typeof clone.querySelectorAll === "function") {
+        for (const h of clone.querySelectorAll("[data-bw-hook]")) hookPending.add(h);
+      }
+    };
     let count = 0;
     while (p < opsEnd) {
       const op = bytes[p++];
@@ -381,8 +404,13 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
         case 4: { // SET_ATTR
           const n = nodes.get(u()), k = str(u(), u()), v = str(u(), u());
           if (n) {
-            n.setAttribute(k, v);
-            if (k === "data-bw-hook") hookPending.add(n); else markDirty(n);
+            if (k === "class" && typeof n.className === "string") n.className = v;
+            else n.setAttribute(k, v);
+            if (k === "data-bw-hook") hookPending.add(n);
+            else {
+              if (k === "data-bw-island") sawNestedIsland = true;
+              markDirty(n);
+            }
           }
           break;
         }
@@ -410,18 +438,20 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           const id = u(), n = nodes.get(id);
           if (n && n.parentNode) n.parentNode.removeChild(n);
           if (n) dropSubtree(n);
-          nodes.delete(id); listeners.delete(id); break;
+          nodes.delete(id); break;
         }
         case 9: { // BIND_EVENT
-          const id = u(), kind = bytes[p++], slot = u();
-          let m = listeners.get(id);
-          if (!m) { m = new Map(); listeners.set(id, m); }
-          m.set(kind, slot);
+          const el = nodes.get(u()), kind = bytes[p++], slot = u();
+          if (el) {
+            if (!el.__bl) el.__bl = {};
+            el.__bl[kind] = slot;
+          }
           ensureDelegated(kind); break;
         }
         case 10: { // UNBIND_EVENT
-          const id = u(), kind = bytes[p++];
-          listeners.get(id)?.delete(kind); break;
+          const el = nodes.get(u()), kind = bytes[p++];
+          if (el?.__bl) delete el.__bl[kind];
+          break;
         }
         case 11: { // SET_PROP_BOOL
           const n = nodes.get(u()), k = str(u(), u()), v = bytes[p++] !== 0;
@@ -432,7 +462,7 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           destroyAllHooks();
           hookPending.clear(); hookDirty.clear();
           root.textContent = "";
-          nodes.clear(); nodes.set(0, root); listeners.clear(); adoptMap = null; break;
+          nodes.clear(); nodes.set(0, root); root.__bl = undefined; adoptMap = null; break;
         }
         case 13: { // ADOPT
           const id = u();
@@ -448,13 +478,26 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           el.__bid = id; nodes.set(id, el); break;
         }
         case 15: { // SET_PROP_STR
-          const n = nodes.get(u()), k = str(u(), u()), v = str(u(), u());
-          if (n) { if (n[k] !== v) n[k] = v; markDirty(n); }
+          const n = nodes.get(u()), k = str(u(), u());
+          let v = str(u(), u());
+          if (n) {
+            if (n[k] !== v) {
+              if (decodedAll !== null && v.length >= 13 && strLen > 1024 && !(k === "value" && /^(INPUT|TEXTAREA|SELECT|OPTION)$/i.test(n.tagName || ""))) {
+                v = td.decode(te.encode(v));
+              }
+              n[k] = v;
+            }
+            markDirty(n);
+          }
           break;
         }
         case 16: { // SET_HTML_TRUSTED
           const n = nodes.get(u()), html = str(u(), u());
-          if (n) n.innerHTML = html; break;
+          if (n) {
+            if (html.includes("data-bw-island")) sawNestedIsland = true;
+            n.innerHTML = html;
+          }
+          break;
         }
         case 17: { // SET_BOOL_ATTR
           const n = nodes.get(u()), k = str(u(), u());
@@ -511,20 +554,25 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
         }
         case 27: { // CMD
           const cmdKind = bytes[p++], reqId = u(), off = u(), len = u();
-          cmds.push([cmdKind, reqId, strBytes.subarray(off, off + len)]);
+          if (off + len > cmdBytes.byteLength) throw new Error("blood-dom: truncated cmd");
+          cmds.push([cmdKind, reqId, cmdBytes.subarray(off, off + len)]);
           break;
         }
         case 28: { // DEF_TEMPLATE
           const id = u(), html = str(u(), u());
           const t = doc.createElement("template");
           t.innerHTML = html;
-          templates.set(id, t.content ? t.content.firstChild : t.firstChild);
+          templates.set(id, {
+            proto: t.content ? t.content.firstChild : t.firstChild,
+            hasHook: html.includes("data-bw-hook"),
+            hasIsland: html.includes("data-bw-island"),
+          });
           break;
         }
         case 29: { // CLONE_TEMPLATE
           const id = u(), n = u();
-          const proto = templates.get(id);
-          const clone = proto ? proto.cloneNode(true) : null;
+          const entry = templates.get(id);
+          const clone = entry?.proto ? entry.proto.cloneNode(true) : null;
           for (let i = 0; i < n; i++) {
             const did = u(), depth = bytes[p++];
             let cur = clone;
@@ -535,10 +583,38 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
             if (cur) { cur.__bid = did; nodes.set(did, cur); }
           }
           if (clone) {
-            if (clone.getAttribute?.("data-bw-hook")) hookPending.add(clone);
-            if (typeof clone.querySelectorAll === "function") {
-              for (const h of clone.querySelectorAll("[data-bw-hook]")) hookPending.add(h);
+            if (entry.hasHook) enqueueHooks(clone);
+            if (entry.hasIsland) sawNestedIsland = true;
+          }
+          break;
+        }
+        case 30: { // CLEAR_CHILDREN
+          const n = nodes.get(u());
+          if (!n) break;
+          if (n === root) {
+            destroyAllHooks();
+            hookPending.clear(); hookDirty.clear();
+            root.textContent = "";
+            nodes.clear(); nodes.set(0, root); root.__bl = undefined; adoptMap = null;
+          } else {
+            if (n.firstChild !== undefined) {
+              for (let c = n.firstChild; c; c = c.nextSibling) dropSubtree(c);
+            } else {
+              const kids = n.childNodes || n.children;
+              if (kids) for (let i = 0; i < kids.length; i++) dropSubtree(kids[i]);
             }
+            n.textContent = "";
+          }
+          break;
+        }
+        case 31: { // CLONE_SEQ
+          const id = u(), did = u();
+          const entry = templates.get(id);
+          const clone = entry?.proto ? entry.proto.cloneNode(true) : null;
+          if (clone) {
+            assignSeq(clone, did);
+            if (entry.hasHook) enqueueHooks(clone);
+            if (entry.hasIsland) sawNestedIsland = true;
           }
           break;
         }
@@ -550,13 +626,17 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
       const ids = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ", …" : "");
       console.warn(`blood-dom: island "${root.getAttribute?.("data-bw-island") || ""}" found no server-rendered node for ${missing.length} id(s): ${ids}. Updates to them will be lost.`);
     }
-    for (const el of hookPending) {
-      if (el.__bid !== undefined && nodes.get(el.__bid) !== el) continue;
-      if (mountHook(el)) hookDirty.delete(el);
+    if (hookPending.size > 0) {
+      for (const el of hookPending) {
+        if (el.__bid !== undefined && nodes.get(el.__bid) !== el) continue;
+        if (mountHook(el)) hookDirty.delete(el);
+      }
     }
-    for (const el of hookDirty) {
-      const rec = activeHooks.get(el);
-      if (rec?.mounted && !rec.dead) rec.hook?.updated?.(el, rec.ctx);
+    if (hookDirty.size > 0) {
+      for (const el of hookDirty) {
+        const rec = activeHooks.get(el);
+        if (rec?.mounted && !rec.dead) rec.hook?.updated?.(el, rec.ctx);
+      }
     }
     if (onCmd) {
       for (let i = 0; i < cmds.length; i++) onCmd(cmds[i][0], cmds[i][1], cmds[i][2]);
@@ -1541,10 +1621,18 @@ export function initIslands(doc = document, win = window) {
   let mo = null;
   if (typeof win.MutationObserver !== "undefined") {
     mo = new win.MutationObserver((records) => {
-      for (const el of islands.keys()) if (!el.isConnected) drop(el);
+      let hasRemoved = false;
+      for (let i = 0; i < records.length; i++) {
+        if (records[i].removedNodes.length > 0) { hasRemoved = true; break; }
+      }
+      if (hasRemoved) {
+        for (const el of islands.keys()) if (!el.isConnected) drop(el);
+      }
       for (const rec of records) {
         for (const n of rec.addedNodes) {
-          if (n.nodeType !== 1 || !n.isConnected) continue;
+          if (n.nodeType !== 1) continue;
+          if (n.__bid !== undefined && !sawNestedIsland) continue;
+          if (!n.isConnected) continue;
           if (n.hasAttribute("data-bw-island")) wire(n);
           for (const el of n.querySelectorAll("[data-bw-island]")) wire(el);
         }

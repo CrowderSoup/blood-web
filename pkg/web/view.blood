@@ -159,12 +159,16 @@ pub struct IslandSpec {
     pub entry: str = ""
 }
 
+/// Sentinel in `Node.memo_sub` marking a `.Memo` node whose previous subtree was retained (cache hit).
+priv const MEMO_RETAINED: u32 = 0xffff_ffffu32
+
 @derive(Copy, Eq, Show)
 pub enum NodeKind {
     Element
     Svg
     Text
     RawHtml
+    Memo
 }
 
 pub struct Attr {
@@ -193,6 +197,10 @@ pub struct Node {
     pub rev: u64 = 0u64
     /// When true, `Reconciler` diffs this element's own attrs/props/bindings but skips its children.
     pub ignore_children: bool = false
+    /// Island-unique key for `NodeKind.Memo` nodes.
+    pub memo_key: u64 = 0u64
+    /// Index into `View.memo_subs` for a rebuilt `NodeKind.Memo`, or `MEMO_RETAINED` on a hit.
+    pub memo_sub: u32 = 0xffff_ffffu32
 }
 
 /// HTML rendering policy: `Static` omits all hydration markers (0 KB pages);
@@ -207,6 +215,14 @@ pub enum HtmlMode {
 @derive(Copy, Eq, Show)
 pub enum NoMsg { Unused }
 
+/// Flat, non-recursive snapshot of one `View.memo` subtree (avoids recursive `View<Msg>` in
+/// `View.memo_subs` and keeps per-row staging compact).
+priv struct MemoSub<Msg> {
+    priv nodes: Vec<Node>
+    priv attrs: Vec<Attr>
+    priv bindings: Vec<Binding<Msg>>
+}
+
 /// Flat-arena semantic HTML/SVG tree built with scoped trailing-closure helpers.
 pub struct View<Msg> {
     pub nodes: Vec<Node>
@@ -217,6 +233,14 @@ pub struct View<Msg> {
     pub islands: Vec<str>
     priv stack: Vec<u32>
     priv next_id: u32
+    priv memo_enabled: bool
+    priv memo_revs: Map<u64, u64>
+    priv memo_seq_keys: Vec<u64>
+    priv memo_seq_revs: Vec<u64>
+    priv memo_cursor: u64
+    priv memo_next_keys: Vec<u64>
+    priv memo_next_revs: Vec<u64>
+    priv memo_subs: Vec<MemoSub<Msg>>
 }
 
 pub fn View.new<Msg>() -> View<Msg> {
@@ -229,6 +253,14 @@ pub fn View.new<Msg>() -> View<Msg> {
         islands: [],
         stack: [],
         next_id: 1u32,
+        memo_enabled: false,
+        memo_revs: Map.new<u64, u64>(),
+        memo_seq_keys: [],
+        memo_seq_revs: [],
+        memo_cursor: 0u64,
+        memo_next_keys: [],
+        memo_next_revs: [],
+        memo_subs: [],
     }
 }
 
@@ -241,6 +273,14 @@ pub fn View.clear<Msg>(mut v: View<Msg>) {
     v.islands.clear()
     v.stack.clear()
     v.next_id = 1u32
+    v.memo_enabled = false
+    v.memo_revs.clear()
+    v.memo_seq_keys.clear()
+    v.memo_seq_revs.clear()
+    v.memo_cursor = 0u64
+    v.memo_next_keys.clear()
+    v.memo_next_revs.clear()
+    v.memo_subs.clear()
 }
 
 pub fn View.current_parent<Msg>(v: View<Msg>) -> u32 {
@@ -307,6 +347,55 @@ pub fn View.rev<Msg>(mut v: View<Msg>, r: u64) {
     if idx < v.nodes.len() && v.nodes[idx].id == id {
         v.nodes[idx].rev = r
     }
+}
+
+/// Renders a memoized single-root subtree keyed by an island-unique `key` and revision `rev`.
+/// When `rev != 0` matches the currently mounted entry for `key` (via `Reconciler.begin_view`
+/// or `IslandHost.dispatch*`), `body` is NOT called at all and the previous DOM subtree and
+/// event bindings are retained in O(1). `body` must emit exactly one root element.
+pub fn View.memo<Msg: std.Storable>(
+    mut v: View<Msg>,
+    key: u64,
+    rev: u64,
+    body: (mut View<Msg>) -> (),
+) {
+    if !v.memo_enabled {
+        body(mut v)
+        return
+    }
+    let hit: bool = false
+    let cur = v.memo_cursor
+    if cur < v.memo_seq_keys.len() && v.memo_seq_keys[cur] == key {
+        v.memo_cursor = cur + 1u64
+        hit = rev != 0u64 && v.memo_seq_revs[cur] == rev
+    } else if rev != 0u64 {
+        match v.memo_revs.lookup(key) {
+            .Some(prev_rev) => { hit = prev_rev == rev }
+            .None => { hit = false }
+        }
+    }
+    if hit {
+        let id = v.next_id
+        v.next_id += 1u32
+        let parent = v.current_parent()
+        v.nodes.push(Node { id, parent, kind: .Memo, value: "", rev, memo_key: key, memo_sub: MEMO_RETAINED })
+        v.memo_next_keys.push(key)
+        v.memo_next_revs.push(rev)
+        return
+    }
+    let sub = View.new<Msg>()
+    body(mut sub)
+    if sub.nodes.is_empty() { return }
+    v.bump_tier(sub.tier)
+    let View { nodes, attrs, bindings, .. } = sub
+    let si = v.memo_subs.len().to_u32()
+    v.memo_subs.push(MemoSub { nodes: move nodes, attrs: move attrs, bindings: move bindings })
+    let id = v.next_id
+    v.next_id += 1u32
+    let parent = v.current_parent()
+    v.nodes.push(Node { id, parent, kind: .Memo, value: "", rev, memo_key: key, memo_sub: si })
+    v.memo_next_keys.push(key)
+    v.memo_next_revs.push(rev)
 }
 
 /// Marks the currently open element as an opaque JS-widget host (`data-b-ignore=""`).

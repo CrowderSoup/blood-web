@@ -459,6 +459,166 @@ function makeFrame(ops, flags = 0) {
   console.log("PASS string decoding (FLAG_NON_ASCII, short-ASCII fast path, BOM preserved)");
 }
 
+// 2f2. FLAG_UTF16_OFFSETS (4 | 2 | 1): single decode, surrogate pairs, BOM, trailing binary cmdBytes
+{
+  const te = new TextEncoder();
+  const makeUtf16Frame = (ops, flags = 4 | 2 | 1) => {
+    const out = [], cmdArena = [];
+    let strArena = "";
+    for (const [op, ...args] of ops) {
+      out.push(op);
+      for (const a of args) {
+        if (typeof a === "number") out.push(...encodeVarint(a));
+        else if (a && a.u8 !== undefined) out.push(a.u8);
+        else if (typeof a === "string") {
+          out.push(...encodeVarint(strArena.length), ...encodeVarint(a.length));
+          strArena += a;
+        } else {
+          out.push(...encodeVarint(cmdArena.length), ...encodeVarint(a.length));
+          cmdArena.push(...a);
+        }
+      }
+    }
+    const strBytes = te.encode(strArena);
+    const f = new Uint8Array(16 + out.length + strBytes.length + cmdArena.length);
+    const dv = new DataView(f.buffer);
+    dv.setUint32(0, 0x504f5742, true);
+    dv.setUint16(4, 1, true);
+    dv.setUint16(6, flags, true);
+    dv.setUint32(8, out.length, true);
+    dv.setUint32(12, strBytes.length, true);
+    f.set(out, 16);
+    f.set(strBytes, 16 + out.length);
+    f.set(cmdArena, 16 + out.length + strBytes.length);
+    return { f, strByteLen: strBytes.length };
+  };
+
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  const cmds = [];
+  const host = createHost(root, () => {}, doc, (kind, reqId, payload) => cmds.push([kind, reqId, Array.from(payload)]));
+  const rawBin = new Uint8Array([0xff, 0x00, 0xfe, 0x80, 0x42]); // invalid UTF-8 bytes
+  const { f, strByteLen } = makeUtf16Frame([
+    [1, 1, "div"],
+    [2, 2, "ascii"],
+    [2, 3, "é"],
+    [2, 4, "—"],
+    [2, 5, "\uFEFFbom"],
+    [2, 6, "😀"],
+    [2, 7, "tail"],
+    [2, 8, ""],
+    [6, 0, 1],
+    [27, { u8: 99 }, 7, rawBin],
+  ], 4 | 2 | 1);
+
+  const origDecode = TextDecoder.prototype.decode;
+  const decodedLens = [];
+  TextDecoder.prototype.decode = function (input, ...rest) {
+    decodedLens.push(input?.byteLength ?? 0);
+    return origDecode.call(this, input, ...rest);
+  };
+  try {
+    host.apply(f);
+  } finally {
+    TextDecoder.prototype.decode = origDecode;
+  }
+  assert(decodedLens.length === 1 && decodedLens[0] === strByteLen, `expected single decode of ${strByteLen}, got ${JSON.stringify(decodedLens)}`);
+  assert(host.nodes.get(2).textContent === "ascii", "utf16 ascii");
+  assert(host.nodes.get(3).textContent === "é", "utf16 2-byte");
+  assert(host.nodes.get(4).textContent === "—", "utf16 3-byte");
+  assert(host.nodes.get(5).textContent === "\uFEFFbom", "utf16 BOM preserved");
+  assert(host.nodes.get(6).textContent === "😀" && host.nodes.get(6).textContent.length === 2, "utf16 surrogate pair");
+  assert(host.nodes.get(7).textContent === "tail", "utf16 trailing ascii");
+  assert(host.nodes.get(8).textContent === "", "utf16 empty string");
+  assert(JSON.stringify(cmds) === JSON.stringify([[99, 7, [0xff, 0x00, 0xfe, 0x80, 0x42]]]), `utf16 cmdBytes got ${JSON.stringify(cmds)}`);
+
+  let threw = false;
+  try {
+    host.apply(f.subarray(0, f.byteLength - 1));
+  } catch (e) {
+    threw = String(e.message).includes("truncated cmd");
+  }
+  assert(threw, "truncated cmdBytes must throw");
+  console.log("PASS FLAG_UTF16_OFFSETS (single decode, surrogate pair, BOM, trailing cmdBytes)");
+}
+
+// 2f3. SET_PROP_STR detaches custom prop when v.length >= 13 && strLen > 1024 (leaves value alone)
+{
+  const doc = makeDoc();
+  const root = new FakeNode("div");
+  const host = createHost(root, () => {}, doc);
+  const pad = "x".repeat(1100);
+  const customVal = "custom-prop-13+";
+  const shortVal = "short-12char";
+  const inputVal = "input-value-13+";
+  const f = makeFrame([
+    [1, 1, "input"],
+    [2, 2, pad],
+    [15, 1, "customProp", customVal],
+    [15, 1, "shortProp", shortVal],
+    [15, 1, "value", inputVal],
+    [6, 0, 1],
+  ], 0);
+  const origEncode = TextEncoder.prototype.encode;
+  const encoded = [];
+  TextEncoder.prototype.encode = function (s) {
+    encoded.push(s);
+    return origEncode.call(this, s);
+  };
+  try {
+    host.apply(f);
+  } finally {
+    TextEncoder.prototype.encode = origEncode;
+  }
+  const el = host.nodes.get(1);
+  assert(el.customProp === customVal, "customProp value preserved");
+  assert(el.shortProp === shortVal, "shortProp value preserved");
+  assert(el.value === inputVal, "input.value preserved");
+  assert(JSON.stringify(encoded) === JSON.stringify([customVal]), `expected only customProp detached, got ${JSON.stringify(encoded)}`);
+  console.log("PASS SET_PROP_STR detaches long custom prop from large arena");
+}
+
+// 2f4. OP_CLEAR_CHILDREN (30) on non-root element and on root
+{
+  const destroyed = [];
+  const doc = makeDoc();
+  doc.defaultView = {
+    __bw_hooks: {
+      h: { destroyed(el) { destroyed.push(el.getAttribute("id")); } },
+    },
+  };
+  const root = new FakeNode("div");
+  const host = createHost(root, () => {}, doc);
+  host.apply(makeFrame([
+    [1, 1, "ul"],
+    [1, 2, "li"], [4, 2, "id", "c2"], [4, 2, "data-bw-hook", "h"],
+    [1, 3, "span"], [4, 3, "id", "c3"], [4, 3, "data-bw-hook", "h"],
+    [1, 4, "p"], [4, 4, "id", "sib"], [4, 4, "data-bw-hook", "h"],
+    [6, 2, 3], [6, 1, 2], [6, 0, 1], [6, 0, 4],
+    [9, 2, { u8: 1 }, 5],
+  ]));
+  const ul = host.nodes.get(1);
+  const li = host.nodes.get(2);
+  const sib = host.nodes.get(4);
+  assert(host.slotOf(li, 1) === 5, "li bound before CLEAR_CHILDREN");
+
+  // Clear non-root (ul): removes 2 & 3, destroys their hooks, keeps 1 (ul) and 4 (sib).
+  host.apply(makeFrame([[30, 1]]));
+  assert(ul.children.length === 0, "ul children cleared");
+  assert(!host.nodes.has(2) && !host.nodes.has(3), "cleared descendants dropped from nodes");
+  assert(host.slotOf(li, 1) === undefined, "cleared descendant binding invalidated");
+  assert(host.nodes.get(1) === ul && host.nodes.get(4) === sib, "parent and sibling stay in nodes");
+  assert(root.children.length === 2, "root still holds ul and sibling");
+  assert(JSON.stringify(destroyed) === '["c2","c3"]', `expected c2,c3 destroyed, got ${JSON.stringify(destroyed)}`);
+
+  // Clear root (0): destroys remaining hook, clears root and nodes except 0.
+  host.apply(makeFrame([[30, 0]]));
+  assert(root.children.length === 0, "root children cleared");
+  assert(host.nodes.size === 1 && host.nodes.get(0) === root, "only root remains in nodes");
+  assert(JSON.stringify(destroyed) === '["c2","c3","sib"]', `expected sib destroyed, got ${JSON.stringify(destroyed)}`);
+  console.log("PASS OP_CLEAR_CHILDREN (non-root + root, hooks destroyed, siblings intact)");
+}
+
 // 2g. data-bw-hook lifecycle (mounted / updated / destroyed / ctx.push / CMD_PORT)
 {
   const log = [];
