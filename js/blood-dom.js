@@ -144,7 +144,7 @@ function eventPayload(kind, ev, el) {
 export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNotify) {
   const nodes = new Map([[0, root]]);
   const attached = new Map(); // kind -> root listener
-  const templates = new Map(); // tplId -> { proto, hasHook, hasIsland }
+  const templates = new Map(); // tplId -> { proto, hasHook, hasIsland, paths?, steps?, refs?, leaf? }
   const activeHooks = new Map(); // el -> { name, hook, ctx, mounted, dead }
   let adoptMap = null;
   let adoptFallback = false;
@@ -274,6 +274,11 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
   }
 
   function dropSubtree(n) {
+    if (n.__bspan !== undefined && activeHooks.size === 0) {
+      const b = n.__bid, end = b + n.__bspan;
+      for (let d = b; d <= end; d++) nodes.delete(d);
+      return;
+    }
     if (activeHooks.size > 0) destroyHook(n);
     if (n.__bid !== undefined) nodes.delete(n.__bid);
     if (n.firstChild !== undefined) {
@@ -296,10 +301,22 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
     return did;
   }
 
+  function bindOn(el, kind, slot) {
+    if (el.__bl) { el.__bl[kind] = slot; return; }
+    if (el.__bk === undefined || el.__bk === kind) { el.__bk = kind; el.__bs = slot; return; }
+    const bl = {};
+    bl[el.__bk] = el.__bs;
+    bl[kind] = slot;
+    el.__bl = bl;
+    el.__bk = undefined;
+    el.__bs = undefined;
+  }
+
   // The slot `el` is bound to right now, or undefined once a patch has unbound or removed it.
   function slotOf(el, kind) {
     const id = el.__bid;
-    return id !== undefined && nodes.get(id) === el ? el.__bl?.[kind] : undefined;
+    if (id === undefined || nodes.get(id) !== el) return undefined;
+    return el.__bk === kind ? el.__bs : el.__bl?.[kind];
   }
 
   function ensureDelegated(kind) {
@@ -371,7 +388,11 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
 
     let p = 16;
     const u = () => {
-      let v = 0, s = 0, b;
+      const b0 = bytes[p++];
+      if (b0 < 128) return b0;
+      const b1 = bytes[p++];
+      if (b1 < 128) return (b0 & 127) | (b1 << 7);
+      let v = (b0 & 127) | ((b1 & 127) << 7), s = 14, b;
       do { b = bytes[p++]; v |= (b & 127) << s; s += 7; } while (b & 128);
       return v >>> 0;
     };
@@ -388,6 +409,8 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
         for (const h of clone.querySelectorAll("[data-bw-hook]")) hookPending.add(h);
       }
     };
+    let lastParId = -1, lastPar = null;
+    let lastTplId = -1, lastTpl = null;
     let count = 0;
     while (p < opsEnd) {
       const op = bytes[p++];
@@ -442,19 +465,21 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           const id = u(), n = nodes.get(id);
           if (n && n.parentNode) n.parentNode.removeChild(n);
           if (n) dropSubtree(n);
-          nodes.delete(id); break;
+          nodes.delete(id);
+          lastParId = -1;
+          break;
         }
         case 9: { // BIND_EVENT
           const el = nodes.get(u()), kind = bytes[p++], slot = u();
-          if (el) {
-            if (!el.__bl) el.__bl = {};
-            el.__bl[kind] = slot;
-          }
+          if (el) bindOn(el, kind, slot);
           ensureDelegated(kind); break;
         }
         case 10: { // UNBIND_EVENT
           const el = nodes.get(u()), kind = bytes[p++];
-          if (el?.__bl) delete el.__bl[kind];
+          if (el) {
+            if (el.__bl) delete el.__bl[kind];
+            else if (el.__bk === kind) { el.__bk = undefined; el.__bs = undefined; }
+          }
           break;
         }
         case 11: { // SET_PROP_BOOL
@@ -466,7 +491,9 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           destroyAllHooks();
           hookPending.clear(); hookDirty.clear();
           root.textContent = "";
-          nodes.clear(); nodes.set(0, root); root.__bl = undefined; adoptMap = null; break;
+          nodes.clear(); nodes.set(0, root);
+          root.__bk = undefined; root.__bs = undefined; root.__bl = undefined;
+          adoptMap = null; lastParId = -1; break;
         }
         case 13: { // ADOPT
           const id = u();
@@ -571,35 +598,20 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
             hasHook: html.includes("data-bw-hook"),
             hasIsland: html.includes("data-bw-island"),
           });
-          break;
-        }
-        case 29: { // CLONE_TEMPLATE
-          const id = u(), n = u();
-          const entry = templates.get(id);
-          const clone = entry?.proto ? entry.proto.cloneNode(true) : null;
-          for (let i = 0; i < n; i++) {
-            const did = u(), depth = bytes[p++];
-            let cur = clone;
-            for (let d = 0; d < depth; d++) {
-              const idx = u();
-              cur = cur ? (cur.childNodes || cur.children)?.[idx] : null;
-            }
-            if (cur) { cur.__bid = did; nodes.set(did, cur); }
-          }
-          if (clone) {
-            if (entry.hasHook) enqueueHooks(clone);
-            if (entry.hasIsland) sawNestedIsland = true;
-          }
+          lastTplId = -1;
           break;
         }
         case 30: { // CLEAR_CHILDREN
           const n = nodes.get(u());
+          lastParId = -1;
           if (!n) break;
           if (n === root) {
             destroyAllHooks();
             hookPending.clear(); hookDirty.clear();
             root.textContent = "";
-            nodes.clear(); nodes.set(0, root); root.__bl = undefined; adoptMap = null;
+            nodes.clear(); nodes.set(0, root);
+            root.__bk = undefined; root.__bs = undefined; root.__bl = undefined;
+            adoptMap = null;
           } else {
             if (n.firstChild !== undefined) {
               for (let c = n.firstChild; c; c = c.nextSibling) dropSubtree(c);
@@ -622,9 +634,106 @@ export function createHost(root, onEvent, doc = root.ownerDocument, onCmd, onNot
           }
           break;
         }
+        case 32: { // DEF_SLOTS
+          const id = u(), sflags = bytes[p++], n = u();
+          const paths = new Array(n);
+          for (let i = 0; i < n; i++) {
+            const depth = bytes[p++];
+            const path = new Uint32Array(depth);
+            for (let d = 0; d < depth; d++) path[d] = u();
+            paths[i] = path;
+          }
+          const entry = templates.get(id);
+          if (entry) {
+            const steps = new Array(n);
+            for (let i = 0; i < n; i++) {
+              const pi = paths[i];
+              let bestFrom = 0, bestLen = 0;
+              for (let j = 0; j < i; j++) {
+                const pj = paths[j], jl = pj.length;
+                if (jl > bestLen && jl < pi.length) {
+                  let ok = true;
+                  for (let d = 0; d < jl; d++) {
+                    if (pj[d] !== pi[d]) { ok = false; break; }
+                  }
+                  if (ok) { bestFrom = j + 1; bestLen = jl; }
+                }
+              }
+              steps[i] = { from: bestFrom, rel: bestLen > 0 ? pi.subarray(bestLen) : pi };
+            }
+            entry.paths = paths;
+            entry.steps = steps;
+            entry.refs = new Array(n + 1).fill(null);
+            entry.leaf = (sflags & 1) !== 0;
+          }
+          lastTplId = -1;
+          break;
+        }
+        case 34: { // SPAWN_SLOTS
+          const id = u(), attach = u(), base = u();
+          const entry = id === lastTplId ? lastTpl : (lastTplId = id, lastTpl = templates.get(id));
+          const clone = entry?.proto ? entry.proto.cloneNode(true) : null;
+          if (clone) {
+            const steps = entry.steps;
+            const refs = entry.refs || (entry.refs = [null]);
+            refs[0] = clone;
+            clone.__bid = base;
+            nodes.set(base, clone);
+            if (steps) {
+              const sc = steps.length;
+              for (let i = 0; i < sc; i++) {
+                const st = steps[i], rel = st.rel;
+                let cur = refs[st.from];
+                for (let d = 0; d < rel.length && cur; d++) {
+                  const idx = rel[d];
+                  if (cur.firstChild !== undefined) {
+                    let c = cur.firstChild;
+                    for (let s = 0; s < idx && c; s++) c = c.nextSibling;
+                    cur = c;
+                  } else {
+                    cur = (cur.childNodes || cur.children)?.[idx] || null;
+                  }
+                }
+                refs[i + 1] = cur;
+                if (cur) { const did = base + 1 + i; cur.__bid = did; nodes.set(did, cur); }
+              }
+              if (entry.leaf) clone.__bspan = sc;
+            } else if (entry.leaf) {
+              clone.__bspan = 0;
+            }
+            const nTexts = bytes[p++];
+            for (let i = 0; i < nTexts; i++) {
+              const off = bytes[p++], v = str(u(), u());
+              const tn = refs[off];
+              if (tn) { if (tn.nodeValue != null) tn.nodeValue = v; else tn.textContent = v; }
+            }
+            const nBinds = bytes[p++];
+            for (let i = 0; i < nBinds; i++) {
+              const off = bytes[p++], k = bytes[p++], sl = u();
+              const el = refs[off];
+              if (el) { bindOn(el, k, sl); if (!attached.has(k)) ensureDelegated(k); }
+            }
+            if (attach !== 0) {
+              const pid = attach - 1;
+              const par = pid === lastParId ? lastPar : (lastParId = pid, lastPar = nodes.get(pid));
+              if (par) par.appendChild(clone);
+            }
+            if (entry.hasHook) enqueueHooks(clone);
+            if (entry.hasIsland) sawNestedIsland = true;
+          } else {
+            const nTexts = bytes[p++];
+            for (let i = 0; i < nTexts; i++) { p++; u(); u(); }
+            const nBinds = bytes[p++];
+            for (let i = 0; i < nBinds; i++) { p += 2; u(); }
+          }
+          break;
+        }
         default:
           throw new Error(`blood-dom: unknown op ${op}`);
       }
+    }
+    if (lastTpl !== null) {
+      for (const e of templates.values()) if (e.refs) e.refs.fill(null);
     }
     if (missing.length > 0) {
       const ids = missing.slice(0, 5).join(", ") + (missing.length > 5 ? ", …" : "");

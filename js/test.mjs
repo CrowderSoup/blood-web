@@ -621,6 +621,230 @@ function makeFrame(ops, flags = 0) {
   console.log("PASS OP_CLEAR_CHILDREN (non-root + root, hooks destroyed, siblings intact)");
 }
 
+// 2f5. OP_DEF_SLOTS (32) + detached empty OP_SPAWN_SLOTS (34) + leaf __bspan fast-drop
+{
+  const makeRow = (withHook = false) => {
+    const tr = new FakeNode("tr");
+    const tdId = new FakeNode("td"); tdId.appendChild(new FakeNode("#text", " "));
+    const tdLbl = new FakeNode("td");
+    const aLbl = new FakeNode("a"); aLbl.appendChild(new FakeNode("#text", " "));
+    tdLbl.appendChild(aLbl);
+    const tdRm = new FakeNode("td");
+    const aRm = new FakeNode("a");
+    const span = new FakeNode("span");
+    if (withHook) { span.setAttribute("data-bw-hook", "h"); span.setAttribute("id", "hk"); }
+    aRm.appendChild(span);
+    tdRm.appendChild(aRm);
+    const tdPad = new FakeNode("td");
+    tr.appendChild(tdId); tr.appendChild(tdLbl); tr.appendChild(tdRm); tr.appendChild(tdPad);
+    tr.cloneNode = () => makeRow(withHook);
+    return tr;
+  };
+  const destroyed = [];
+  const doc = makeDoc();
+  doc.defaultView = { __bw_hooks: { h: { destroyed(el) { destroyed.push(el.getAttribute("id")); } } } };
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (t) => {
+    if (t !== "template") return origCreate(t);
+    const tpl = { content: { firstChild: null } };
+    Object.defineProperty(tpl, "innerHTML", {
+      set(html) { tpl.content.firstChild = makeRow(html.includes("data-bw-hook")); },
+    });
+    return tpl;
+  };
+
+  const root = new FakeNode("div");
+  const clicks = [];
+  const host = createHost(root, (slot, kind) => clicks.push([slot, kind]), doc);
+  host.apply(makeFrame([
+    [1, 1, "tbody"], [6, 0, 1],
+    [28, 1, "<tr></tr>"],
+    [32, 1, { u8: 1 }, 4, { u8: 2 }, 0, 0, { u8: 2 }, 1, 0, { u8: 3 }, 1, 0, 0, { u8: 2 }, 2, 0],
+    [34, 1, 0, 10, { u8: 0 }, { u8: 0 }],
+    [3, 11, "7"],
+    [3, 13, "row-7"],
+    [9, 12, { u8: 1 }, 301],
+    [9, 14, { u8: 1 }, 302],
+    [6, 1, 10],
+  ]));
+  const tr = host.nodes.get(10);
+  const aLbl = host.nodes.get(12);
+  const span = tr.children[2].children[0].children[0];
+  assert(tr.__bid === 10 && tr.__bspan === 4, "leaf clone sets __bid and __bspan");
+  assert(host.nodes.size === 7, `expected 7 nodes (0,1,10..14), got ${host.nodes.size}`);
+  for (const st of [tr.children[0], tr.children[1], tr.children[2], tr.children[3], span]) {
+    assert(st.__bid === undefined, `static ${st.tag} must not have __bid`);
+  }
+  assert(host.nodes.get(11).textContent === "7" && host.nodes.get(13).textContent === "row-7", "SET_TEXT hit slots");
+  root.dispatch("click", aLbl);
+  root.dispatch("click", span);
+  assert(JSON.stringify(clicks) === "[[301,1],[302,1]]", `unexpected clicks: ${JSON.stringify(clicks)}`);
+
+  // Verify fast-drop skips walking tr.children when activeHooks.size === 0.
+  let walked = false;
+  const savedKids = tr.children;
+  Object.defineProperty(tr, "children", { get() { walked = true; return savedKids; } });
+  host.apply(makeFrame([[30, 1]]));
+  assert(!walked, "leaf __bspan fast-drop must skip subtree walk");
+  for (let d = 10; d <= 14; d++) assert(!host.nodes.has(d), `did ${d} should be deleted`);
+  root.dispatch("click", aLbl);
+  assert(clicks.length === 2, "stale click after CLEAR_CHILDREN must not fire");
+
+  // Non-leaf (flags=0) omits __bspan; hooked leaf falls through so destroyHook runs.
+  host.apply(makeFrame([
+    [28, 2, '<tr data-bw-hook="h"></tr>'],
+    [32, 2, { u8: 1 }, 1, { u8: 2 }, 0, 0],
+    [34, 2, 0, 20, { u8: 0 }, { u8: 0 }],
+    [6, 1, 20],
+    [28, 3, "<tr></tr>"],
+    [32, 3, { u8: 0 }, 0],
+    [34, 3, 0, 30, { u8: 0 }, { u8: 0 }],
+    [6, 1, 30],
+  ]));
+  assert(host.nodes.get(30).__bspan === undefined, "non-leaf clone must not set __bspan");
+  host.apply(makeFrame([[30, 1]]));
+  assert(JSON.stringify(destroyed) === '["hk"]', `expected hooked descendant destroyed, got ${JSON.stringify(destroyed)}`);
+  assert(!host.nodes.has(20) && !host.nodes.has(21) && !host.nodes.has(30), "all rows removed");
+  console.log("PASS OP_DEF_SLOTS + detached OP_SPAWN_SLOTS + leaf __bspan fast-drop");
+}
+
+// 2f6. OP_SPAWN_SLOTS (34) + relative-prefix slot walk + refs cleared + single-binding __bk/__bs
+{
+  let tdLblReads = 0;
+  const makeRow = () => {
+    const tr = new FakeNode("tr");
+    const tdId = new FakeNode("td"); tdId.appendChild(new FakeNode("#text", " "));
+    const tdLbl = new FakeNode("td");
+    const aLbl = new FakeNode("a"); aLbl.appendChild(new FakeNode("#text", " "));
+    tdLbl.appendChild(aLbl);
+    const tdLblKids = tdLbl.children;
+    Object.defineProperty(tdLbl, "children", { get() { tdLblReads++; return tdLblKids; } });
+    const tdRm = new FakeNode("td");
+    const aRm = new FakeNode("a");
+    aRm.appendChild(new FakeNode("span"));
+    tdRm.appendChild(aRm);
+    const tdPad = new FakeNode("td");
+    tr.appendChild(tdId); tr.appendChild(tdLbl); tr.appendChild(tdRm); tr.appendChild(tdPad);
+    tr.cloneNode = () => makeRow();
+    return tr;
+  };
+  const doc = makeDoc();
+  const origCreate = doc.createElement.bind(doc);
+  doc.createElement = (t) => {
+    if (t !== "template") return origCreate(t);
+    const tpl = { content: { firstChild: null } };
+    Object.defineProperty(tpl, "innerHTML", { set() { tpl.content.firstChild = makeRow(); } });
+    return tpl;
+  };
+
+  const root = new FakeNode("div");
+  const events = [];
+  const host = createHost(root, (slot, kind) => events.push([slot, kind]), doc);
+  const u8 = (v) => ({ u8: v });
+  const spawn = (tplId, attach, base, texts, binds) => [
+    34, tplId, attach, base,
+    u8(texts.length), ...texts.flatMap(([off, s]) => [u8(off), s]),
+    u8(binds.length), ...binds.flatMap(([off, k, sl]) => [u8(off), u8(k), sl]),
+  ];
+
+  host.apply(makeFrame([
+    [1, 1, "tbody"], [6, 0, 1],
+    [28, 1, "<tr></tr>"],
+    // [0,0], [1,0], [1,0,0] (relative to slot 2 = [1,0]!), [2,0]
+    [32, 1, u8(1), 4, u8(2), 0, 0, u8(2), 1, 0, u8(3), 1, 0, 0, u8(2), 2, 0],
+  ]));
+
+  // Attached to tbody (pid=1 -> attach=2), detached (attach=0), attached to root (pid=0 -> attach=1),
+  // plus a missing template (99) to verify stream alignment when !clone.
+  tdLblReads = 0;
+  const opCount = host.apply(makeFrame([
+    spawn(1, 2, 10, [[1, "1"], [3, "alpha"]], [[2, 1, 401], [4, 1, 402]]),
+    spawn(99, 2, 900, [[1, "skip"]], [[2, 1, 999]]),
+    spawn(1, 0, 20, [[1, "2"], [3, "beta"]], [[2, 1, 403]]),
+    spawn(1, 1, 30, [[1, "3"], [3, "gamma"]], [[2, 1, 404]]),
+  ]));
+  assert(opCount === 4, `expected 4 ops, got ${opCount}`);
+  // Each of the 3 spawned rows should traverse tdLbl.children once (for [1,0]), NOT twice (for [1,0,0]).
+  assert(tdLblReads === 3, `expected relative prefix walk (3 tdLbl.children reads), got ${tdLblReads}`);
+
+  const tbody = host.nodes.get(1);
+  const r1 = host.nodes.get(10), r2 = host.nodes.get(20), r3 = host.nodes.get(30);
+  assert(r1.parentNode === tbody && tbody.children.length === 1, "attach=pid+1 appends to tbody");
+  assert(r2.parentNode === null, "attach=0 leaves clone detached");
+  assert(r3.parentNode === root && root.children.includes(r3), "attach=1 appends to ROOT_ID (0)");
+  assert(r1.__bspan === 4 && r2.__bspan === 4 && r3.__bspan === 4, "leaf __bspan set on spawned rows");
+  assert(host.nodes.get(11).textContent === "1" && host.nodes.get(13).textContent === "alpha", "r1 texts");
+  assert(host.nodes.get(21).textContent === "2" && host.nodes.get(23).textContent === "beta", "r2 texts");
+  assert(host.nodes.get(31).textContent === "3" && host.nodes.get(33).textContent === "gamma", "r3 texts");
+  assert(!host.nodes.has(900), "missing template must not register nodes");
+
+  // Single-binding fast path: __bk/__bs without allocating __bl.
+  const a1 = host.nodes.get(12);
+  assert(a1.__bk === 1 && a1.__bs === 401 && a1.__bl === undefined, "single binding uses __bk/__bs");
+  root.dispatch("click", a1);
+  root.dispatch("click", r1.children[2].children[0].children[0]);
+  root.dispatch("click", host.nodes.get(32));
+  assert(JSON.stringify(events) === "[[401,1],[402,1],[404,1]]", `unexpected events: ${JSON.stringify(events)}`);
+
+  // Rebind same kind stays on __bk/__bs; unbind clears it.
+  host.apply(makeFrame([[9, 12, u8(1), 411]]));
+  assert(a1.__bk === 1 && a1.__bs === 411 && a1.__bl === undefined, "rebind same kind avoids __bl");
+  assert(host.slotOf(a1, 1) === 411, "slotOf returns rebound slot");
+  host.apply(makeFrame([[10, 12, u8(1)]]));
+  assert(a1.__bk === undefined && a1.__bs === undefined && a1.__bl === undefined, "unbind clears __bk/__bs");
+  assert(host.slotOf(a1, 1) === undefined, "slotOf undefined after single unbind");
+
+  // Bind kind 1 then kind 5 (keydown) -> promotes to __bl; unbind each independently.
+  host.apply(makeFrame([
+    [9, 12, u8(1), 501],
+    [9, 12, u8(5), 505],
+  ]));
+  assert(a1.__bl && a1.__bl[1] === 501 && a1.__bl[5] === 505, "2nd event kind promotes to __bl");
+  assert(a1.__bk === undefined && a1.__bs === undefined, "promotion clears __bk/__bs");
+  assert(host.slotOf(a1, 1) === 501 && host.slotOf(a1, 5) === 505, "slotOf reads promoted __bl");
+  host.apply(makeFrame([[10, 12, u8(1)]]));
+  assert(host.slotOf(a1, 1) === undefined && host.slotOf(a1, 5) === 505, "unbind removes only kind 1");
+  host.apply(makeFrame([[9, 12, u8(5), 555]]));
+  assert(host.slotOf(a1, 5) === 555, "rebind on promoted __bl updates slot");
+  host.apply(makeFrame([[10, 12, u8(5)]]));
+  assert(host.slotOf(a1, 5) === undefined, "unbind removes kind 5");
+
+  // Root single-binding cleared on CLEAR_ROOT and CLEAR_CHILDREN(0).
+  host.apply(makeFrame([[9, 0, u8(1), 777]]));
+  assert(root.__bk === 1 && root.__bs === 777, "root single bind");
+  host.apply(makeFrame([[30, 0]]));
+  assert(root.__bk === undefined && root.__bs === undefined && root.__bl === undefined, "CLEAR_CHILDREN(0) clears root binds");
+  host.apply(makeFrame([[9, 0, u8(1), 778], [12]]));
+  assert(root.__bk === undefined && root.__bs === undefined && root.__bl === undefined, "CLEAR_ROOT clears root binds");
+
+  // Verify entry.refs is cleared at the end of apply() (does not retain last spawned row
+  // after either CLEAR_CHILDREN or a single OP_REMOVE).
+  let wr, wrRemove;
+  {
+    host.apply(makeFrame([
+      [1, 2, "tbody"], [6, 0, 2],
+      spawn(1, 3, 100, [[1, "x"]], []),
+    ]));
+    wr = new WeakRef(host.nodes.get(100));
+    host.apply(makeFrame([[30, 2]]));
+    assert(!host.nodes.has(100) && !host.nodes.has(104), "CLEAR_CHILDREN dropped spawned row");
+
+    host.apply(makeFrame([
+      spawn(1, 3, 110, [[1, "y"]], []),
+    ]));
+    wrRemove = new WeakRef(host.nodes.get(110));
+    host.apply(makeFrame([[8, 110]]));
+    assert(!host.nodes.has(110) && !host.nodes.has(114), "OP_REMOVE dropped spawned row");
+  }
+  if (typeof globalThis.Bun?.gc === "function") {
+    await new Promise((r) => setTimeout(r, 0));
+    globalThis.Bun.gc(true);
+    assert(wr.deref() === undefined, "CLEAR_CHILDREN must clear template entry.refs so last row is GC-able");
+    assert(wrRemove.deref() === undefined, "apply() must clear template entry.refs so a single OP_REMOVE row is GC-able");
+  }
+  console.log("PASS OP_SPAWN_SLOTS + relative prefix walk + refs clear + __bk/__bs fast path");
+}
+
 // 2g. data-bw-hook lifecycle (mounted / updated / destroyed / ctx.push / CMD_PORT)
 {
   const log = [];

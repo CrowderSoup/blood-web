@@ -35,14 +35,14 @@ A web framework for [Blood](https://github.com/anomalyco/blood). Write pages and
 
 ## Measured sizes
 
-JS measured Dec 27, 2026:
+JS measured Dec 28, 2026:
 
 | File | Loaded when | Raw | Gzip (-9) | Brotli (-11) |
 | --- | --- | ---: | ---: | ---: |
-| `blood-dom.min.js` | Tier 1 and up | 39,338 B | 13,845 B | **12,409 B** |
-| `blood-canvas2d.min.js` | Canvas 2D | 5,308 B | 1,913 B | **1,711 B** |
+| `blood-dom.min.js` | Tier 1 and up | 41,106 B | 14,555 B | **13,058 B** |
+| `blood-canvas2d.min.js` | Canvas 2D | 5,564 B | 1,989 B | **1,786 B** |
 | `blood-gpu.min.js` | WebGL2 | 8,831 B | 2,890 B | **2,589 B** |
-| `blood-audio.min.js` | Web Audio | 8,306 B | 3,210 B | **2,936 B** |
+| `blood-audio.min.js` | Web Audio | 11,966 B | 4,342 B | **3,966 B** |
 | `blood-worklet.min.js` | `AudioWorklet` | 4,685 B | 1,492 B | **1,327 B** |
 | `blood-worker.min.js` | Cloudflare Worker, never sent to browsers | 14,623 B | 5,287 B | **4,788 B** |
 
@@ -54,7 +54,7 @@ WASM built with `blood 0.0.23` and `--opt z`, without `wasm-opt`:
 | `todo.wasm` (keyed list, forms, child component) | 143,726 B | 54,351 B | **45,476 B** |
 | `crud.wasm` (router, auth, forms, 1k-row list) | 209,876 B | 87,664 B | **74,367 B** |
 
-About 25 KB of Brotli is the floor for any island: it includes the allocator, the view builder, and the reconciler. For one tiny widget, hand-written JS is smaller. Islands on a page can share one module, so the floor is paid once.
+About 39 KiB of Brotli is the floor for a `View` island (allocator, view builder, and reconciler); islands on a page can share one module, so the floor is paid once. Keep `View` as the default for general UI, SSR, and hydration. For tiny standalone islands (~20 KiB Brotli) or large flat keyed lists, `pkg/web/slots.blood` and `pkg/web/slot_list.blood` (`TplBuilder`, `SlotTpl`, `SlotHost`, `SlotList`, `SlotBranch`) provide a low-level, VDOM-free escape hatch using explicit typed slot handles.
 
 `examples/landing` shows the tiers on one site:
 

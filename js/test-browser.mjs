@@ -556,18 +556,19 @@ const tests = [
     eq(await p.evaluate(`document.querySelector("span").textContent`), "8", "replayed click after hydration");
   }],
 
-  ["OP_DEF_TEMPLATE and OP_CLONE_TEMPLATE clone subtrees, bind paths, and survive CLEAR_ROOT", "/blank", async (p) => {
+  ["OP_DEF_TEMPLATE, OP_DEF_SLOTS, and OP_SPAWN_SLOTS clone subtrees, bind slot paths, and survive CLEAR_ROOT", "/blank", async (p) => {
     const r = await p.run(async ({ h, dom }) => {
       const { SET_TEXT, APPEND, CLEAR, u8 } = h;
       const root = document.body.appendChild(h.div());
       const host = dom.createHost(root, () => {});
       host.apply(h.frame([
         [28, 1, '<li class="row"><span>a</span><b><i>x</i></b></li>'],
-        [29, 1, 3, 10, u8(0), 11, u8(1), 0, 12, u8(2), 1, 0],
+        [32, 1, u8(1), 2, u8(1), 0, u8(2), 1, 0],
+        [34, 1, 0, 10, u8(0), u8(0)],
         [SET_TEXT, 11, "one"],
         [SET_TEXT, 12, "1"],
         [APPEND, 0, 10],
-        [29, 1, 2, 20, u8(0), 21, u8(1), 0],
+        [34, 1, 0, 20, u8(0), u8(0)],
         [SET_TEXT, 21, "two"],
         [APPEND, 0, 20],
       ]));
@@ -575,7 +576,7 @@ const tests = [
       const distinct = host.nodes.get(10) !== host.nodes.get(20);
       host.apply(h.frame([
         [CLEAR],
-        [29, 1, 2, 30, u8(0), 31, u8(1), 0],
+        [34, 1, 0, 30, u8(0), u8(0)],
         [SET_TEXT, 31, "three"],
         [APPEND, 0, 30],
       ]));
@@ -684,6 +685,94 @@ const tests = [
       staleSlot: true,
       errors: [],
     }, "OP_CLONE_SEQ + OP_CLEAR_CHILDREN");
+  }],
+
+  ["OP_DEF_SLOTS and OP_SPAWN_SLOTS spawn 3 tr rows in 3 ops, register only dynamic slots, and fast-drop via __bspan", "/blank", async (p) => {
+    const r = await p.run(async ({ h, dom }) => {
+      const { EL, APPEND, u8 } = h;
+      const root = document.body.appendChild(h.div());
+      const clicks = [];
+      const host = dom.createHost(root, (slot, kind) => clicks.push([slot, kind]));
+      const tpl = '<tr><td class="col-id"> </td><td class="col-lbl"><a class="lbl"> </a></td><td class="col-rm"><a class="rm"><span class="icon"></span></a></td><td class="col-pad"></td></tr>';
+      host.apply(h.frame([
+        [EL, 1, "table"],
+        [EL, 2, "tbody"],
+        [APPEND, 1, 2],
+        [APPEND, 0, 1],
+        [28, 1, tpl],
+        // flags=1 (leaf), 4 descendant slots: [0,0], [1,0], [1,0,0], [2,0]
+        [32, 1, u8(1), 4, u8(2), 0, 0, u8(2), 1, 0, u8(3), 1, 0, 0, u8(2), 2, 0],
+      ]));
+      const spawnRow = (base, idText, label, selSlot, rmSlot) => [
+        34, 1, 3, base,
+        u8(2), u8(1), idText, u8(3), label,
+        u8(2), u8(2), u8(1), selSlot, u8(4), u8(1), rmSlot,
+      ];
+      const ops = host.apply(h.frame([
+        spawnRow(10, "1", "one", 101, 201),
+        spawnRow(15, "2", "two", 102, 202),
+        spawnRow(20, "3", "three", 103, 203),
+      ]));
+      const tbody = host.nodes.get(2);
+      const beforeHtml = tbody.innerHTML;
+      const bspans = [10, 15, 20].map((id) => host.nodes.get(id).__bspan);
+      const registeredIds = [...host.nodes.keys()].sort((a, b) => a - b);
+      const tags = [10, 11, 12, 13, 14].map((id) => host.nodes.get(id)?.nodeName);
+      const staticBids = [...tbody.querySelectorAll("td, span")].map((el) => el.__bid);
+      const noBlAlloc = [12, 14, 17, 19, 22, 24].every((id) => {
+        const el = host.nodes.get(id);
+        return el.__bk === 1 && el.__bl === undefined;
+      });
+      for (const base of [10, 15, 20]) {
+        host.nodes.get(base + 2).click();
+        host.nodes.get(base + 4).querySelector("span.icon").click();
+      }
+      const clicksBefore = clicks.slice();
+      const firstLbl = host.nodes.get(12);
+      const firstRm = host.nodes.get(14);
+      host.apply(h.frame([[30, 2]]));
+      const afterHtml = tbody.innerHTML;
+      const leaked = [];
+      for (let id = 10; id <= 24; id++) if (host.nodes.has(id)) leaked.push(id);
+      // Even if a detached node is clicked (or re-inserted manually), stale bindings must not fire.
+      firstLbl.click();
+      root.appendChild(firstLbl);
+      firstLbl.click();
+      firstLbl.remove();
+      return {
+        ops,
+        bspans,
+        registeredIds,
+        tags,
+        beforeHtml,
+        staticUnregistered: staticBids.length === 15 && staticBids.every((v) => v === undefined),
+        noBlAlloc,
+        clicksBefore,
+        clicksAfter: clicks,
+        afterHtml,
+        leaked,
+        keptTbody: host.nodes.get(2) === tbody,
+        staleSlots: host.slotOf(firstLbl, 1) === undefined && host.slotOf(firstRm, 1) === undefined,
+        errors: h.errors,
+      };
+    });
+    const row = (id, lbl) => `<tr><td class="col-id">${id}</td><td class="col-lbl"><a class="lbl">${lbl}</a></td><td class="col-rm"><a class="rm"><span class="icon"></span></a></td><td class="col-pad"></td></tr>`;
+    eq(r, {
+      ops: 3,
+      bspans: [4, 4, 4],
+      registeredIds: [0, 1, 2, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24],
+      tags: ["TR", "#text", "A", "#text", "A"],
+      beforeHtml: row("1", "one") + row("2", "two") + row("3", "three"),
+      staticUnregistered: true,
+      noBlAlloc: true,
+      clicksBefore: [[101, 1], [201, 1], [102, 1], [202, 1], [103, 1], [203, 1]],
+      clicksAfter: [[101, 1], [201, 1], [102, 1], [202, 1], [103, 1], [203, 1]],
+      afterHtml: "",
+      leaked: [],
+      keptTbody: true,
+      staleSlots: true,
+      errors: [],
+    }, "OP_DEF_SLOTS + OP_SPAWN_SLOTS + __bspan");
   }],
 
   ["MutationObserver skips normal blood-dom rows and still wires nested data-bw-island", "/blank", async (p) => {
