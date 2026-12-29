@@ -1,17 +1,24 @@
 /// VDOM-free static-template + dynamic-slot API (`ElSlot`, `TextSlot`, `ChildSlot`, `SlotInst`,
 /// `TplBuilder`, `SlotTpl`, `SlotArena`, `SlotHost`, and `sync_*` helpers).
 ///
-/// `View` is the default API for apps (SSR, hydration, and general UI). `slots` is the low-level
-/// VDOM-free escape hatch for tiny standalone islands and large flat keyed lists; it intentionally
-/// does not reference `View`, `Reconciler`, `DiffIndex`, `TplCache`, or `MemoStore` so tiny
-/// freestanding `wasm32` islands never link the VDOM.
-namespace web
+/// Low-level escape hatch for tiny standalone islands and large flat keyed lists. Intentionally
+/// avoids `web.View`, `web.Reconciler`, `web.Store`, `web.SsrSink`, `web.Tree`, and `web.MemoStore`
+/// so freestanding `wasm32` islands never link the VDOM.
+namespace web.slots
 
 /// Sentinel used for an unset slot offset, detached `spawn`, or empty `SlotBranch`.
 pub const SLOT_NONE: u32 = 0xffff_ffffu32
 
 /// Most queued messages one `SlotHost.settle` call runs.
 priv const SLOT_MAX_DRAIN: u32 = 64u32
+
+priv fn is_safe_attr(name: str, val: str) -> bool {
+    web.is_safe_attr_name(name) && (!web.is_url_attr(name) || web.is_safe_url(val))
+}
+
+priv fn event_flags(kind: u8) -> u8 {
+    if kind == web.EV_SUBMIT { 1u8 } else { 0u8 }
+}
 
 // ── Typed Slot Handles & SlotInst ───────────────────────────────────────────
 
@@ -48,7 +55,7 @@ pub struct BindInit {
     pub handler: u32
 }
 
-/// Handle to one mounted or adopted `SlotTpl` instance (`base..base + span` contiguous DOM IDs).
+/// Handle to one mounted `SlotTpl` instance (`base..base + span` contiguous DOM IDs).
 @derive(Copy, Eq, Show)
 pub struct SlotInst {
     priv base: u32
@@ -62,49 +69,49 @@ pub fn SlotInst.el(i: SlotInst, s: ElSlot) -> u32 { i.base + s.off }
 pub fn SlotInst.text_id(i: SlotInst, s: TextSlot) -> u32 { i.base + s.off }
 pub fn SlotInst.child(i: SlotInst, s: ChildSlot) -> u32 { i.base + s.off }
 
-pub fn SlotInst.set_text(i: SlotInst, s: TextSlot, val: str, mut ops: OpBuf) {
+pub fn SlotInst.set_text(i: SlotInst, s: TextSlot, val: str, mut ops: web.OpBuf) {
     ops.set_text(i.base + s.off, val)
 }
 
-pub fn SlotInst.set_attr(i: SlotInst, s: ElSlot, name: str, val: str, mut ops: OpBuf) {
+pub fn SlotInst.set_attr(i: SlotInst, s: ElSlot, name: str, val: str, mut ops: web.OpBuf) {
     if !is_safe_attr(name, val) { return }
     ops.set_attr(i.base + s.off, name, val)
 }
 
-pub fn SlotInst.remove_attr(i: SlotInst, s: ElSlot, name: str, mut ops: OpBuf) {
-    ops.remove_attr(i.base + s.off, name)
+pub fn SlotInst.remove_attr(i: SlotInst, s: ElSlot, name: str, mut ops: web.OpBuf) {
+    ops.del_attr(i.base + s.off, name)
 }
 
-pub fn SlotInst.set_class(i: SlotInst, s: ElSlot, val: str, mut ops: OpBuf) {
-    if val.is_empty() { ops.remove_attr(i.base + s.off, "class") }
+pub fn SlotInst.set_class(i: SlotInst, s: ElSlot, val: str, mut ops: web.OpBuf) {
+    if val.is_empty() { ops.del_attr(i.base + s.off, "class") }
     else { ops.set_attr(i.base + s.off, "class", val) }
 }
 
-pub fn SlotInst.set_class_flag(i: SlotInst, s: ElSlot, on: bool, cls: str, mut ops: OpBuf) {
+pub fn SlotInst.set_class_flag(i: SlotInst, s: ElSlot, on: bool, cls: str, mut ops: web.OpBuf) {
     if on { ops.set_attr(i.base + s.off, "class", cls) }
-    else { ops.remove_attr(i.base + s.off, "class") }
+    else { ops.del_attr(i.base + s.off, "class") }
 }
 
-pub fn SlotInst.set_bool_attr(i: SlotInst, s: ElSlot, name: str, on: bool, mut ops: OpBuf) {
-    if !is_safe_attr_name(name) { return }
-    if on { ops.set_bool_attr(i.base + s.off, name) }
-    else { ops.remove_attr(i.base + s.off, name) }
+pub fn SlotInst.set_bool_attr(i: SlotInst, s: ElSlot, name: str, on: bool, mut ops: web.OpBuf) {
+    if !web.is_safe_attr_name(name) { return }
+    if on { ops.set_attr(i.base + s.off, name, "") }
+    else { ops.del_attr(i.base + s.off, name) }
 }
 
-pub fn SlotInst.set_prop_str(i: SlotInst, s: ElSlot, name: str, val: str, mut ops: OpBuf) {
+pub fn SlotInst.set_prop_str(i: SlotInst, s: ElSlot, name: str, val: str, mut ops: web.OpBuf) {
     ops.set_prop_str(i.base + s.off, name, val)
 }
 
-pub fn SlotInst.set_prop_bool(i: SlotInst, s: ElSlot, name: str, val: bool, mut ops: OpBuf) {
+pub fn SlotInst.set_prop_bool(i: SlotInst, s: ElSlot, name: str, val: bool, mut ops: web.OpBuf) {
     ops.set_prop_bool(i.base + s.off, name, val)
 }
 
-pub fn SlotInst.set_style(i: SlotInst, s: ElSlot, prop: str, val: str, mut ops: OpBuf) {
+pub fn SlotInst.set_style(i: SlotInst, s: ElSlot, prop: str, val: str, mut ops: web.OpBuf) {
     ops.set_style(i.base + s.off, prop, val)
 }
 
-pub fn SlotInst.remove_style(i: SlotInst, s: ElSlot, prop: str, mut ops: OpBuf) {
-    ops.remove_style(i.base + s.off, prop)
+pub fn SlotInst.remove_style(i: SlotInst, s: ElSlot, prop: str, mut ops: web.OpBuf) {
+    ops.set_style(i.base + s.off, prop, "")
 }
 
 pub fn SlotInst.bind<Msg>(i: SlotInst, s: ElSlot, kind: u8, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
@@ -112,88 +119,96 @@ pub fn SlotInst.bind<Msg>(i: SlotInst, s: ElSlot, kind: u8, move msg: Msg, mut a
 }
 
 pub fn SlotInst.on_click<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_CLICK, move msg)
+    arena.bind(i.base + s.off, web.EV_CLICK, move msg)
+}
+
+pub fn SlotInst.on_dblclick<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
+    arena.bind(i.base + s.off, web.EV_DBL_CLICK, move msg)
 }
 
 pub fn SlotInst.on_input<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_INPUT, move msg)
+    arena.bind(i.base + s.off, web.EV_INPUT, move msg)
 }
 
 pub fn SlotInst.on_change<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_CHANGE, move msg)
+    arena.bind(i.base + s.off, web.EV_CHANGE, move msg)
 }
 
 pub fn SlotInst.on_submit<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_SUBMIT, move msg)
+    arena.bind(i.base + s.off, web.EV_SUBMIT, move msg)
 }
 
 pub fn SlotInst.on_keydown<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_KEYDOWN, move msg)
+    arena.bind(i.base + s.off, web.EV_KEY_DOWN, move msg)
+}
+
+pub fn SlotInst.on_keyup<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
+    arena.bind(i.base + s.off, web.EV_KEY_UP, move msg)
 }
 
 pub fn SlotInst.on_focus<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_FOCUS, move msg)
+    arena.bind(i.base + s.off, web.EV_FOCUS_IN, move msg)
 }
 
 pub fn SlotInst.on_blur<Msg>(i: SlotInst, s: ElSlot, move msg: Msg, mut arena: SlotArena<Msg>) -> u32 {
-    arena.bind(i.base + s.off, EVENT_BLUR, move msg)
+    arena.bind(i.base + s.off, web.EV_FOCUS_OUT, move msg)
 }
 
 // ── Change-Checked sync_* Helpers ───────────────────────────────────────────
 
-pub fn sync_text(mut prev: str, next: str, inst: SlotInst, s: TextSlot, mut ops: OpBuf) {
+pub fn sync_text(mut prev: str, next: str, inst: SlotInst, s: TextSlot, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next.clone()
     inst.set_text(s, next, mut ops)
 }
 
-pub fn sync_text_i64(mut prev: i64, next: i64, inst: SlotInst, s: TextSlot, mut ops: OpBuf) {
+pub fn sync_text_i64(mut prev: i64, next: i64, inst: SlotInst, s: TextSlot, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next
-    inst.set_text(s, "$next", mut ops)
+    inst.set_text(s, "${next}", mut ops)
 }
 
-pub fn sync_text_u64(mut prev: u64, next: u64, inst: SlotInst, s: TextSlot, mut ops: OpBuf) {
+pub fn sync_text_u64(mut prev: u64, next: u64, inst: SlotInst, s: TextSlot, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next
-    inst.set_text(s, "$next", mut ops)
+    inst.set_text(s, "${next}", mut ops)
 }
 
-pub fn sync_attr(mut prev: str, next: str, inst: SlotInst, s: ElSlot, name: str, mut ops: OpBuf) {
+pub fn sync_attr(mut prev: str, next: str, inst: SlotInst, s: ElSlot, name: str, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next.clone()
     if next.is_empty() { inst.remove_attr(s, name, mut ops) }
     else { inst.set_attr(s, name, next, mut ops) }
 }
 
-pub fn sync_class(mut prev: str, next: str, inst: SlotInst, s: ElSlot, mut ops: OpBuf) {
+pub fn sync_class(mut prev: str, next: str, inst: SlotInst, s: ElSlot, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next.clone()
     inst.set_class(s, next, mut ops)
 }
 
-pub fn sync_class_flag(mut prev: bool, next: bool, inst: SlotInst, s: ElSlot, cls: str, mut ops: OpBuf) {
+pub fn sync_class_flag(mut prev: bool, next: bool, inst: SlotInst, s: ElSlot, cls: str, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next
     inst.set_class_flag(s, next, cls, mut ops)
 }
 
-pub fn sync_bool_attr(mut prev: bool, next: bool, inst: SlotInst, s: ElSlot, name: str, mut ops: OpBuf) {
+pub fn sync_bool_attr(mut prev: bool, next: bool, inst: SlotInst, s: ElSlot, name: str, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next
     inst.set_bool_attr(s, name, next, mut ops)
 }
 
-pub fn sync_prop_bool(mut prev: bool, next: bool, inst: SlotInst, s: ElSlot, name: str, mut ops: OpBuf) {
+pub fn sync_prop_bool(mut prev: bool, next: bool, inst: SlotInst, s: ElSlot, name: str, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next
     inst.set_prop_bool(s, name, next, mut ops)
 }
 
 /// Writes string property `name` only when `next != prev`.
-/// Note: controlled `<input>`, `<textarea>`, and `<select>` fields whose reducer can reject edits
+/// Note: controlled `<input>`, `<textarea>`, and `<select>` fields whose handler can reject edits
 /// should call `inst.set_prop_str` unconditionally instead, since the DOM value can drift from `prev`.
-pub fn sync_prop_str(mut prev: str, next: str, inst: SlotInst, s: ElSlot, name: str, mut ops: OpBuf) {
+pub fn sync_prop_str(mut prev: str, next: str, inst: SlotInst, s: ElSlot, name: str, mut ops: web.OpBuf) {
     if prev == next { return }
     prev = next.clone()
     inst.set_prop_str(s, name, next, mut ops)
@@ -203,8 +218,7 @@ pub fn sync_prop_str(mut prev: str, next: str, inst: SlotInst, s: ElSlot, name: 
 
 priv enum TplPart {
     Lit(str)
-    ElMark(u32)
-    TextSlot(u32)
+    TextSlot
 }
 
 priv struct TplFrame {
@@ -267,7 +281,7 @@ priv fn TplBuilder.flush_open(mut b: TplBuilder) {
 }
 
 priv fn copy_path(src: [u32]) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity<u32>(src.len())
+    let out = Vec.with_capacity<u32>(src.len())
     for i in 0..src.len() { out.push(src[i]) }
     out
 }
@@ -286,16 +300,10 @@ pub fn TplBuilder.open(mut b: TplBuilder, tag: str) {
     }
     b.lit.push_byte('<')
     b.lit.push_str(tag)
-    let slot_off = if is_root {
-        b.flush_lit()
-        b.parts.push(.ElMark(0u32))
-        0u32
-    } else {
-        SLOT_NONE
-    }
+    let slot_off = if is_root { 0u32 } else { SLOT_NONE }
     b.stack.push(TplFrame {
         tag: tag.clone(),
-        is_void: is_void_tag(tag),
+        is_void: web.is_void_tag(tag),
         child_count: 0u32,
         slot_off,
         last_was_text: false,
@@ -307,9 +315,9 @@ pub fn TplBuilder.open(mut b: TplBuilder, tag: str) {
 pub fn TplBuilder.close(mut b: TplBuilder) {
     if b.stack.is_empty() { return }
     b.flush_open()
-    let frame = b.stack.pop() catch { NotFound { .. } => return }
+    let frame = b.stack.pop() catch { std.NotFound { .. } => return }
     if !b.stack.is_empty() {
-        let _ = b.cur_path.pop() catch { NotFound { .. } => 0u32 }
+        let _ = b.cur_path.pop() ?? 0u32
     }
     if !frame.is_void {
         b.lit.push_str("</")
@@ -325,7 +333,7 @@ pub fn TplBuilder.attr(mut b: TplBuilder, name: str, val: str) {
     b.lit.push_byte(' ')
     b.lit.push_str(name)
     b.lit.push_str("=\"")
-    push_escaped(mut b.lit, val)
+    web.push_escaped(mut b.lit, val)
     b.lit.push_byte('"')
 }
 
@@ -341,7 +349,7 @@ pub fn TplBuilder.id(mut b: TplBuilder, val: str) {
 
 /// Appends a static boolean attribute (no value) to the currently open start tag.
 pub fn TplBuilder.bool_attr(mut b: TplBuilder, name: str) {
-    if !b.in_open_tag || !is_safe_attr_name(name) { return }
+    if !b.in_open_tag || !web.is_safe_attr_name(name) { return }
     b.lit.push_byte(' ')
     b.lit.push_str(name)
 }
@@ -350,7 +358,7 @@ pub fn TplBuilder.bool_attr(mut b: TplBuilder, name: str) {
 pub fn TplBuilder.text(mut b: TplBuilder, s: str) {
     if s.is_empty() { return }
     b.flush_open()
-    push_escaped(mut b.lit, s)
+    web.push_escaped(mut b.lit, s)
     if !b.stack.is_empty() {
         let top = b.stack.len() - 1u64
         if !b.stack[top].last_was_text {
@@ -361,8 +369,7 @@ pub fn TplBuilder.text(mut b: TplBuilder, s: str) {
 }
 
 /// Registers the currently open element as a dynamic slot and returns its typed `ElSlot`
-/// (`ElSlot.root()` for the root element). Call before adding children so SSR `Resumable` mode
-/// can place `data-b` on its start tag.
+/// (`ElSlot.root()` for the root element).
 pub fn TplBuilder.el_slot(mut b: TplBuilder) -> ElSlot {
     if b.stack.is_empty() { return ElSlot.root() }
     let top = b.stack.len() - 1u64
@@ -372,10 +379,6 @@ pub fn TplBuilder.el_slot(mut b: TplBuilder) -> ElSlot {
     b.paths.push(move path)
     let off = b.paths.len().to_u32()
     b.stack[top].slot_off = off
-    if b.in_open_tag {
-        b.flush_lit()
-        b.parts.push(.ElMark(off))
-    }
     ElSlot { off }
 }
 
@@ -403,7 +406,7 @@ pub fn TplBuilder.text_slot(mut b: TplBuilder) -> TextSlot {
     b.paths.push(move path)
     let off = b.paths.len().to_u32()
     b.flush_lit()
-    b.parts.push(.TextSlot(off))
+    b.parts.push(.TextSlot)
     TextSlot { off }
 }
 
@@ -416,8 +419,7 @@ pub fn TplBuilder.finish(move b: TplBuilder) -> SlotTpl {
     for i in 0..parts.len() {
         match parts[i] {
             .Lit(s) => html_buf.push_str(s),
-            .ElMark(_) => (),
-            .TextSlot(_) => html_buf.push_byte(' '),
+            .TextSlot => html_buf.push_byte(' '),
         }
     }
     let html = std.text.from_utf8_lossy(html_buf.view_of())
@@ -497,7 +499,7 @@ pub fn SlotTpl.spawn<Msg>(
         }
         for i in 0..nb {
             let bi = binds[i]
-            arena.ops.bind_event(base + bi.slot.off, bi.kind, bi.handler)
+            arena.ops.bind_event(base + bi.slot.off, bi.kind, event_flags(bi.kind), bi.handler)
         }
         if attach_parent != SLOT_NONE {
             arena.ops.append(attach_parent, base)
@@ -506,46 +508,17 @@ pub fn SlotTpl.spawn<Msg>(
     SlotInst { base, span }
 }
 
-/// Emits `OP_ADOPT` for `base_did..=base_did + slot_count` to hydrate SSR output.
-pub fn SlotTpl.adopt(t: SlotTpl, base_did: u32, mut ops: OpBuf) {
-    let n = t.span().to_u64()
-    for k in 0..n {
-        ops.adopt(base_did + k.to_u32())
-    }
-}
-
-/// Emits `OP_ADOPT` for `base_did..=base_did + slot_count` and returns the `SlotInst`.
-pub fn SlotTpl.adopt_inst(t: SlotTpl, base_did: u32, mut ops: OpBuf) -> SlotInst {
-    t.adopt(base_did, mut ops)
-    SlotInst { base: base_did, span: t.span() }
-}
-
-/// Renders the template to HTML with `texts` spliced into `text_slot` positions in declaration
-/// order (0-based, escaped; missing entries render empty). When `mode` is `.Resumable`, inserts
-/// `data-b="<base_did+off>"` on the root and every `el_slot`/`child_slot`, and
-/// `<!--b:<base_did+off>-->` immediately before every `text_slot`.
-pub fn SlotTpl.render_html(t: SlotTpl, texts: [str], mode: HtmlMode, base_did: u32) -> str {
+/// Renders the template to static HTML with `texts` spliced into `text_slot` positions in
+/// declaration order (0-based, escaped; missing entries render empty).
+pub fn SlotTpl.render_html(t: SlotTpl, texts: [str]) -> str {
     let out = std.bytes.Bytes.with_capacity(t.html.len() + 32u64)
     let ti: u64 = 0u64
-    let resumable = mode is .Resumable
     for i in 0..t.parts.len() {
         match t.parts[i] {
             .Lit(s) => out.push_str(s),
-            .ElMark(off) => {
-                if resumable {
-                    out.push_str(" data-b=\"")
-                    out.push_u64((base_did + off).to_u64())
-                    out.push_byte('"')
-                }
-            }
-            .TextSlot(off) => {
-                if resumable {
-                    out.push_str("<!--b:")
-                    out.push_u64((base_did + off).to_u64())
-                    out.push_str("-->")
-                }
+            .TextSlot => {
                 if ti < texts.len() {
-                    push_escaped(mut out, texts[ti])
+                    web.push_escaped(mut out, texts[ti])
                 }
                 ti += 1u64
             }
@@ -556,10 +529,11 @@ pub fn SlotTpl.render_html(t: SlotTpl, texts: [str], mode: HtmlMode, base_did: u
 
 // ── SlotArena & SlotHost ────────────────────────────────────────────────────
 
-/// DOM ID allocator, stable event-slot table, and reusable `OpBuf` for VDOM-free islands.
+/// DOM ID allocator, stable event-slot table, and reusable `web.OpBuf` for VDOM-free islands.
 /// Kept separate from `SlotHost.state` so callers can read `h.state` while passing `mut h.arena`.
 pub struct SlotArena<Msg> {
-    pub ops: OpBuf
+    pub ops: web.OpBuf
+    pub epoch: u32
     priv next_did: u32
     priv next_tpl_id: u32
     priv defined_tpls: Vec<u32>
@@ -570,7 +544,8 @@ pub struct SlotArena<Msg> {
 
 pub fn SlotArena.new<Msg>() -> SlotArena<Msg> {
     SlotArena {
-        ops: OpBuf.new(),
+        ops: web.OpBuf.new(),
+        epoch: 1u32,
         next_did: 1u32,
         next_tpl_id: 1u32,
         defined_tpls: [],
@@ -578,6 +553,12 @@ pub fn SlotArena.new<Msg>() -> SlotArena<Msg> {
         free_slots: [],
         pending_free: [],
     }
+}
+
+/// Starts a new patch batch, incrementing `epoch` and clearing `ops`.
+pub fn SlotArena.begin<Msg>(mut a: SlotArena<Msg>) {
+    a.epoch += 1u32
+    a.ops.clear(a.epoch)
 }
 
 /// Allocates a unique template ID for `TplBuilder.new`.
@@ -604,7 +585,7 @@ pub fn SlotArena.alloc_dids<Msg>(mut a: SlotArena<Msg>, count: u32) -> u32 {
     base
 }
 
-/// Sets the next DOM ID to allocate (used when hydrating SSR markup starting at `base_did = 1`).
+/// Sets the next DOM ID to allocate.
 pub fn SlotArena.set_next_did<Msg>(mut a: SlotArena<Msg>, next: u32) {
     a.next_did = next
 }
@@ -613,7 +594,7 @@ pub fn SlotArena.set_next_did<Msg>(mut a: SlotArena<Msg>, next: u32) {
 /// (for use with `BindInit` and `SlotTpl.spawn`).
 pub fn SlotArena.alloc_slot<Msg>(mut a: SlotArena<Msg>, kind: u8, move msg: Msg) -> u32 {
     let fresh = a.slots.len().to_u32()
-    let slot = a.free_slots.pop() catch { NotFound { .. } => fresh }
+    let slot = a.free_slots.pop() ?? fresh
     if slot == fresh {
         a.slots.push(.Some((move msg, kind)))
     } else {
@@ -638,7 +619,7 @@ pub fn SlotArena.rebind<Msg>(mut a: SlotArena<Msg>, slot: u32, kind: u8, move ms
 /// Allocates an event slot, stores `(msg, kind)`, emits `OP_BIND_EVENT`, and returns the slot ID.
 pub fn SlotArena.bind<Msg>(mut a: SlotArena<Msg>, did: u32, kind: u8, move msg: Msg) -> u32 {
     let slot = a.alloc_slot(kind, move msg)
-    a.ops.bind_event(did, kind, slot)
+    a.ops.bind_event(did, kind, event_flags(kind), slot)
     slot
 }
 
@@ -651,11 +632,9 @@ pub fn SlotArena.release_slot<Msg>(mut a: SlotArena<Msg>, slot: u32) {
     a.pending_free.push(slot)
 }
 
-/// Resolves an active event slot to its `(Msg, kind)` pair, or `.None` if released/out of range.
-pub fn SlotArena.binding_at<Msg: Copy>(a: SlotArena<Msg>, slot: u32) -> Option<(Msg, u8)> {
-    let su = slot.to_u64()
-    if su >= a.slots.len() { return .None }
-    a.slots[su]
+/// Resolves an active event slot to a cloned `(Msg, kind)` pair, or `.None` if released/out of range.
+pub fn SlotArena.binding_at<Msg: std.Clone>(a: SlotArena<Msg>, slot: u32) -> Option<(Msg, u8)> {
+    a.slots.get_cloned(slot.to_u64()) ?? .None
 }
 
 /// Moves slots released during the current batch into the reusable free list.
@@ -666,9 +645,10 @@ pub fn SlotArena.drain_pending<Msg>(mut a: SlotArena<Msg>) {
     a.pending_free.clear()
 }
 
-/// Clears all DOM IDs, defined-template tracking, event bindings, and pending ops (for a fresh mount or resume).
+/// Clears all DOM IDs, defined-template tracking, event bindings, and pending ops for a fresh mount.
 pub fn SlotArena.reset<Msg>(mut a: SlotArena<Msg>) {
-    a.ops.clear()
+    a.epoch += 1u32
+    a.ops.clear(a.epoch)
     a.next_did = 1u32
     a.defined_tpls.clear()
     a.slots.clear()
@@ -680,11 +660,11 @@ pub fn SlotArena.reset<Msg>(mut a: SlotArena<Msg>) {
 pub struct SlotHost<State, Msg> {
     pub state: State
     pub arena: SlotArena<Msg>
-    pub cmds: Cmds<Msg>
+    pub queued: Vec<Msg>
 }
 
 pub fn SlotHost.new<State, Msg>(move state: State) -> SlotHost<State, Msg> {
-    SlotHost { state: move state, arena: SlotArena.new<Msg>(), cmds: Cmds.new<Msg>() }
+    SlotHost { state: move state, arena: SlotArena.new<Msg>(), queued: [] }
 }
 
 pub fn SlotHost.alloc_tpl_id<State, Msg>(mut h: SlotHost<State, Msg>) -> u32 { h.arena.alloc_tpl_id() }
@@ -692,42 +672,46 @@ pub fn SlotHost.alloc_dids<State, Msg>(mut h: SlotHost<State, Msg>, count: u32) 
 pub fn SlotHost.set_next_did<State, Msg>(mut h: SlotHost<State, Msg>, next: u32) { h.arena.set_next_did(next) }
 pub fn SlotHost.bind<State, Msg>(mut h: SlotHost<State, Msg>, did: u32, kind: u8, move msg: Msg) -> u32 { h.arena.bind(did, kind, move msg) }
 pub fn SlotHost.release_slot<State, Msg>(mut h: SlotHost<State, Msg>, slot: u32) { h.arena.release_slot(slot) }
-pub fn SlotHost.binding_at<State, Msg: Copy>(h: SlotHost<State, Msg>, slot: u32) -> Option<(Msg, u8)> { h.arena.binding_at(slot) }
+pub fn SlotHost.binding_at<State, Msg: std.Clone>(h: SlotHost<State, Msg>, slot: u32) -> Option<(Msg, u8)> { h.arena.binding_at(slot) }
 
-/// Starts a new patch batch by clearing `arena.ops` and `cmds`.
-pub fn SlotHost.begin<State, Msg>(mut h: SlotHost<State, Msg>) {
-    h.arena.ops.clear()
-    h.cmds.clear()
+/// Enqueues a follow-up message to be drained by `SlotHost.settle`.
+pub fn SlotHost.send<State, Msg>(mut h: SlotHost<State, Msg>, move msg: Msg) {
+    h.queued.push(move msg)
 }
 
-/// Drains messages queued with `Cmds.send` through `on` in FIFO order, returning whether `dirty`
-/// or any `on` call was `true`. At most `SLOT_MAX_DRAIN` messages run per call; the rest are
-/// dropped so a self-sending loop ends.
+/// Starts a new patch batch by incrementing `arena.epoch` and clearing `arena.ops` and `queued`.
+pub fn SlotHost.begin<State, Msg>(mut h: SlotHost<State, Msg>) {
+    h.arena.begin()
+    h.queued.clear()
+}
+
+/// Drains `queued` messages through `on` in FIFO order, returning whether `dirty` or any `on` call
+/// was `true`. At most `SLOT_MAX_DRAIN` messages run per call; the rest are dropped so a
+/// self-sending loop ends.
 pub fn SlotHost.settle<State, Msg: std.Storable>(
     mut h: SlotHost<State, Msg>,
     dirty: bool,
-    on: (mut State, move Msg, mut Cmds<Msg>) -> bool,
+    on: (mut State, move Msg, mut Vec<Msg>) -> bool,
 ) -> bool {
     let changed: bool = dirty
-    let cmds = std.mem.replace(mut h.cmds, Cmds.new<Msg>())
+    let q = std.mem.replace(mut h.queued, [])
     for _ in 0..SLOT_MAX_DRAIN {
-        let msg = cmds.queued.remove(0u64) catch { NotFound { .. } => break }
-        if on(mut h.state, move msg, mut cmds) { changed = true }
+        let .Ok(msg) = try { q.remove(0u64)? } else { break }
+        if on(mut h.state, move msg, mut q) { changed = true }
     }
-    cmds.queued.clear()
-    h.cmds = move cmds
+    q.clear()
+    h.queued = move q
     changed
 }
 
-/// Emits queued commands, retires `pending_free` slots, and writes the framed `BWOP` batch.
+/// Retires `pending_free` slots and writes the framed `BWOP` v4 batch into `out`.
 /// Returns total bytes needed; if `> out.len()`, call `flush` with a larger buffer.
-pub fn SlotHost.finish<State, Msg>(mut h: SlotHost<State, Msg>, mut out: [u8]) -> u32 {
-    h.cmds.emit_into(mut h.arena.ops)
+pub fn SlotHost.finish<State, Msg>(mut h: SlotHost<State, Msg>, mut out: [u8]) -> u64 {
     h.arena.drain_pending()
     h.arena.ops.write_into(mut out)
 }
 
-/// Copies the last encoded `BWOP` batch into `out` without re-running event handlers.
-pub fn SlotHost.flush<State, Msg>(h: SlotHost<State, Msg>, mut out: [u8]) -> u32 {
+/// Copies the last encoded `BWOP` v4 batch into `out` without re-running event handlers.
+pub fn SlotHost.flush<State, Msg>(h: SlotHost<State, Msg>, mut out: [u8]) -> u64 {
     h.arena.ops.write_into(mut out)
 }

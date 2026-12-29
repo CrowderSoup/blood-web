@@ -143,7 +143,17 @@ pub fn WorkerAction.asset_with(move headers: Vec<Header>, noindex: bool) -> Work
     WorkerAction.Asset { headers: move headers, cache_immutable_if_v: true, noindex: noindex }
 }
 
+priv fn wrk_push_single_line(mut out: std.bytes.Bytes, s: str, allow_space: bool) {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' || b == '\r' || (!allow_space && b == ' ') { continue }
+        out.push_byte(b)
+    }
+}
+
 priv fn wrk_push_hdr(mut out: std.bytes.Bytes, tag: str, h: Header) {
+    if h.name.is_empty() || h.name.contains("\n") || h.name.contains("\r") || h.name.contains(":") { return }
+    if h.value.contains("\n") || h.value.contains("\r") { return }
     out.push_str(tag)
     out.push_str(h.name)
     out.push_byte(':')
@@ -180,15 +190,15 @@ pub fn WorkerAction.encode(a: WorkerAction) -> str {
             out.push_str("REDIRECT ")
             out.push_u64(status.to_u64())
             out.push_byte(' ')
-            out.push_str(location)
+            wrk_push_single_line(mut out, location, true)
             out.push_byte('\n')
             out.push_byte('\n')
         }
         .Proxy { url, method, headers, resp_headers } => {
             out.push_str("PROXY ")
-            out.push_str(method)
+            wrk_push_single_line(mut out, method, false)
             out.push_byte(' ')
-            out.push_str(url)
+            wrk_push_single_line(mut out, url, true)
             out.push_byte('\n')
             wrk_push_hdrs(mut out, "H:", headers)
             wrk_push_hdrs(mut out, "R:", resp_headers)
@@ -209,9 +219,9 @@ pub fn WorkerAction.encode(a: WorkerAction) -> str {
             out.push_byte(' ')
             out.push_u64(cache_ttl_s.to_u64())
             out.push_byte(' ')
-            out.push_str(method)
+            wrk_push_single_line(mut out, method, false)
             out.push_byte(' ')
-            out.push_str(url)
+            wrk_push_single_line(mut out, url, true)
             out.push_byte('\n')
             wrk_push_hdrs(mut out, "H:", headers)
             out.push_byte('\n')
@@ -238,4 +248,32 @@ pub fn WorkerAction.write_into(a: WorkerAction, mut out: [u8]) -> u32 {
     let n = enc.len()
     if out.len() >= n { let _ = std.slice.copy_bytes(mut out, enc) }
     n.to_u32()
+}
+
+/// Encodes raw bytes as standard RFC 4648 base64.
+pub fn base64_encode(data: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b0 = data[i].to_u32()
+        let b1 = if i + 1u64 < n { data[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if i + 2u64 < n { data[i + 2u64].to_u32() } else { 0u32 }
+        let tri = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(alpha.byte(((tri >> 18u32) & 63u32).to_u64()))
+        out.push_byte(alpha.byte(((tri >> 12u32) & 63u32).to_u64()))
+        if i + 1u64 < n {
+            out.push_byte(alpha.byte(((tri >> 6u32) & 63u32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if i + 2u64 < n {
+            out.push_byte(alpha.byte((tri & 63u32).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
