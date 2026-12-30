@@ -604,5 +604,12 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     push_social(mut out, head)
     emit_more_tier(head.more, weights, HEAD_WEIGHT_REST, mut out)
 
-    out.push_str("</head><body>")
+    let body_cls = head.body_class.trim()
+    if body_cls.is_empty() {
+        out.push_str("</head><body>")
+    } else {
+        out.push_str("</head><body class=\"")
+        push_head_escaped(mut out, body_cls)
+        out.push_str("\">")
+    }
 }
