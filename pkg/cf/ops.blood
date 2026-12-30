@@ -47,6 +47,10 @@ pub fn r2_put(req_id: u32, binding: str, key: str, body: [u8], content_type: str
     call(req_id, "r2", "put", [hdr("binding", binding), hdr("key", key), hdr("content-type", content_type)], body.to_vec())
 }
 
+pub fn r2_put_all(req_id: u32, binding: str, items: Vec<R2Item>) -> web.worker.Response {
+    call(req_id, "r2", "put_all", [hdr("binding", binding)], encode_r2_items(items).view_of().to_vec())
+}
+
 pub fn r2_delete(req_id: u32, binding: str, key: str) -> web.worker.Response {
     call(req_id, "r2", "delete", [hdr("binding", binding), hdr("key", key)], [])
 }
@@ -72,6 +76,59 @@ pub fn r2_list(req_id: u32, binding: str, options: R2List) -> web.worker.Respons
 
 pub fn crypto_random(req_id: u32, n: u64) -> web.worker.Response {
     call(req_id, "crypto", "random", [hdr("n", "$n")], [])
+}
+
+pub fn encode_crypto_parts(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(parts.len().to_u32())
+    for p in parts {
+        out.push_u32_le(p.len().to_u32())
+        out.push_bytes(p)
+    }
+    out.view_of().to_vec()
+}
+
+pub fn crypto_sha256(req_id: u32, data: [u8]) -> web.worker.Response {
+    call(req_id, "crypto", "sha256", [], encode_crypto_parts([data.to_vec()]))
+}
+
+pub fn crypto_hmac(req_id: u32, key: [u8], data: [u8]) -> web.worker.Response {
+    call(req_id, "crypto", "hmac", [], encode_crypto_parts([key.to_vec(), data.to_vec()]))
+}
+
+pub fn crypto_hmac_ok(req_id: u32, key: [u8], mac: [u8], data: [u8]) -> web.worker.Response {
+    call(req_id, "crypto", "hmac_ok", [], encode_crypto_parts([key.to_vec(), mac.to_vec(), data.to_vec()]))
+}
+
+pub fn crypto_verify(req_id: u32, alg: str, jwk: str, sig: [u8], data: [u8]) -> web.worker.Response {
+    call(req_id, "crypto", "verify", [], encode_crypto_parts([std.bytes.of_str(alg), std.bytes.of_str(jwk), sig.to_vec(), data.to_vec()]))
+}
+
+pub fn crypto_seal(req_id: u32, key: [u8], about: [u8], data: [u8]) -> web.worker.Response {
+    call(req_id, "crypto", "seal", [], encode_crypto_parts([key.to_vec(), about.to_vec(), data.to_vec()]))
+}
+
+pub fn crypto_open(req_id: u32, key: [u8], about: [u8], sealed: [u8]) -> web.worker.Response {
+    call(req_id, "crypto", "open", [], encode_crypto_parts([key.to_vec(), about.to_vec(), sealed.to_vec()]))
+}
+
+pub fn fetch_send(req_id: u32, req: Request) -> web.worker.Response {
+    call(req_id, "fetch", "send", [], encode_request(req).view_of().to_vec())
+}
+
+pub fn parse_bool(binding: str, status: u32, body: [u8]) -> Result<bool, BindingError> {
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    .Ok(body.len() == 1 && body[0] == 1)
+}
+
+pub fn parse_bytes(binding: str, status: u32, body: [u8]) -> Result<Vec<u8>, BindingError> {
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    .Ok(body.to_vec())
+}
+
+pub fn parse_fetch(status: u32, body: [u8]) -> Result<Response, BindingError> {
+    if status != 200 { return .Err(call_err("fetch", status, body)) }
+    try { .Ok(decode_response(body)?) } catch { std.Malformed { .. } => .Err(BindingError { binding: "fetch", reason: "malformed fetch response" }) }
 }
 
 pub fn var_get(req_id: u32, name: str) -> web.worker.Response {

@@ -85,6 +85,79 @@ function decodeKeys(b) {
   return keys;
 }
 
+function decodeR2Items(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let at = 0;
+  const bytes = () => { const n = v.getUint32(at, true); at += 4; const s = b.slice(at, at + n); at += n; return s; };
+  const str = () => dec.decode(bytes());
+  const n = v.getUint32(at, true); at += 4;
+  return Array.from({ length: n }, () => ({ key: str(), contentType: str(), body: bytes() }));
+}
+
+function decodeParts(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let at = 0;
+  const n = v.getUint32(at, true); at += 4;
+  const parts = [];
+  for (let i = 0; i < n; i++) {
+    const len = v.getUint32(at, true); at += 4;
+    parts.push(b.slice(at, at + len)); at += len;
+  }
+  return parts;
+}
+
+function decodeRequest(b) {
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  let at = 0;
+  const bytes = () => { const n = v.getUint32(at, true); at += 4; const s = b.slice(at, at + n); at += n; return s; };
+  const str = () => dec.decode(bytes());
+  const method = str(), url = str();
+  const n = v.getUint32(at, true); at += 4;
+  const headers = [];
+  for (let i = 0; i < n; i++) headers.push([str(), str()]);
+  return { method, url, headers, body: bytes() };
+}
+
+const SIGN_ALGS = {
+  RS256: { import: { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, verify: { name: "RSASSA-PKCS1-v1_5" }, kty: "RSA" },
+  ES256: { import: { name: "ECDSA", namedCurve: "P-256" }, verify: { name: "ECDSA", hash: "SHA-256" }, kty: "EC" },
+};
+async function aesKey(raw, usage) {
+  if (raw.length !== 32) throw new Error("the key must be 32 bytes");
+  return crypto.subtle.importKey("raw", raw, "AES-GCM", false, [usage]);
+}
+async function hmacKey(raw, usage) {
+  if (raw.length < 32) throw new Error("the key must be 32 bytes or longer");
+  return crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, [usage]);
+}
+const CRYPTO = {
+  async sha256(data) { return new Uint8Array(await crypto.subtle.digest("SHA-256", data)); },
+  async hmac(key, data) { return new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(key, "sign"), data)); },
+  async hmac_ok(key, mac, data) { return new Uint8Array([(await crypto.subtle.verify("HMAC", await hmacKey(key, "verify"), mac, data)) ? 1 : 0]); },
+  async verify(algBytes, jwkBytes, sig, data) {
+    const alg = SIGN_ALGS[dec.decode(algBytes)];
+    if (!alg) throw new Error("unknown signing algorithm");
+    const jwk = JSON.parse(dec.decode(jwkBytes));
+    if (jwk.kty !== alg.kty) throw new Error("the key isn't for this algorithm");
+    const pub = alg.kty === "RSA" ? { kty: "RSA", n: jwk.n, e: jwk.e } : { kty: "EC", crv: jwk.crv, x: jwk.x, y: jwk.y };
+    const key = await crypto.subtle.importKey("jwk", pub, alg.import, false, ["verify"]);
+    return new Uint8Array([(await crypto.subtle.verify(alg.verify, key, sig, data)) ? 1 : 0]);
+  },
+  async seal(key, about, data) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: about }, await aesKey(key, "encrypt"), data));
+    const out = new Uint8Array(12 + ct.length);
+    out.set(iv, 0);
+    out.set(ct, 12);
+    return out;
+  },
+  async open(key, about, sealed) {
+    if (sealed.length < 28) throw new Error("too short");
+    const iv = sealed.subarray(0, 12), ct = sealed.subarray(12);
+    return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: about }, await aesKey(key, "decrypt"), ct));
+  },
+};
+
 function encodeValue(o, x) {
   if (x === null || x === undefined) o.u8(0);
   else if (typeof x === "bigint" || (typeof x === "number" && Number.isInteger(x))) o.u8(1).i64(x);
@@ -179,6 +252,23 @@ async function handleCfCall(action, env, ctx, customOnCall) {
         const o = await bucket.put(hdr(headers, "key"), body.slice(), { httpMetadata: { contentType: hdr(headers, "content-type") || "application/octet-stream" } });
         return { status: 200, body: encodeInfo(new Out(), o).done() };
       }
+      if (op === "put_all") {
+        const items = decodeR2Items(body);
+        let next = 0, stopped = null;
+        const worker = async () => {
+          while (!stopped && next < items.length) {
+            const item = items[next++];
+            try {
+              await bucket.put(item.key, item.body, { httpMetadata: { contentType: item.contentType } });
+            } catch (e) {
+              stopped ??= e;
+            }
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker));
+        if (stopped) throw stopped;
+        return { status: 204, body: new Uint8Array(0) };
+      }
       if (op === "delete") {
         await bucket.delete(hdr(headers, "key"));
         return { status: 204, body: new Uint8Array(0) };
@@ -200,10 +290,23 @@ async function handleCfCall(action, env, ctx, customOnCall) {
       }
       return { status: 400, body: enc.encode(`unknown r2 op: ${op}`) };
     }
-    if (target === "crypto" && op === "random") {
-      const len = Number(hdr(headers, "n") || 0);
-      if (!Number.isInteger(len) || len < 1 || len > 1024) return { status: 400, body: enc.encode("random: 1 to 1024 bytes") };
-      return { status: 200, body: crypto.getRandomValues(new Uint8Array(len)) };
+    if (target === "crypto") {
+      if (op === "random") {
+        const len = Number(hdr(headers, "n") || 0);
+        if (!Number.isInteger(len) || len < 1 || len > 1024) return { status: 400, body: enc.encode("random: 1 to 1024 bytes") };
+        return { status: 200, body: crypto.getRandomValues(new Uint8Array(len)) };
+      }
+      if (Object.hasOwn(CRYPTO, op)) {
+        const out = await CRYPTO[op](...decodeParts(body));
+        return { status: 200, body: out instanceof Uint8Array ? out : new Uint8Array(out) };
+      }
+      return { status: 400, body: enc.encode(`unknown crypto op: ${op}`) };
+    }
+    if (target === "fetch" && op === "send") {
+      const r = decodeRequest(body);
+      const res = await globalThis.fetch(r.url, { method: r.method, headers: r.headers, body: r.body.length ? r.body : undefined });
+      const lines = [...res.headers].map(([k, v]) => `${k}: ${v}\n`).join("");
+      return { status: 200, body: new Out().u32(res.status).str(lines).bytes(new Uint8Array(await res.arrayBuffer())).done() };
     }
     if (target === "var" && op === "get") {
       const v = env?.[hdr(headers, "name")];
