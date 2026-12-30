@@ -246,6 +246,19 @@ export function decodeWorkerAction(bytes) {
       headers,
     };
   }
+  if (kind === "CALL") {
+    const a = tail.indexOf(" ");
+    const b = a === -1 ? -1 : tail.indexOf(" ", a + 1);
+    if (a === -1 || b === -1) throw new Error(`blood-worker: bad CALL head "${head}"`);
+    return {
+      kind,
+      reqId: Number(tail.slice(0, a)) >>> 0,
+      target: tail.slice(a + 1, b),
+      op: tail.slice(b + 1),
+      headers,
+      body: body.length ? Uint8Array.from(atob(body), (c) => c.charCodeAt(0)) : new Uint8Array(0),
+    };
+  }
   throw new Error(`blood-worker: unknown action "${head}"`);
 }
 
@@ -645,13 +658,28 @@ function closeHandle(ex, handle) {
   }
 }
 
-// Runs FETCH steps until the handler returns an action the caller has to act on.
+// Runs FETCH and CALL steps until the handler returns an action the caller has to act on.
 async function settle(ex, handle, bytes, env, ctx, bodyText, runtime) {
-  for (let step = 0; step < MAX_STEPS; step++) {
+  const limit = runtime.maxSteps;
+  for (let step = 0; step < limit; step++) {
     const action = decodeWorkerAction(bytes);
-    if (action.kind !== "FETCH") return action;
-    const res = await runFetchAction(action, env, ctx, bodyText, runtime);
-    bytes = callResume(ex, handle, action.reqId, res.status, te.encode(res.body));
+    if (action.kind === "FETCH") {
+      const res = await runFetchAction(action, env, ctx, bodyText, runtime);
+      bytes = callResume(ex, handle, action.reqId, res.status, te.encode(res.body));
+      continue;
+    }
+    if (action.kind === "CALL") {
+      if (typeof runtime.onCall !== "function") {
+        throw new Error(`blood-worker: unhandled CALL ${action.target}.${action.op}`);
+      }
+      const res = await runtime.onCall(action, env, ctx);
+      const outBytes = res && res.body instanceof Uint8Array
+        ? res.body
+        : (res && typeof res.body === "string" ? te.encode(res.body) : new Uint8Array(0));
+      bytes = callResume(ex, handle, action.reqId, Number(res && res.status) || 0, outBytes);
+      continue;
+    }
+    return action;
   }
   throw new Error("blood-worker: too many fetch steps");
 }
@@ -807,8 +835,10 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
     ? nonNegativeLimit(rawOptMaxReq, DEFAULT_MAX_REQUEST_BYTES)
     : null;
   const maxFetchBytes = positiveLimit(options && options.maxFetchBytes, DEFAULT_MAX_FETCH_BYTES);
+  const maxSteps = positiveLimit(options && options.maxSteps, MAX_STEPS);
+  const onCall = options && typeof options.onCall === "function" ? options.onCall : null;
   const cacheState = { lastGood: new Map(), lastGoodBytes: 0, inflight: new Map(), retryAt: new Map() };
-  const runtime = { cacheState, maxFetchBytes };
+  const runtime = { cacheState, maxFetchBytes, maxSteps, onCall };
   const ready = () => {
     if (ex && !retiredExports.has(ex)) return Promise.resolve(ex);
     if (ex && retiredExports.has(ex)) { ex = null; booting = null; }
