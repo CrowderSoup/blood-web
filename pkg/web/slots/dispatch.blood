@@ -1,40 +1,40 @@
-/// Minimal single-island `bw_call` WASM ABI adapter for VDOM-free `web.slots` islands.
-/// Stores zero `fn` pointers in `std.hot` so `SlotBox<S, M>` stays `std.Storable`.
+/// Minimal single-island `bw_call` Wasm host dispatcher for VDOM-free `web.slots` islands.
+/// Stores zero `fn` pointers in `std.hot` so `HostBox<S, M>` stays `std.Storable`.
 namespace web.slots
 
-/// Persistent `std.hot` container holding an optional `SlotHost<S, M>` (no `fn` pointers).
-pub struct SlotBox<S, M> {
-    pub host: Option<SlotHost<S, M>>
+/// Persistent `std.hot` container holding an optional `Host<S, M>` (no `fn` pointers).
+priv struct HostBox<S, M> {
+    pub host: Option<Host<S, M>>
 }
 
 /// Single entry point called by an `@export("bw_call")` WASM function for a `web.slots` island.
-pub fn serve<S: std.Storable, M: std.Storable + std.Clone>(
+pub fn dispatch<S: std.Storable, M: std.Storable + std.Clone>(
     init: fn([u8]) -> S,
-    mount: fn(mut S, mut SlotArena<M>) -> (),
-    on_event: fn(mut S, move M, u8, [u8], mut SlotArena<M>) -> (),
+    mount: fn(mut S, mut Arena<M>) -> (),
+    on_event: fn(mut S, move M, u8, [u8], mut Arena<M>) -> (),
     op: u32,
     h: u64,
     _arg: u32,
     input: [u8],
     mut out: [u8],
 ) -> u64 {
-    if op == web.ABI_INIT {
-        let empty: SlotBox<S, M> = SlotBox { host: .None }
+    if op == web.internal.HOST_INIT {
+        let empty: HostBox<S, M> = HostBox { host: .None }
         return std.hot.box_new(move empty)
     }
-    let .Some(sbox) = std.hot.try_box_take<SlotBox<S, M>>(h) else { return 0u64 }
+    let .Some(sbox) = std.hot.try_box_take<HostBox<S, M>>(h) else { return 0u64 }
 
     let written: u64 = 0u64
-    if op == web.ABI_OPEN {
+    if op == web.internal.HOST_OPEN {
         let r = web.WireIn.new(input)
         let _name = r.bytes() ?? []
         let _reduced = r.u8() ?? 0u8
         let props = r.bytes() ?? []
         let state = init(props.view_of())
-        sbox.host = .Some(SlotHost.new<S, M>(move state))
+        sbox.host = .Some(Host.new<S, M>(move state))
         if !out.is_empty() { out[0u64] = 1u8 }
         written = 1u64
-    } else if op == web.ABI_READ {
+    } else if op == web.internal.HOST_READ {
         let opt = std.mem.replace(mut sbox.host, .None)
         match move opt {
             .Some(host) => {
@@ -43,30 +43,30 @@ pub fn serve<S: std.Storable, M: std.Storable + std.Clone>(
             }
             .None => (),
         }
-    } else if op == web.ABI_CLOSE {
+    } else if op == web.internal.HOST_CLOSE {
         sbox.host = .None
-    } else if op == web.ABI_COMMIT || op == web.ABI_ADOPT {
+    } else if op == web.internal.HOST_COMMIT || op == web.internal.HOST_ADOPT {
         let opt = std.mem.replace(mut sbox.host, .None)
         match move opt {
             .Some(host) => {
-                let clear = op == web.ABI_ADOPT || (!input.is_empty() && input[0u64] == 1u8)
+                let clear = op == web.internal.HOST_ADOPT || (!input.is_empty() && input[0u64] == 1u8)
                 host.arena.reset()
                 host.queued.clear()
                 if clear {
                     host.arena.ops.clear_root()
                 }
-                let SlotHost { state, arena, queued } = host
+                let Host { state, arena, queued } = host
                 mount(mut state, mut arena)
-                let next = SlotHost { state: move state, arena: move arena, queued: move queued }
+                let next = Host { state: move state, arena: move arena, queued: move queued }
                 written = next.finish(mut out)
                 sbox.host = .Some(move next)
             }
             .None => (),
         }
-    } else if op == web.ABI_EVENT {
+    } else if op == web.internal.HOST_EVENT {
         let r = web.WireIn.new(input)
         let kind = r.u8() ?? 0u8
-        if kind == web.IN_DOM {
+        if kind == web.internal.IN_DOM {
             let _epoch = r.u32() ?? 0u32
             let ev_code = r.u8() ?? 0u8
             let handler_id = r.u64() ?? 0u64
@@ -79,9 +79,9 @@ pub fn serve<S: std.Storable, M: std.Storable + std.Clone>(
                         match move bound {
                             .Some((msg, _kind)) => {
                                 host.begin()
-                                let SlotHost { state, arena, queued } = host
+                                let Host { state, arena, queued } = host
                                 on_event(mut state, move msg, ev_code, payload.view_of(), mut arena)
-                                let next = SlotHost { state: move state, arena: move arena, queued: move queued }
+                                let next = Host { state: move state, arena: move arena, queued: move queued }
                                 written = next.finish(mut out)
                                 sbox.host = .Some(move next)
                             }
@@ -96,6 +96,6 @@ pub fn serve<S: std.Storable, M: std.Storable + std.Clone>(
         }
     }
 
-    let _ = std.hot.try_box_put<SlotBox<S, M>>(h, move sbox)
+    let _ = std.hot.try_box_put<HostBox<S, M>>(h, move sbox)
     written
 }

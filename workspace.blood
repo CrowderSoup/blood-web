@@ -9,7 +9,7 @@ Workspace {
         "pkg/web/slots",
         "pkg/web/http",
         "pkg/web/dev",
-        "pkg/web_build",
+        "pkg/web/build",
         "examples/counter",
         "examples/todo",
         "examples/crud",

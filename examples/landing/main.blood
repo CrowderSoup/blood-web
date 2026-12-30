@@ -6,7 +6,7 @@
 ///   /404.html -> Tier 0 (0 KB JS, 0 KB WASM, excluded from sitemap.xml)
 namespace landing
 
-priv fn brand_mark(mut v: web.View<web.Empty>) {
+priv fn brand_mark(mut v: web.View<()>) {
     v.el("svg", class: "wordmark__icon", decorative: true) { v =>
         v.attr("viewBox", "0 0 32 32")
         v.el("rect") { v =>
@@ -20,7 +20,7 @@ priv fn brand_mark(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn github_mark(mut v: web.View<web.Empty>) {
+priv fn github_mark(mut v: web.View<()>) {
     v.el("svg", decorative: true) { v =>
         v.attr("viewBox", "0 0 16 16")
         v.el("path") { v =>
@@ -29,7 +29,7 @@ priv fn github_mark(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn draw_header(with_theme_btn: bool, mut v: web.View<web.Empty>) {
+priv fn draw_header(with_theme_btn: bool, mut v: web.View<()>) {
     v.header(class: "header") { v =>
         v.link("/", class: "wordmark", label: "blood-web home") { v =>
             brand_mark(mut v)
@@ -57,7 +57,7 @@ priv fn draw_header(with_theme_btn: bool, mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn draw_footer(mut v: web.View<web.Empty>) {
+priv fn draw_footer(mut v: web.View<()>) {
     v.footer(class: "footer") { v =>
         v.span { v => v.text("Anomaly · MIT licensed.") }
         v.div(class: "footer__links") { v =>
@@ -68,7 +68,7 @@ priv fn draw_footer(mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn install_panel(id: str, selected: bool, cmd: str, note: str, mut v: web.View<web.Empty>) {
+priv fn install_panel(id: str, selected: bool, cmd: str, note: str, mut v: web.View<()>) {
     v.div(class: "panel", role: "tabpanel", hidden: !selected) { v =>
         v.attr("data-bw-panel-group", "os")
         v.attr("data-bw-panel-id", id)
@@ -84,7 +84,7 @@ priv fn install_panel(id: str, selected: bool, cmd: str, note: str, mut v: web.V
     }
 }
 
-priv fn tier_tile(size: str, accent: bool, title: str, body: str, mut v: web.View<web.Empty>) {
+priv fn tier_tile(size: str, accent: bool, title: str, body: str, mut v: web.View<()>) {
     let size_cls = if accent { "tile__size tile__size--accent" } else { "tile__size" }
     v.div(class: "tile") { v =>
         v.span(class: size_cls) { v => v.text(size) }
@@ -93,7 +93,7 @@ priv fn tier_tile(size: str, accent: bool, title: str, body: str, mut v: web.Vie
     }
 }
 
-priv fn faq_item(q: str, a: str, mut v: web.View<web.Empty>) {
+priv fn faq_item(q: str, a: str, mut v: web.View<()>) {
     v.el("details") { v =>
         v.attr("name", "faq")
         v.el("summary") { v => v.text(q) }
@@ -101,25 +101,22 @@ priv fn faq_item(q: str, a: str, mut v: web.View<web.Empty>) {
     }
 }
 
-priv fn base_head_tags(title: str, desc: str, canonical: str) -> Vec<web.Tag> {
-    let more: Vec<web.Tag> = []
-    more.push(web.Tag.meta("color-scheme", "dark light"))
+priv fn base_head_tags(title: str, desc: str, canonical: str) -> Vec<web.Head.Tag> {
+    let more: Vec<web.Head.Tag> = []
+    more.push(web.Head.Tag.meta("color-scheme", "dark light"))
+    more.push(web.Head.Tag.link("manifest", "/site.webmanifest"))
+    let llms = web.Head.Tag.link("alternate", "/llms.txt")
+    let llms_typed = web.Head.Tag.attr(move llms, "type", "text/plain")
+    more.push(web.Head.Tag.attr(move llms_typed, "title", "llms.txt"))
+    more.push(web.Head.Tag.meta("og:site_name", "blood-web"))
+    more.push(web.Head.Tag.meta("og:title", title))
+    more.push(web.Head.Tag.meta("og:description", desc))
     if !canonical.is_empty() {
-        more.push(web.Tag.link("canonical", canonical))
+        more.push(web.Head.Tag.meta("og:url", canonical))
     }
-    more.push(web.Tag.link("manifest", "/site.webmanifest"))
-    let llms = web.Tag.link("alternate", "/llms.txt")
-    let llms_typed = web.Tag.attr(move llms, "type", "text/plain")
-    more.push(web.Tag.attr(move llms_typed, "title", "llms.txt"))
-    more.push(web.Tag.meta("og:site_name", "blood-web"))
-    more.push(web.Tag.meta("og:title", title))
-    more.push(web.Tag.meta("og:description", desc))
-    if !canonical.is_empty() {
-        more.push(web.Tag.meta("og:url", canonical))
-    }
-    more.push(web.Tag.meta("twitter:site", "@anomalyco"))
-    more.push(web.Tag.meta("twitter:title", title))
-    more.push(web.Tag.meta("twitter:description", desc))
+    more.push(web.Head.Tag.meta("twitter:site", "@anomalyco"))
+    more.push(web.Head.Tag.meta("twitter:title", title))
+    more.push(web.Head.Tag.meta("twitter:description", desc))
     more
 }
 
@@ -127,7 +124,7 @@ priv fn home_page(css_url: str, canonical: str) -> str {
     let title = "blood-web — web pages and apps in Blood"
     let desc = "Static sites, server-rendered HTML, live updates, and WebAssembly islands from one Blood library."
     let more = base_head_tags(title, desc, canonical)
-    more.push(web.Tag {
+    more.push(web.Head.Tag {
         kind: "script",
         attrs: [("type", "application/ld+json")],
         body: "{\"@context\":\"https://schema.org\",\"@type\":\"SoftwareSourceCode\",\"name\":\"blood-web\",\"codeRepository\":\"https://github.com/anomalyco/blood-web\",\"programmingLanguage\":\"Blood\",\"license\":\"https://opensource.org/licenses/MIT\"}",
@@ -142,7 +139,7 @@ priv fn home_page(css_url: str, canonical: str) -> str {
         more: move more,
     }
     web.page(head) { v =>
-        v.main_el(class: "page") { v =>
+        v.main(class: "page") { v =>
             draw_header(true, mut v)
 
             v.section(class: "hero") { v =>
@@ -206,7 +203,7 @@ priv fn demo_page(css_url: str, counter_wasm: str, todo_wasm: str, canonical: st
         more: move more,
     }
     web.page(head) { v =>
-        v.main_el(class: "page") { v =>
+        v.main(class: "page") { v =>
             draw_header(true, mut v)
 
             v.section(class: "prose") { v =>
@@ -218,8 +215,8 @@ priv fn demo_page(css_url: str, counter_wasm: str, todo_wasm: str, canonical: st
                 v.div(class: "demo-card") { v =>
                     v.h2 { v => v.text("Counter (SSR-hydrated island)") }
                     v.p(class: "demo-card__meta") { v => v.text("boot: interact · preloaded wasm32 · adopts server DOM in place") }
-                    v.island(
-                        counter.part(),
+                    v.mount(
+                        counter.app(),
                         src: counter_wasm,
                         build_id: "1",
                         boot: .Interact,
@@ -258,12 +255,12 @@ priv fn privacy_page(css_url: str, canonical: str) -> str {
         more: move more,
     }
     web.page(head) { v =>
-        v.main_el(class: "page") { v =>
+        v.main(class: "page") { v =>
             draw_header(false, mut v)
             v.el("article", class: "prose") { v =>
                 v.h1 { v => v.text("Privacy") }
                 v.p { v => v.text("This page collects no data, sets no cookies, and ships zero bytes of JavaScript or WebAssembly.") }
-                v.p { v => v.text("It is built as a Tier 0 static HTML document by pkg/web_build.") }
+                v.p { v => v.text("It is built as a Tier 0 static HTML document by pkg/web/build.") }
             }
             draw_footer(mut v)
         }
@@ -284,7 +281,7 @@ priv fn not_found_page(css_url: str) -> str {
         more: move more,
     }
     web.page(head) { v =>
-        v.main_el(class: "page") { v =>
+        v.main(class: "page") { v =>
             draw_header(false, mut v)
             v.section(class: "prose") { v =>
                 v.h1 { v => v.text("404") }
@@ -322,7 +319,7 @@ priv fn run_build() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fai
         return false
     }
 
-    let site = web_build.Site.new(out_dir)
+    let site = web.build.Site.new(out_dir)
     site.origin = "https://anoma.ly"
     site.public_dir = "examples/landing/public"
     site.tap_file = "js/blood-tap.min.js"

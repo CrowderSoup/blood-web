@@ -32,7 +32,7 @@ pub fn req_clear_done() -> web.FetchOptions {
     .{ method: .Post, body: .None }
 }
 
-pub fn decode_json<T: std.Json>(res: Result<web.Reply, web.FetchErr>) -> Result<T, str> {
+pub fn decode_json<T: std.Json>(res: Result<web.Response, web.NetError>) -> Result<T, str> {
     match res {
         .Ok(r) => match try { std.json.decode<T>(r.text())? } {
             .Ok(v) => .Ok(move v),

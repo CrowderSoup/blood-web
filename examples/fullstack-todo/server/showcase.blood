@@ -196,7 +196,7 @@ pub fn render_source_panels_html(tabs: [SourceTab], active_id: str) -> str {
     web.render_html { v => draw_source_panels(mut v, tabs, active_id) }
 }
 
-priv fn draw_source_panels(mut v: web.View<web.Empty>, tabs: [SourceTab], active_id: str) {
+priv fn draw_source_panels(mut v: web.View<()>, tabs: [SourceTab], active_id: str) {
     for i in 0..tabs.len() {
         let t = tabs[i]
         let is_sel = t.id == active_id
@@ -259,8 +259,8 @@ pub fn render_showcase(
 
     // Also capture the exact SSR island HTML snippet for the "SSR HTML" inspector tab.
     let ssr_snippet = web.render_html { v =>
-        v.island(
-            todo.ui.part().with(props.clone()),
+        v.mount(
+            todo.ui.app().with(props.clone()),
             src: "/assets/todo.wasm",
             build_id: contract_hash,
             class: "island-host",
@@ -268,13 +268,13 @@ pub fn render_showcase(
     }
     let ssr_bytes = ssr_snippet.len()
 
-    let more: Vec<web.Tag> = []
+    let more: Vec<web.Head.Tag> = []
     if !nojs {
-        more.push(web.Tag.script(if dev_mode { "/assets/blood-tap.js" } else { "/assets/blood-tap.min.js" }, true))
-        more.push(web.Tag.script("/assets/inspector.js", true))
-        more.push(web.Tag.script(if dev_mode { "/assets/blood-boot.js" } else { "/assets/blood-boot.min.js" }, true))
+        more.push(web.Head.Tag.script(if dev_mode { "/assets/blood-tap.js" } else { "/assets/blood-tap.min.js" }, true))
+        more.push(web.Head.Tag.script("/assets/inspector.js", true))
+        more.push(web.Head.Tag.script(if dev_mode { "/assets/blood-boot.js" } else { "/assets/blood-boot.min.js" }, true))
         if dev_mode {
-            more.push(web.Tag.script("/__bw_dev/blood-dev.js", true))
+            more.push(web.Head.Tag.script("/__bw_dev/blood-dev.js", true))
         }
     }
 
@@ -293,7 +293,7 @@ pub fn render_showcase(
     let toggle_href = if nojs { base_href.clone() } else { "${base_href}?nojs=1" }
     let chosen_src = if active_src.is_empty() { "ui" } else { active_src.clone() }
 
-    let resp = web.http.page_encoded(head, tier, gzip) { v =>
+    let resp = web.http.page(head, tier, gzip) { v =>
         v.div(class: "shell") { v =>
             // Top bar
             v.header(class: "topbar") { v =>
@@ -325,11 +325,11 @@ pub fn render_showcase(
             }
 
             // Main side-by-side layout
-            v.main_el(class: "split") { v =>
+            v.main(class: "split") { v =>
                 // Left pane: live To-Do app + optional --demo-edits bar
                 v.section(class: "pane pane-app", label: "Live application") { v =>
-                    v.island(
-                        todo.ui.part().with(props.clone()),
+                    v.mount(
+                        todo.ui.app().with(props.clone()),
                         src: "/assets/todo.wasm",
                         build_id: contract_hash,
                         class: "island-host",

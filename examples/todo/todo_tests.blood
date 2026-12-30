@@ -11,7 +11,7 @@ priv fn skip_sref(mut r: web.WireIn) {
 }
 
 priv fn count_op(patch: [u8], want: u8) -> u32 {
-    if patch.len() < web.BWOP_HEADER_LEN { return 0u32 }
+    if patch.len() < web.internal.BWOP_HEADER_LEN { return 0u32 }
     let r = web.WireIn.new(patch)
     let _magic = r.u32() ?? 0u32
     let _ver = r.u16() ?? 0u16
@@ -24,44 +24,37 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
     for _i in 0..total.to_u64() {
         let op = r.u8() ?? 255u8
         if op == want { hits += 1u32 }
-        if op == web.OP_CREATE_EL {
+        if op == web.internal.OP_CREATE_EL {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64
-        } else if op == web.OP_CREATE_TEXT || op == web.OP_CREATE_HTML || op == web.OP_SET_TEXT || op == web.OP_DEL_ATTR || op == web.OP_DEF_TEMPLATE {
+        } else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_CREATE_HTML || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR || op == web.internal.OP_DEF_TEMPLATE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r)
-        } else if op == web.OP_CLONE_SEQ {
+        } else if op == web.internal.OP_CLONE_SEQ {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64
-        } else if op == web.OP_APPEND {
+        } else if op == web.internal.OP_APPEND {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
-        } else if op == web.OP_INSERT_BEFORE {
+        } else if op == web.internal.OP_INSERT_BEFORE {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
-        } else if op == web.OP_REMOVE || op == web.OP_CLEAR_CHILDREN {
+        } else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN {
             let _ = r.u32() ?? 0u32
-        } else if op == web.OP_SET_ATTR || op == web.OP_SET_PROP_STR || op == web.OP_SET_STYLE {
+        } else if op == web.internal.OP_SET_ATTR || op == web.internal.OP_SET_PROP_STR || op == web.internal.OP_SET_STYLE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
-        } else if op == web.OP_SET_PROP_BOOL {
+        } else if op == web.internal.OP_SET_PROP_BOOL {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u8() ?? 0u8
-        } else if op == web.OP_SET_HANDLERS {
+        } else if op == web.internal.OP_SET_HANDLERS {
             let _ = r.u32() ?? 0u32
             let n = (r.u16() ?? 0u16).to_u64()
             for _j in 0..n { let _ = r.u8() ?? 0u8; let _ = r.u8() ?? 0u8; let _ = r.u64() ?? 0u64 }
-        } else if op == web.OP_ADOPT_EL {
+        } else if op == web.internal.OP_ADOPT_EL {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
             skip_sref(mut r); let _ = r.u64() ?? 0u64
-        } else if op == web.OP_ADOPT_TEXT {
+        } else if op == web.internal.OP_ADOPT_TEXT {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
-        } else if op == web.OP_CLEAR_ROOT || op == web.OP_NEED_COMMIT {
+        } else if op == web.internal.OP_CLEAR_ROOT || op == web.internal.OP_NEED_COMMIT {
         } else {
             break
         }
     }
     hits
-}
-
-priv fn render_tree(s: State) -> web.Tree {
-    let v = web.View.from_core<Msg>(web.ViewCore.new_render(web.Store.new(), false))
-    draw(s, mut v)
-    let web.View { core, routed: _ } = v
-    core.tree
 }
 
 test "service load, SSR page, and no-JS form POST" {
@@ -70,7 +63,7 @@ test "service load, SSR page, and no-JS form POST" {
     assert state.next_id == 4u64
 
     let doc_html = web.page(web.Head { title: "Todos" }) { v =>
-        v.island(part(), src: "/assets/todo_mini.wasm")
+        v.mount(app(), src: "/assets/todo_mini.wasm")
     }
     assert doc_html.contains("data-bw-island=\"todo-mini\"")
     assert doc_html.contains("Port a landing page")
@@ -85,7 +78,7 @@ test "service load, SSR page, and no-JS form POST" {
 }
 
 test "reducer handles draft, toggle, filter, clear done, and wire round-trip" {
-    let s = init(web.Empty {})
+    let s = init(())
     let c = web.Cmds.new<Msg>()
 
     on(mut s, .Draft("  Ship v4  "), mut c)
@@ -113,38 +106,35 @@ test "reducer handles draft, toggle, filter, clear done, and wire round-trip" {
 
 test "keyed diff removes middle item with 1 OP_REMOVE and 0 OP_CREATE_EL" {
     let s = State.seeded()
-    let rec = web.Reconciler.new()
-    let o0 = web.OpBuf.new()
-    rec.commit(render_tree(s), mut o0)
+    let rec = web.internal.DiffHarness.new()
+    let _ = rec.commit<Msg> { v => draw(s, mut v) }
 
     let c = web.Cmds.new<Msg>()
     on(mut s, .Remove(2u64), mut c)
-    let o1 = web.OpBuf.new()
-    rec.commit(render_tree(s), mut o1)
-    let patch = o1.encode()
-    assert count_op(patch, web.OP_REMOVE) == 1u32
-    assert count_op(patch, web.OP_CREATE_EL) == 0u32
-    assert count_op(patch, web.OP_CLONE_SEQ) == 0u32
+    let patch = rec.commit<Msg> { v => draw(s, mut v) }
+    assert count_op(patch, web.internal.OP_REMOVE) == 1u32
+    assert count_op(patch, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(patch, web.internal.OP_CLONE_SEQ) == 0u32
 }
 
-test "bw_call serve_lite adopts SSR DOM without creating elements" {
+test "bw_call dispatch_bare adopts SSR DOM without creating elements" {
     let empty: [u8; 0] = []
     let scratch: [u8; 8192] = [0u8; 8192]
-    let h = bw_call(web.ABI_INIT, 0u64, 0u32, empty, mut scratch)
+    let h = bw_call(web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
 
     let ow = web.WireOut.new()
     ow.str("todo-mini")
     ow.u8(0u8)
     ow.bytes(empty)
-    let _ = bw_call(web.ABI_OPEN, h, 1u32, ow.into_vec(), mut scratch)
+    let _ = bw_call(web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut scratch)
 
-    let n = bw_call(web.ABI_ADOPT, h, 1u32, empty, mut scratch)
+    let n = bw_call(web.internal.HOST_ADOPT, h, 1u32, empty, mut scratch)
     assert n <= scratch.len()
     let adopt = Vec.with_capacity<u8>(n)
     for i in 0..n { adopt.push(scratch[i]) }
-    assert count_op(adopt, web.OP_CREATE_EL) == 0u32
-    assert count_op(adopt, web.OP_CREATE_TEXT) == 0u32
-    assert count_op(adopt, web.OP_ADOPT_EL) > 0u32
+    assert count_op(adopt, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(adopt, web.internal.OP_CREATE_TEXT) == 0u32
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) > 0u32
 
-    let _ = bw_call(web.ABI_CLOSE, h, 1u32, empty, mut scratch)
+    let _ = bw_call(web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
 }

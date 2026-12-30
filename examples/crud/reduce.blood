@@ -20,7 +20,7 @@ pub enum Msg {
     SetStatus(u64, Status)
     Delete(u64)
     Retry
-    Loaded(u32, Result<web.Reply, web.FetchErr>)
+    Loaded(u32, Result<web.Response, web.NetError>)
 }
 
 pub fn init(move p: Props) -> State {
@@ -42,7 +42,7 @@ priv fn start_load(mut s: State, mut c: web.Cmds<Msg>) {
     c.fetch(load_key(s.load_req), "/api/items")
 }
 
-priv fn finish_load(mut s: State, move res: Result<web.Reply, web.FetchErr>) {
+priv fn finish_load(mut s: State, move res: Result<web.Response, web.NetError>) {
     match move res {
         .Ok(reply) => {
             if reply.status != 200u16 {
@@ -134,7 +134,7 @@ priv fn commit_edit(mut s: State) -> bool {
 }
 
 priv fn edit_target_id(c: web.Cmds<Msg>, route: Route, id: u64, leaf: str) -> web.Id {
-    let root = c.child_id(route_path(route))
+    let root = web.Id.root().child(route_path(route))
     if route == Route.List {
         root.child("i-${id}").child(leaf)
     } else {

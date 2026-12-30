@@ -58,7 +58,7 @@ pub fn main() -> u8 {
         let demo = has_flag(args, "--demo-edits")
         let x64 = has_flag(args, "--x64")
 
-        let config = web.dev.DevConfig {
+        let config = web.dev.Config {
             port,
             root_dir: root.clone(),
             blood_bin,

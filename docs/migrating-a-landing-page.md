@@ -1,6 +1,6 @@
 # Migrating a Landing Page to `blood-web`
 
-This guide covers moving an existing Anomaly static site (`hex/site`, `darkline/site`, `deadbolt/site`, `baku/site`) onto `pkg/web` + `pkg/web_build` with zero Node/npm/Vite in the build.
+This guide covers moving an existing Anomaly static site (`hex/site`, `darkline/site`, `deadbolt/site`, `baku/site`) onto `pkg/web` + `pkg/web/build` with zero Node/npm/Vite in the build.
 
 ## 1. Which tier does each page need?
 
@@ -10,9 +10,9 @@ This guide covers moving an existing Anomaly static site (`hex/site`, `darkline/
 | --- | --- | --- | --- |
 | **0 (static)** | Plain HTML/SVG, `<details>`, `<dialog>`, `popover`, `command`/`commandfor`, View Transitions | **0 B JS, 0 B WASM** (no `<script>` tag) | `/privacy`, `/404.html`, docs, changelogs |
 | **1 (ops)** | `client_tab`, `client_platform_tabs`, `client_copy`, `client_theme_toggle`, `client_toggle_class`, `client_toggle_hidden`, `client_dialog_open`/`close`, `client_share`, `client_scroll_to` | `blood-dom.<hash>.js` (**12.8 KiB brotli**), **0 B WASM** | Product landing pages with OS download tabs, copy buttons, theme toggle |
-| **2 (wasm)** | `v.island(IslandSpec { ... })` | `blood-dom.<hash>.js` + lazy `.wasm` (`load`, `idle`, `visible`, or `interact`) | Interactive demos, calculators, playgrounds, full SPAs |
+| **2 (wasm)** | `v.mount(app, MountOptions { ... })` | `blood-dom.<hash>.js` + lazy `.wasm` (`load`, `idle`, `visible`, or `interact`) | Interactive demos, calculators, playgrounds, full SPAs |
 
-If every page in a `Site` is Tier 0, `web_build` does not even copy `blood-dom.js` into `dist/`.
+If every page in a `Site` is Tier 0, `web.build` does not even copy `blood-dom.js` into `dist/`.
 
 ## 2. Minimal site setup (including `anoma.ly/<name>/` slash paths)
 
@@ -20,7 +20,7 @@ If every page in a `Site` is Tier 0, `web_build` does not even copy `blood-dom.j
 namespace my_site
 
 priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let site = web_build.Site.new("dist")
+    let site = web.build.Site.new("dist")
     site.origin = "https://anoma.ly"
     site.base_path = "/hex"               // omit or "" for a root domain like deadbolt.pw
     site.public_dir = "public"            // copied recursively (fonts, icons, og.png, images)
@@ -39,7 +39,7 @@ priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErro
     h.twitter = web.TwitterMeta { site: "@anomalyco" }
 
     let v = web.View.new<web.NoMsg>()
-    // ... build page with v.main_el, v.header, v.svg, v.client_platform_tabs, v.client_copy ...
+    // ... build page with v.main, v.header, v.svg, v.client_platform_tabs, v.client_copy ...
     site.add_page("/", web.Document.from_view(move h, v))
     site.add_raw("llms.txt", "# Hex\n...")
 
@@ -58,10 +58,10 @@ priv fn build() -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoErro
 
 ### Building into a subfolder of an existing site
 
-Use `Site.new` + `site.base_path` only when `out_dir` **is** the Worker/site root (otherwise `BuildReport` prints a warning about root-only files). When outputting into a subfolder of an existing site (for example `../site/dist/hex` served at `/hex`), use `Site.for_subpath(out_dir, base_path)` instead — it disables `emit_robots`, `emit_cf_headers`, and `emit_manifest` so you do not emit root-only files or expose a manifest inside the subfolder:
+Use `Site.new` + `site.base_path` only when `out_dir` **is** the Worker/site root (otherwise `Report` prints a warning about root-only files). When outputting into a subfolder of an existing site (for example `../site/dist/hex` served at `/hex`), use `Site.for_subpath(out_dir, base_path)` instead — it disables `emit_robots`, `emit_cf_headers`, and `emit_manifest` so you do not emit root-only files or expose a manifest inside the subfolder:
 
 ```blood
-let site = web_build.Site.for_subpath("../site/dist/hex", "/hex")
+let site = web.build.Site.for_subpath("../site/dist/hex", "/hex")
 site.origin = "https://anoma.ly"
 // Optional: write build-manifest.json outside out_dir so it isn't served publicly.
 site.emit_manifest = true

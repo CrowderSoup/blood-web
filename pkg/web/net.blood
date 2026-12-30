@@ -1,5 +1,5 @@
-/// `web.net`: declarative streaming subscriptions (SSE).
-namespace web.net
+/// Declarative streaming subscriptions (SSE).
+namespace web
 
 pub struct StreamOptions {
     /// Named SSE `event:` frames to subscribe to. Defaults to `["message"]` when empty.
@@ -10,7 +10,7 @@ pub struct StreamOptions {
 }
 
 @derive(Eq, Show)
-pub enum EventEv {
+pub enum StreamEvent {
     Open
     Event { id: str, name: str, data: str }
     Retrying(u32)
@@ -19,18 +19,28 @@ pub enum EventEv {
 
 /// Subscribes to a Server-Sent Events stream while `draw` mentions `key`.
 /// Pass `events: ["delta", "done"]` for custom `event:` names; defaults to `["message"]`.
-pub fn events<M>(
-    mut v: web.View<M>,
+pub fn web.net.events<M>(
+    mut v: View<M>,
     key: str,
     url: str,
     o: StreamOptions = StreamOptions {},
-    f: (move EventEv) -> M,
+    f: (move StreamEvent) -> M,
 ) {
-    if v.core.is_route() {
-        if v.core.matches_sse(key) {
-            let r = web.WireIn.new(v.core.payload)
+    net_events_impl(mut v, key, url, o, f)
+}
+
+priv fn net_events_impl<M>(
+    mut v: View<M>,
+    key: str,
+    url: str,
+    o: StreamOptions = StreamOptions {},
+    f: (move StreamEvent) -> M,
+) {
+    if ViewCore.is_route(v.core) {
+        if ViewCore.matches_sse(v.core, key) {
+            let r = WireIn.new(v.core.payload)
             let tag = r.u8() ?? 0u8
-            let ev: EventEv = if tag == 0u8 {
+            let ev: StreamEvent = if tag == 0u8 {
                 .Open
             } else if tag == 1u8 {
                 let id = r.str() ?? ""
@@ -46,9 +56,9 @@ pub fn events<M>(
         }
         return
     }
-    v.core.feat_mask = v.core.feat_mask | web.FEAT_NET
-    if !v.core.is_ssr() {
+    v.core.feat_mask = v.core.feat_mask | FEAT_NET
+    if !ViewCore.is_ssr(v.core) {
         let names: Vec<str> = if o.events.is_empty() { ["message"] } else { o.events.clone() }
-        v.core.sse_decls.push(web.SseDecl { key: key.clone(), url: url.clone(), events: move names })
+        v.core.sse_decls.push(SseDecl { key: key.clone(), url: url.clone(), events: move names })
     }
 }

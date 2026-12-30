@@ -1,5 +1,5 @@
 /// CSS `url(...)` rebasing for stylesheets that are bundled into a different directory.
-namespace web_build
+namespace web.build
 
 /// Rewrites the leading `from_prefix` of every CSS `url(...)` target to `to_prefix`.
 ///

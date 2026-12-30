@@ -14,7 +14,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
         v.text(s.notice)
     }
     let main_key = route_path(s.route)
-    v.main_el(key: main_key) { v =>
+    v.main(key: main_key) { v =>
         v.h1 { v => v.text(route_title(s.route)) }
         match s.route {
             .List => draw_list(s, mut v),

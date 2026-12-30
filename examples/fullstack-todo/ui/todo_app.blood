@@ -95,7 +95,7 @@ pub enum Msg {
     Updated(u64, Result<todo.Todo, str>)
     Deleted(u64, Result<todo.DeleteResult, str>)
     Cleared(u64, Result<todo.ClearResult, str>)
-    Sse(web.net.EventEv)
+    Sse(web.StreamEvent)
     FocusNew
     DismissErr
 }
@@ -254,7 +254,7 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
             s.error = ""
             let key = begin_op(mut s, .RemoveCreated { temp_id, title: title.clone() })
             c.fetch(key, todo.url_list(), todo.req_create(.{ title }))
-            c.focus(c.child_id("add-form").child("new-title"))
+            c.focus(web.Id.root().child("add-form").child("new-title"))
         },
         .Toggle(id) if !id.is_pending() => {
             let prev_opt: Option<todo.Todo> = for i in 0..s.rows.len() {
@@ -289,7 +289,7 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
         .StartEdit(id) if !id.is_pending() => {
             s.editing = .Some(id)
             if row_key_for(s.rows, id) is .Some(rk) {
-                c.focus(c.child_id(rk).child("edit-input"))
+                c.focus(web.Id.root().child(rk).child("edit-input"))
             }
         },
         .StartEdit(_) => (),
@@ -351,7 +351,7 @@ pub fn on(mut s: State, move m: Msg, mut c: web.Cmds<Msg>) {
                 c.refresh("meta")
             }
         },
-        .FocusNew => { c.focus(c.child_id("add-form").child("new-title")) },
+        .FocusNew => { c.focus(web.Id.root().child("add-form").child("new-title")) },
         .DismissErr => { s.error = "" },
     }
 }
@@ -429,7 +429,7 @@ priv fn draw_row(t: todo.Todo, p: web.Presence, editing: bool, suffix: str, mut 
             v.button("cancel", "Esc", .CancelEdit, class: "btn-ghost")
         } else {
             v.span(class: "todo-label", title: "Double-click or press Enter to edit", tab: .Yes) { v =>
-                v.on_double_tap(.StartEdit(id))
+                v.on_double_click(.StartEdit(id))
                 v.on(web.KEY_DOWN) { ev =>
                     if ev.key == "Enter" { .Some(.StartEdit(id)) } else { .None }
                 }
@@ -605,10 +605,6 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
     }
 }
 
-pub fn part() -> web.Part<State, Msg, todo.InitialProps> {
-    web.Part.from("todo-app", init, draw, on)
-}
-
-pub fn islands(mut b: web.Bundle) {
-    b.add(part())
+pub fn app() -> web.App<State, Msg, todo.InitialProps> {
+    web.App.from("todo-app", init, draw, on)
 }

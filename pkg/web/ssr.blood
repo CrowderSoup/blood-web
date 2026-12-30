@@ -12,7 +12,7 @@ priv const SSR_OPTION: u8 = 5u8
 priv const SSR_NO_SEL: u32 = 0xffff_ffffu32
 
 @derive(Copy)
-pub struct SsrFrame {
+priv struct SsrFrame {
     pub tag_off: u32
     pub tag_len: u16
     pub kind: u8
@@ -24,7 +24,7 @@ pub struct SsrFrame {
     pub sel_len: u32
 }
 
-pub struct SsrSink {
+priv struct SsrSink {
     pub out: std.bytes.Bytes
     priv tag_buf: std.bytes.Bytes
     priv sel_buf: std.bytes.Bytes
@@ -516,7 +516,13 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
         .Auto => out.push_str(" dir=\"auto\""),
         _ => (),
     }
-    out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    out.push_str("><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"")
+    if head.viewport.is_empty() {
+        out.push_str("width=device-width, initial-scale=1")
+    } else {
+        push_escaped(mut out, head.viewport)
+    }
+    out.push_str("\">")
     if !head.title.is_empty() {
         out.push_str("<title>")
         push_escaped(mut out, head.title)
@@ -534,6 +540,11 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     }
     if head.noindex {
         out.push_str("<meta name=\"robots\" content=\"noindex\">")
+    }
+    if !head.canonical.is_empty() && is_safe_url(head.canonical) {
+        out.push_str("<link rel=\"canonical\" href=\"")
+        push_escaped(mut out, head.canonical)
+        out.push_str("\">")
     }
     if !head.icon.is_empty() && is_safe_url(head.icon) {
         out.push_str("<link rel=\"icon\" href=\"")
@@ -575,32 +586,40 @@ priv fn write_page_head(head: Head, mut out: std.bytes.Bytes) {
     out.push_str("</head><body>")
 }
 
-/// Renders an SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
-pub fn render_html(body: (mut View<Empty>) -> ()) -> str {
-    let v = View.from_core<Empty>(ViewCore.new_ssr(1024u64))
+/// Renders a typed SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
+pub fn render_view<M>(body: (mut View<M>) -> ()) -> str {
+    let v = view_from_core<M>(ViewCore.new_ssr(1024u64))
     body(mut v)
     let View { core, routed: _ } = v
-    core.into_ssr_html()
+    ViewCore.into_ssr_html(move core)
+}
+
+/// Renders an SSR HTML fragment directly to a UTF-8 string (zero `Tree` allocation).
+pub fn render_html(body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_ssr(1024u64))
+    body(mut v)
+    let View { core, routed: _ } = v
+    ViewCore.into_ssr_html(move core)
 }
 
 /// Renders a full HTML document directly into a UTF-8 byte buffer (zero `Tree` allocation).
-pub fn page_bytes(head: Head, body: (mut View<Empty>) -> ()) -> Vec<u8> {
-    let v = View.from_core<Empty>(ViewCore.new_ssr(4096u64))
+pub fn page_bytes(head: Head, body: (mut View<()>) -> ()) -> Vec<u8> {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     write_page_head(head, mut v.core.ssr.out)
     body(mut v)
     v.core.ssr.flush_open()
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
-    core.into_ssr_bytes()
+    ViewCore.into_ssr_bytes(move core)
 }
 
 /// Renders a full HTML document directly into a UTF-8 `str` (zero `Tree` allocation).
-pub fn page(head: Head, body: (mut View<Empty>) -> ()) -> str {
-    let v = View.from_core<Empty>(ViewCore.new_ssr(4096u64))
+pub fn page(head: Head, body: (mut View<()>) -> ()) -> str {
+    let v = view_from_core<()>(ViewCore.new_ssr(4096u64))
     write_page_head(head, mut v.core.ssr.out)
     body(mut v)
     v.core.ssr.flush_open()
     v.core.ssr.out.push_str("</body></html>")
     let View { core, routed: _ } = v
-    core.into_ssr_html()
+    ViewCore.into_ssr_html(move core)
 }

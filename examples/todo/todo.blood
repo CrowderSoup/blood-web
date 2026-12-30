@@ -1,5 +1,5 @@
 /// Minimal Todo island: SSR, no-JS form POST, keyed list diffing, and a
-/// freestanding zero-import `wasm32-unknown-unknown` entry via `web.abi.serve_lite`.
+/// freestanding zero-import `wasm32-unknown-unknown` entry via `web.host.dispatch_bare`.
 namespace todo_mini
 
 @derive(Copy, Eq, Show, Default, web.Wire)
@@ -71,7 +71,7 @@ pub fn State.load() -> State needs { Todos } {
     State { items: move items, draft: "", filter: .All, next_id: max_id + 1u64 }
 }
 
-pub fn init(move _p: web.Empty) -> State {
+pub fn init(move _p: ()) -> State {
     State.seeded()
 }
 
@@ -180,10 +180,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
 
 /// Renders the current state directly to SSR HTML with zero comment markers.
 pub fn render_state(s: State) -> str {
-    let v = web.View.from_core<Msg>(web.ViewCore.new_ssr(1024u64))
-    draw(s, mut v)
-    let web.View { core, routed: _ } = v
-    core.into_ssr_html()
+    web.render_view<Msg> { v => draw(s, mut v) }
 }
 
 /// Handles a no-JS `POST /todos` (`application/x-www-form-urlencoded`) using the same `on` reducer.
@@ -193,11 +190,11 @@ pub fn handle_form_post(mut s: State, body: str) -> str {
     render_state(s)
 }
 
-pub fn part() -> web.Part<State, Msg, web.Empty> {
-    web.Part.from("todo-mini", init, draw, on)
+pub fn app() -> web.App<State, Msg> {
+    web.App.from("todo-mini", init, draw, on)
 }
 
 @export("bw_call")
 pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
-    web.abi.serve_lite(part(), op, h, arg, input, mut out)
+    web.host.dispatch_bare(app(), op, h, arg, input, mut out)
 }

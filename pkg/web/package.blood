@@ -1,4 +1,4 @@
-/// Pure Blood v4 web kernel: non-generic ViewCore, Part, Wire, SSR HTML, and BWOP v4 patches.
+/// Pure Blood v4 web kernel: non-generic ViewCore, App, Wire, SSR HTML, and BWOP v4 patches.
 Package {
     name: "web"
     src: "."
