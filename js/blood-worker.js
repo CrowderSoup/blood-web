@@ -92,8 +92,8 @@ function checkContentLength(msg, maxBytes) {
   }
 }
 
-async function readBoundedText(bodyOrMsg, maxBytes) {
-  if (!bodyOrMsg) return "";
+async function readBoundedBytes(bodyOrMsg, maxBytes) {
+  if (!bodyOrMsg) return new Uint8Array(0);
   checkContentLength(bodyOrMsg, maxBytes);
   const stream = typeof bodyOrMsg.getReader === "function"
     ? bodyOrMsg
@@ -117,22 +117,41 @@ async function readBoundedText(bodyOrMsg, maxBytes) {
     } finally {
       try { reader.releaseLock(); } catch {}
     }
-    if (total === 0) return "";
-    if (chunks.length === 1) return td.decode(chunks[0]);
+    if (total === 0) return new Uint8Array(0);
+    if (chunks.length === 1) return chunks[0];
     const buf = new Uint8Array(total);
     let off = 0;
     for (const ch of chunks) {
       buf.set(ch, off);
       off += ch.byteLength;
     }
-    return td.decode(buf);
+    return buf;
+  }
+  if (typeof bodyOrMsg.arrayBuffer === "function") {
+    const buf = new Uint8Array(await bodyOrMsg.arrayBuffer());
+    if (buf.byteLength > maxBytes) throw new BodyTooLargeError();
+    return buf;
   }
   if (typeof bodyOrMsg.text === "function") {
-    const text = await bodyOrMsg.text();
-    if (te.encode(text).byteLength > maxBytes) throw new BodyTooLargeError();
-    return text;
+    const buf = te.encode(await bodyOrMsg.text());
+    if (buf.byteLength > maxBytes) throw new BodyTooLargeError();
+    return buf;
   }
-  return "";
+  return new Uint8Array(0);
+}
+
+async function readBoundedText(bodyOrMsg, maxBytes) {
+  const bytes = await readBoundedBytes(bodyOrMsg, maxBytes);
+  return bytes.byteLength === 0 ? "" : td.decode(bytes);
+}
+
+export function encodeWorkerReqBytes(method, url, headers, bodyBytes, env = {}) {
+  const head = te.encode(encodeWorkerReq(method, url, headers, "", env));
+  if (!bodyBytes || bodyBytes.byteLength === 0) return head;
+  const out = new Uint8Array(head.byteLength + bodyBytes.byteLength);
+  out.set(head, 0);
+  out.set(bodyBytes, head.byteLength);
+  return out;
 }
 
 export function encodeWorkerReq(method, url, headers, body, env = {}) {
@@ -866,19 +885,20 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
       const maxReqBytes = optMaxReq !== null
         ? optMaxReq
         : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
-      let bodyText = "";
+      let bodyBytes = new Uint8Array(0);
       if (request.method !== "GET" && request.method !== "HEAD") {
         try {
-          bodyText = await readBoundedText(request, maxReqBytes);
+          bodyBytes = await readBoundedBytes(request, maxReqBytes);
         } catch (err) {
           if (err instanceof BodyTooLargeError) return new Response("payload too large", { status: 413 });
           throw err;
         }
       }
-      const reqBytes = te.encode(encodeWorkerReq(request.method, request.url, request.headers, bodyText, env));
+      const reqBytes = encodeWorkerReqBytes(request.method, request.url, request.headers, bodyBytes, env);
       let inBuf = null;
       try {
         inBuf = alloc(e, reqBytes);
+        const bodyText = bodyBytes.byteLength === 0 ? "" : td.decode(bodyBytes);
         const action = await invoke(e, inBuf, env, ctx, bodyText, runtime);
         return await materialize(action, request, env, bodyText);
       } catch (err) {
