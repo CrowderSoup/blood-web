@@ -1,5 +1,5 @@
 /// URL joining, content hashing, default headers, and cross-platform SSG path guards.
-namespace web_build
+namespace web.build
 
 /// Strips all trailing `/` bytes from `s`.
 pub fn trim_trailing_slash(s: str) -> str {
@@ -24,7 +24,7 @@ pub fn content_hash(bytes: [u8]) -> str {
     web.hex_encode(prefix)
 }
 
-/// Default Cloudflare Pages `_headers` rules for static sites built by `web_build`.
+/// Default Cloudflare Pages `_headers` rules for static sites built by `web.build`.
 pub fn cloudflare_headers() -> str {
     "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n  X-Frame-Options: DENY\n\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n\n/*.wasm\n  Content-Type: application/wasm\n"
 }

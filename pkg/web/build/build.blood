@@ -1,5 +1,5 @@
-/// `web_build` — the `blood-web` v4 static site generator (zero Node, zero Vite).
-namespace web_build
+/// `web.build` — the `blood-web` v4 static site generator (zero Node, zero Vite).
+namespace web.build
 
 /// Runtime tier required by a rendered page.
 @derive(Copy, Eq, Show)
@@ -64,7 +64,7 @@ pub struct PageReport {
     pub island_count: u64
 }
 
-pub struct BuildReport {
+pub struct Report {
     pub out_dir: str
     pub pages: Vec<PageReport>
     pub assets_written: u64
@@ -81,7 +81,7 @@ pub struct BuildReport {
     pub warnings: Vec<str>
 }
 
-pub fn BuildReport.format_table(r: BuildReport) -> str {
+pub fn Report.format_table(r: Report) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("blood-web build -> ")
     out.push_str(r.out_dir)
@@ -263,7 +263,7 @@ pub fn Site.add_page(
     route: str,
     head: web.Head,
     o: PageOptions = PageOptions {},
-    body: (mut web.View<web.Empty>) -> (),
+    body: (mut web.View<()>) -> (),
 ) {
     let in_sm = o.in_sitemap && !head.noindex
     let html = web.page(head, body)
@@ -299,7 +299,7 @@ priv fn resolve_tap_file(configured: str) -> str needs { std.sys.Fs } fails { st
 /// Emits `blood-tap.<hash>.js` only when a page uses `data-bw-tap`, and `blood-boot.<hash>.js`
 /// (plus unhashed sibling `blood-motion.min.js` / `blood-net.min.js` when present) only when a
 /// page mounts a `data-bw-island`.
-pub fn Site.build(mut s: Site) -> BuildReport needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Site.build(mut s: Site) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()
     if !is_safe_out_dir_in(flavor, s.out_dir) {
         fail std.sys.io(.Invalid, s.out_dir)
@@ -470,7 +470,7 @@ pub fn Site.build(mut s: Site) -> BuildReport needs { std.sys.Fs } fails { std.s
         }
     }
 
-    BuildReport {
+    Report {
         out_dir,
         pages: move reports,
         assets_written: s.assets.len() + boot_siblings.len(),

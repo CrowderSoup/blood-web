@@ -1,14 +1,10 @@
 /// Public value types, options, events, and motion descriptors for `blood-web` v4.
 namespace web
 
-/// Empty placeholder for parts without props and pages without messages.
-@derive(Copy, Eq, Show, Default)
-pub struct Empty {}
-
-impl Wire for Empty {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.Empty") }
+impl Wire for () {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "()") }
     fn put(_x: Self, mut _out: WireOut) {}
-    fn take(mut _src: WireIn) -> Self fails { WireError } { Empty {} }
+    fn take(mut _src: WireIn) -> Self fails { WireError } { () }
 }
 
 /// Stable 64-bit keyed identity scoped to the nearest keyed ancestor.
@@ -149,7 +145,7 @@ pub enum Tap {
 @derive(Copy, Eq, Show)
 pub enum Boot { Eager, Visible, Idle, Interact, Manual }
 
-pub struct IslandOptions {
+pub struct MountOptions {
     pub key: view str = ""
     pub boot: Boot = .Eager
     pub replay: bool = true
@@ -183,29 +179,29 @@ pub struct Fault {
 pub enum Card { Auto, Summary, LargeImage, App, Player }
 
 @derive(Eq, Show)
-pub struct Tag {
+pub struct Head.Tag {
     pub kind: str
     pub attrs: Vec<(str, str)>
     pub body: str = ""
 }
 
-pub fn Tag.meta(name: str, content: str) -> Tag {
+pub fn Head.Tag.meta(name: str, content: str) -> Head.Tag {
     let key = if name.starts_with("og:") || name.starts_with("article:") { "property" } else { "name" }
-    Tag { kind: "meta", attrs: [(key.clone(), name.clone()), ("content", content.clone())], body: "" }
+    Head.Tag { kind: "meta", attrs: [(key.clone(), name.clone()), ("content", content.clone())], body: "" }
 }
 
-pub fn Tag.link(rel: str, href: str) -> Tag {
-    Tag { kind: "link", attrs: [("rel", rel.clone()), ("href", href.clone())], body: "" }
+pub fn Head.Tag.link(rel: str, href: str) -> Head.Tag {
+    Head.Tag { kind: "link", attrs: [("rel", rel.clone()), ("href", href.clone())], body: "" }
 }
 
-pub fn Tag.script(src: str, module: bool = true) -> Tag {
+pub fn Head.Tag.script(src: str, module: bool = true) -> Head.Tag {
     let attrs: Vec<(str, str)> = []
     if module { attrs.push(("type", "module")) }
     attrs.push(("src", src.clone()))
-    Tag { kind: "script", attrs, body: "" }
+    Head.Tag { kind: "script", attrs, body: "" }
 }
 
-pub fn Tag.attr(move t: Tag, name: str, value: str) -> Tag {
+pub fn Head.Tag.attr(move t: Head.Tag, name: str, value: str) -> Head.Tag {
     t.attrs.push((name.clone(), value.clone()))
     t
 }
@@ -214,6 +210,7 @@ pub struct Head {
     pub title: view str = ""
     pub description: view str = ""
     pub canonical: view str = ""
+    pub viewport: view str = "width=device-width, initial-scale=1"
     pub icon: view str = ""
     pub lang: view str = "en"
     pub dir: Dir = .Ltr
@@ -222,7 +219,7 @@ pub struct Head {
     pub preload: view str = ""
     pub noindex: bool = false
     pub layers: view str = "reset, kit, app"
-    pub more: Vec<Tag> = []
+    pub more: Vec<Head.Tag> = []
 }
 
 /// Submitted form values (name -> value pairs, preserving duplicates and order).
@@ -303,7 +300,7 @@ pub trait Route {
 }
 
 @derive(Copy)
-pub struct NavOptions {
+pub struct NavigateOptions {
     pub replace: bool = false
     pub keep_scroll: bool = false
 }
@@ -344,31 +341,45 @@ pub struct FetchOptions {
 }
 
 @derive(Eq, Show)
-pub struct Reply {
+pub struct Response {
     pub status: u16 = 200u16
     pub headers: Vec<(str, str)> = []
     pub body: Vec<u8> = []
 }
 
-pub fn Reply.text(r: Reply) -> str {
+pub fn Response.text(r: Response) -> str {
     std.text.from_utf8_lossy(r.body)
 }
 
-@derive(Eq, Show)
-pub enum FetchErr {
+pub fn Response.json<T: std.Json>(r: Response) -> Result<T, NetError> {
+    let raw = std.text.from_utf8_lossy(r.body)
+    match try { std.json.decode<T>(raw)? } {
+        .Ok(v) => .Ok(move v),
+        .Err(_) => .Err(.Decode("invalid JSON")),
+    }
+}
+
+@derive(Eq, Show, Wire)
+pub enum NetError {
+    Offline
     Timeout
     Aborted
-    Offline
-    Status(u16, str)
     TooLarge
     NoContent
-    NotJson(str)
-    BadJson(str)
+    Status(u16, str)
+    Decode(str)
+}
+
+pub fn NetError.is_ambiguous(e: NetError) -> bool {
+    match e {
+        .Offline | .Timeout => true,
+        _ => false,
+    }
 }
 
 pub struct Loaded<T> {
     pub value: Option<T> = .None
-    pub error: Option<FetchErr> = .None
+    pub error: Option<NetError> = .None
     pub loading: bool = false
 }
 
@@ -397,26 +408,26 @@ pub fn Listen.flags(l: Listen) -> u8 {
 }
 
 @derive(Copy, Eq, Show)
-pub struct PointerEv {
+pub struct PointerEvent {
     pub button: u8 = 0u8
     pub x: f32 = 0.0
     pub y: f32 = 0.0
 }
 
-impl Wire for PointerEv {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEv") }
+impl Wire for PointerEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent") }
     fn put(x: Self, mut out: WireOut) {
         out.u8(x.button)
         out.f32(x.x)
         out.f32(x.y)
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
-        if src.remaining() == 0u64 { return PointerEv {} }
+        if src.remaining() == 0u64 { return PointerEvent {} }
         let button = src.u8()?
-        if src.remaining() < 8u64 { return PointerEv { button } }
+        if src.remaining() < 8u64 { return PointerEvent { button } }
         let x = src.f32()?
         let y = src.f32()?
-        PointerEv { button, x, y }
+        PointerEvent { button, x, y }
     }
 }
 
@@ -451,7 +462,7 @@ pub fn ShortcutOptions.flags(o: ShortcutOptions) -> u8 {
 }
 
 @derive(Eq, Show)
-pub struct KeyEv {
+pub struct KeyEvent {
     pub key: str = ""
     pub shift: bool = false
     pub ctrl: bool = false
@@ -461,8 +472,8 @@ pub struct KeyEv {
     pub repeat: bool = false
 }
 
-impl Wire for KeyEv {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.KeyEv:v2") }
+impl Wire for KeyEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.KeyEvent:v2") }
     fn put(x: Self, mut out: WireOut) {
         out.str(x.key)
         let m: u8 = (if x.shift { 1u8 } else { 0u8 })
@@ -476,7 +487,7 @@ impl Wire for KeyEv {
     fn take(mut src: WireIn) -> Self fails { WireError } {
         let key = src.str()?
         let m = if src.remaining() > 0u64 { src.u8()? } else { 0u8 }
-        KeyEv {
+        KeyEvent {
             key,
             shift: (m & 1u8) != 0u8,
             ctrl: (m & 2u8) != 0u8,
@@ -489,14 +500,14 @@ impl Wire for KeyEv {
 }
 
 @derive(Eq, Show)
-pub struct InputEv {
+pub struct InputEvent {
     pub value: str = ""
     pub checked: bool = false
     pub composing: bool = false
 }
 
-impl Wire for InputEv {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.InputEv:v2") }
+impl Wire for InputEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.InputEvent:v2") }
     fn put(x: Self, mut out: WireOut) {
         out.str(x.value)
         out.bool(x.checked)
@@ -506,17 +517,17 @@ impl Wire for InputEv {
         let value = src.str()?
         let checked = if src.remaining() > 0u64 { src.bool()? } else { false }
         let composing = if src.remaining() > 0u64 { src.bool()? } else { false }
-        InputEv { value, checked, composing }
+        InputEvent { value, checked, composing }
     }
 }
 
 @derive(Copy, Eq, Show)
-pub struct FocusEv {}
+pub struct FocusEvent {}
 
-impl Wire for FocusEv {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.FocusEv") }
+impl Wire for FocusEvent {
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.FocusEvent") }
     fn put(_x: Self, mut _out: WireOut) {}
-    fn take(mut _src: WireIn) -> Self fails { WireError } { FocusEv {} }
+    fn take(mut _src: WireIn) -> Self fails { WireError } { FocusEvent {} }
 }
 
 pub const EV_CLICK: u8 = 1u8
@@ -533,18 +544,18 @@ pub const EV_FOCUS_OUT: u8 = 15u8
 pub const EV_SUBMIT: u8 = 36u8
 pub const EV_DBL_CLICK: u8 = 37u8
 
-pub const CLICK: On<PointerEv> = On { code: 1u8 }
-pub const POINTER_DOWN: On<PointerEv> = On { code: 2u8 }
-pub const POINTER_MOVE: On<PointerEv> = On { code: 3u8 }
-pub const POINTER_UP: On<PointerEv> = On { code: 4u8 }
-pub const POINTER_CANCEL: On<PointerEv> = On { code: 5u8 }
-pub const KEY_DOWN: On<KeyEv> = On { code: 10u8 }
-pub const KEY_UP: On<KeyEv> = On { code: 11u8 }
-pub const INPUT: On<InputEv> = On { code: 12u8 }
-pub const CHANGE: On<InputEv> = On { code: 13u8 }
-pub const FOCUS_IN: On<FocusEv> = On { code: 14u8 }
-pub const FOCUS_OUT: On<FocusEv> = On { code: 15u8 }
-pub const DBL_CLICK: On<PointerEv> = On { code: 37u8 }
+pub const CLICK: On<PointerEvent> = On { code: 1u8 }
+pub const POINTER_DOWN: On<PointerEvent> = On { code: 2u8 }
+pub const POINTER_MOVE: On<PointerEvent> = On { code: 3u8 }
+pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
+pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
+pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
+pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
+pub const INPUT: On<InputEvent> = On { code: 12u8 }
+pub const CHANGE: On<InputEvent> = On { code: 13u8 }
+pub const FOCUS_IN: On<FocusEvent> = On { code: 14u8 }
+pub const FOCUS_OUT: On<FocusEvent> = On { code: 15u8 }
+pub const DOUBLE_CLICK: On<PointerEvent> = On { code: 37u8 }
 
 /// Motion units and bindable CSS properties.
 @derive(Copy, Eq, Show)

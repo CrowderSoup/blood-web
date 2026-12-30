@@ -8,13 +8,13 @@ priv fn is_transform_prop(p: Prop) -> bool {
     }
 }
 
-priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuf) {
+priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_all: bool, mut ops: OpBuffer) {
     let reduced = store.reduced_motion
     let tf_dirty = force_all
     if !tf_dirty {
         for j in 0..bindings.len() {
             let b = bindings[j]
-            if is_transform_prop(b.prop) && store.num_is_dirty(b.num) {
+            if is_transform_prop(b.prop) && Store.num_is_dirty(store, b.num) {
                 tf_dirty = true
                 break
             }
@@ -28,10 +28,10 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
         let is_tf = is_transform_prop(b.prop)
         if is_tf {
             if !tf_dirty { continue }
-        } else if !force_all && !store.num_is_dirty(b.num) {
+        } else if !force_all && !Store.num_is_dirty(store, b.num) {
             continue
         }
-        let .Some(val) = store.spring_value(b.num) else { continue }
+        let .Some(val) = Store.spring_value(store, b.num) else { continue }
         match b.prop {
             .X(u) => {
                 touches_tf = true
@@ -111,7 +111,7 @@ priv fn emit_node_bindings(n: Node, bindings: [BindSpec], store: Store, force_al
 /// nodes whose binding list is newly mounted or changed since the last commit).
 /// Clears `store`'s dirty-spring set after emitting.
 @inline(never)
-pub fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuf, include_new_nodes: bool = true) {
+priv fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuffer, include_new_nodes: bool = true) {
     let has_dirty = !store.dirty_ids.is_empty()
     if !has_dirty && !include_new_nodes { return }
     for bi in 0..tree.bound_nodes.len() {
@@ -124,18 +124,18 @@ pub fn emit_bindings(tree: Tree, mut store: Store, mut ops: OpBuf, include_new_n
         if !force_all && !has_dirty { continue }
         if !force_all {
             let hit = for j in 0..bindings.len() {
-                if store.num_is_dirty(bindings[j].num) { break true }
+                if Store.num_is_dirty(store, bindings[j].num) { break true }
             } else { false }
             if !hit { continue }
         }
         emit_node_bindings(n, bindings, store, force_all, mut ops)
     }
-    store.clear_dirty_springs()
+    Store.clear_dirty_springs(mut store)
 }
 
 /// Diffs declared SSE/timer/route/load subscriptions and emits host commands.
 @inline(never)
-pub fn emit_effects(
+priv fn emit_effects(
     mut store: Store,
     aims: [AimReq],
     sse_decls: [SseDecl],
@@ -143,7 +143,7 @@ pub fn emit_effects(
     shortcut_decls: [ShortcutDecl],
     wants_route: bool,
     cmds: [HostCmd],
-    mut ops: OpBuf,
+    mut ops: OpBuffer,
 ) {
     // 1. v.load fetches
     for i in 0..store.loads.len() {
@@ -201,7 +201,7 @@ pub fn emit_effects(
         if store.active_shortcuts[i] != shortcut_decls[i] { break false }
     } else { true })
     if !sc_same {
-        ops.cmd_shortcuts(shortcut_decls)
+        op_cmd_shortcuts(mut ops, shortcut_decls)
         let next_sc = Vec.with_capacity<ShortcutDecl>(shortcut_decls.len())
         for i in 0..shortcut_decls.len() {
             next_sc.push(shortcut_decls[i].clone())
@@ -233,17 +233,17 @@ pub fn emit_effects(
 
     // 6. Layout measurement aims (read before paint)
     for i in 0..aims.len() {
-        ops.measure_aim(aims[i])
+        op_measure_aim(mut ops, aims[i])
     }
 
     // 7. Schedule rAF if any spring is moving
-    if store.any_moving() {
+    if Store.any_moving(store) {
         ops.need_frame(true)
     }
 }
 
 /// Applies measured `(spring_id: u64, value: f32)` pairs from the browser before paint.
-pub fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u8]) -> Vec<u8> {
+priv fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u8]) -> Vec<u8> {
     let r = WireIn.new(input)
     let count: u64 = (r.u32() ?? 0u32).to_u64()
     for _i in 0..count {
@@ -254,7 +254,7 @@ pub fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u
                 let changed = !store.springs[j].initialized || store.springs[j].val.x != val
                 store.springs[j].val = motion.rest(val)
                 store.springs[j].initialized = true
-                if changed { store.mark_spring_dirty(j) }
+                if changed { Store.mark_spring_dirty(mut store, j) }
             } else {
                 if val < store.springs[j].val.x {
                     store.springs[j].spring = store.springs[j].spring_neg
@@ -263,17 +263,17 @@ pub fn apply_layout_measures(mut store: Store, tree: Tree, epoch: u32, input: [u
             }
         }
     }
-    let ops = OpBuf.new()
+    let ops = OpBuffer.new()
     ops.clear(epoch)
     emit_bindings(tree, mut store, mut ops, false)
-    if store.any_moving() { ops.need_frame(true) }
+    if Store.any_moving(store) { ops.need_frame(true) }
     if ops.count == 0u32 { return [] }
     ops.encode()
 }
 
 /// Advances all active springs by `dt_s` seconds. Returns empty `Vec` when everything rests.
 /// Emits `OP_NEED_COMMIT` when a presence spring finishes exiting to `0.0` so the DOM unmounts it.
-pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -> Vec<u8> {
+priv fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -> Vec<u8> {
     let dt = if dt_s <= 0.0 { 0.016 } else if dt_s > 0.05 { 0.05 } else { dt_s }
     let any_was_moving = false
     let any_still_moving = false
@@ -294,7 +294,7 @@ pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -
                 let prev_x = store.springs[i].val.x
                 let sp = store.springs[i].spring
                 let still = motion.advance(mut store.springs[i].val, sp, step_dt, 0.002)
-                if store.springs[i].val.x != prev_x { store.mark_spring_dirty(i) }
+                if store.springs[i].val.x != prev_x { Store.mark_spring_dirty(mut store, i) }
                 if still { any_still_moving = true }
             } else if motion.moving(store.springs[i].val) {
                 any_still_moving = true
@@ -306,7 +306,7 @@ pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -
             let prev_x = store.springs[i].val.x
             let sp = store.springs[i].spring
             let still = motion.advance(mut store.springs[i].val, sp, dt, 0.002)
-            if store.springs[i].val.x != prev_x { store.mark_spring_dirty(i) }
+            if store.springs[i].val.x != prev_x { Store.mark_spring_dirty(mut store, i) }
             if still {
                 any_still_moving = true
             } else if store.springs[i].is_presence && store.springs[i].val.to == 0.0 {
@@ -315,7 +315,7 @@ pub fn step_springs_frame(mut store: Store, tree: Tree, epoch: u32, dt_s: f32) -
         }
     }
     if !any_was_moving { return [] }
-    let ops = OpBuf.new()
+    let ops = OpBuffer.new()
     ops.clear(epoch)
     emit_bindings(tree, mut store, mut ops, false)
     if exit_finished { ops.need_commit() }

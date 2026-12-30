@@ -1,10 +1,10 @@
 /// `O(M log M)` longest strictly increasing subsequence (patience sorting),
-/// shared by the keyed `View` reconciler and `web.slots.SlotList`.
-namespace web
+/// shared by the keyed `View` reconciler and `web.slots.List`.
+namespace web.internal
 
 /// Returns a `bool` mask of length `matched.len()` marking one longest strictly
 /// increasing subsequence among entries strictly less than `sentinel`.
-pub fn diff_compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
+pub fn compute_lis(matched: [u64], sentinel: u64) -> Vec<bool> {
     let n = matched.len()
     let in_lis = Vec.filled<bool>(n, false)
     if n == 0u64 { return in_lis }

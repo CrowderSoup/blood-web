@@ -2,20 +2,20 @@
 /// active subscriptions). Contains zero `fn` pointers so `InstanceTable` stays `std.Storable`.
 namespace web
 
-pub struct LocalSlot {
+priv struct LocalSlot {
     pub id: u64
     pub schema: u64
     pub bytes: Vec<u8>
     pub seen: bool
 }
 
-pub struct LoadSlot {
+priv struct LoadSlot {
     pub key: str
     pub url: str
     pub schema: u64
     pub has_value: bool
     pub json: str
-    pub error: Option<FetchErr>
+    pub error: Option<NetError>
     pub loading: bool
     pub seeded: bool
     pub fresh: bool
@@ -24,7 +24,7 @@ pub struct LoadSlot {
     pub seen: bool
 }
 
-pub struct SpringSlot {
+priv struct SpringSlot {
     pub id: u64
     pub val: motion.Value
     pub spring: motion.Spring
@@ -37,7 +37,7 @@ pub struct SpringSlot {
     pub seen: bool
 }
 
-pub struct PresenceItem {
+priv struct PresenceItem {
     pub key: str
     pub schema: u64
     pub bytes: Vec<u8>
@@ -45,14 +45,14 @@ pub struct PresenceItem {
     pub order: u64
 }
 
-pub struct PresenceList {
+priv struct PresenceList {
     pub id: u64
     pub items: Vec<PresenceItem>
     pub seen: bool
 }
 
 @derive(Copy, Eq, Show)
-pub struct AimReq {
+priv struct AimReq {
     pub spring_id: u64
     pub target_key: u64
     pub container_key: u64
@@ -60,26 +60,26 @@ pub struct AimReq {
 }
 
 @derive(Eq, Show)
-pub struct SseDecl {
+priv struct SseDecl {
     pub key: str
     pub url: str
     pub events: Vec<str>
 }
 
 @derive(Eq, Show)
-pub struct TimerDecl {
+priv struct TimerDecl {
     pub key: str
     pub ms: u32
 }
 
 @derive(Eq, Show)
-pub struct ShortcutDecl {
+priv struct ShortcutDecl {
     pub id: str
     pub key: str
     pub flags: u8
 }
 
-pub struct HostCmd {
+priv struct HostCmd {
     pub kind: u8 // 1=fetch, 2=abort, 3=focus, 4=navigate
     pub key: str
     pub method: str
@@ -92,11 +92,11 @@ pub struct HostCmd {
 }
 
 /// Persistent per-island state owned by the runtime (no `fn` pointers, `std.Storable`).
-pub struct Store {
+priv struct Store {
     pub locals: Vec<LocalSlot>
     pub loads: Vec<LoadSlot>
     pub springs: Vec<SpringSlot>
-    pub spring_idx: U64Map
+    pub spring_idx: web.internal.U64Map
     pub dirty_ids: Vec<u64>
     pub active_sse: Vec<SseDecl>
     pub active_timers: Vec<TimerDecl>
@@ -113,7 +113,7 @@ pub fn Store.new() -> Store {
         locals: [],
         loads: [],
         springs: [],
-        spring_idx: U64Map.new(),
+        spring_idx: web.internal.U64Map.new(),
         dirty_ids: [],
         active_sse: [],
         active_timers: [],

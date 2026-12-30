@@ -19,7 +19,7 @@ priv fn compute_contract_hash(root_dir: str) -> str needs { std.sys.Fs } {
     if hex.len() >= 12u64 { hex[0u64..12u64].clone() } else { hex }
 }
 
-priv fn make_build_env(cfg: DevConfig, x64: bool) -> Vec<str> needs { std.sys.Env } {
+priv fn make_build_env(cfg: Config, x64: bool) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let keep: [str; 13] = [
         "PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP",
@@ -42,7 +42,7 @@ priv fn make_build_env(cfg: DevConfig, x64: bool) -> Vec<str> needs { std.sys.En
     out
 }
 
-priv fn build_wasm(cfg: DevConfig) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn build_wasm(cfg: Config) -> Result<u64, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let tmp = "${cfg.wasm_out}.tmp"
     let cmd = std.sys.command(cfg.blood_bin)
     std.sys.in_dir(mut cmd, cfg.root_dir)
@@ -78,7 +78,7 @@ priv fn build_wasm(cfg: DevConfig) -> Result<u64, str> needs { std.sys.Process, 
     .Ok(ms)
 }
 
-priv fn build_server(cfg: DevConfig, seq: u64) -> Result<(str, u64), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+priv fn build_server(cfg: Config, seq: u64) -> Result<(str, u64), str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     // Keep a single stable output path for `dev_x64` in-place patching, then copy to versioned bin
     // so Linux never hits ETXTBSY while the previous child is running.
     let stage = "${cfg.server_out_dir}/todo-server.dev"
@@ -114,7 +114,7 @@ priv fn build_server(cfg: DevConfig, seq: u64) -> Result<(str, u64), str> needs 
     .Ok((bin, ms))
 }
 
-priv fn spawn_and_wait(cfg: DevConfig, bin: str, seq: u64) -> Result<(std.sys.IoChild, u16, u64), str>
+priv fn spawn_and_wait(cfg: Config, bin: str, seq: u64) -> Result<(std.sys.IoChild, u16, u64), str>
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client }
 {
     let pf = "${cfg.server_out_dir}/port.${seq}"
@@ -187,9 +187,9 @@ priv fn classify_path(path: str) -> (bool, bool, bool, bool) {
     (false, false, false, false)
 }
 
-priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
+priv fn supervisor_loop(cfg: Config, signals: std.sys.SignalWatcher)
     needs {
-        DevCtx, http.SseHub, http.Client,
+        Context, http.SseHub, http.Client,
         std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.os.Libc
     }
 {
@@ -202,25 +202,25 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
         match build_wasm(cfg) {
             .Ok(ms) => {
                 std.sys.Stdio.eprintln("[web.dev] client wasm ready in ${ms} ms")
-                DevCtx.record_wasm(ms, ch)
+                Context.record_wasm(ms, ch)
             },
             .Err(msg) => {
                 std.sys.Stdio.eprintln("[web.dev] initial wasm build failed:\n${msg}")
-                DevCtx.set_error(msg)
+                Context.set_error(msg)
             },
         }
     }
 
     let active_child: Option<std.sys.IoChild> = .None
     let active_bin = ""
-    let init_seq = DevCtx.next_seq()
+    let init_seq = Context.next_seq()
     std.sys.Stdio.eprintln("[web.dev] building initial server --dev…")
     match build_server(cfg, init_seq) {
         .Ok((bin, bms)) => {
             std.sys.Stdio.eprintln("[web.dev] server built in ${bms} ms; starting child…")
             match spawn_and_wait(cfg, bin, init_seq) {
                 .Ok((child, port, sms)) => {
-                    DevCtx.record_server(port, bms, sms, ch)
+                    Context.record_server(port, bms, sms, ch)
                     let prev = std.mem.replace(mut active_child, .Some(move child))
                     match move prev { .Some(pc) => pc.abort(), .None => () }
                     active_bin = bin
@@ -228,13 +228,13 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
                 },
                 .Err(e) => {
                     std.sys.Stdio.eprintln("[web.dev] child boot failed: ${e}")
-                    DevCtx.set_error(e)
+                    Context.set_error(e)
                 },
             }
         },
         .Err(msg) => {
             std.sys.Stdio.eprintln("[web.dev] initial server build failed:\n${msg}")
-            DevCtx.set_error(msg)
+            Context.set_error(msg)
         },
     }
 
@@ -257,16 +257,16 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
 
     let events: Vec<watch.Event> = []
     loop {
-        if DevCtx.should_stop() { break }
+        if Context.should_stop() { break }
         let sig = std.sys.Signals.try_recv(signals) ?? .None
         if sig is .Some(_) {
             std.sys.Stdio.eprintln("[web.dev] received shutdown signal; stopping child…")
-            DevCtx.request_stop()
+            Context.request_stop()
             break
         }
         events.clear()
         let _ = watcher.next_batch(mut events, 60u64) ?? 0u64
-        let (rc, rs, rcs, sup_until) = DevCtx.take_requests()
+        let (rc, rs, rcs, sup_until) = Context.take_requests()
         let do_contract = false
         let do_client = rc
         let do_server = rs
@@ -287,7 +287,7 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
         }
 
         if do_css {
-            let seq = DevCtx.next_seq()
+            let seq = Context.next_seq()
             emit_dev("css", std.json.encode(CssEv { path: "/assets/app.css", v: seq }))
             std.sys.Stdio.eprintln("[web.dev] css swapped (v=${seq})")
         }
@@ -295,8 +295,8 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
         let new_ch = compute_contract_hash(cfg.root_dir)
 
         if do_contract {
-            let seq = DevCtx.next_seq()
-            DevCtx.set_building(true)
+            let seq = Context.next_seq()
+            Context.set_building(true)
             emit_dev("building", std.json.encode(BuildingEv { target: "contract" }))
             let wr = build_wasm(cfg)
             let sr = build_server(cfg, seq)
@@ -304,8 +304,8 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
                 (.Ok(wms), .Ok((bin, sms))) => {
                     match spawn_and_wait(cfg, bin, seq) {
                         .Ok((child, port, swap_ms)) => {
-                            DevCtx.record_wasm(wms, new_ch)
-                            DevCtx.record_server(port, sms, swap_ms, new_ch)
+                            Context.record_wasm(wms, new_ch)
+                            Context.record_server(port, sms, swap_ms, new_ch)
                             let old = std.mem.replace(mut active_child, .Some(move child))
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
@@ -322,17 +322,17 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
                             std.sys.Stdio.eprintln("[web.dev] contract pair swap: wasm ${wms} ms, server ${sms} ms, boot ${swap_ms} ms")
                         },
                         .Err(e) => {
-                            DevCtx.set_error(e)
+                            Context.set_error(e)
                             emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
                         },
                     }
                 },
                 (.Err(e), _) => {
-                    DevCtx.set_error(e)
+                    Context.set_error(e)
                     emit_dev("error", std.json.encode(ErrEv { target: "client", message: e.clone() }))
                 },
                 (_, .Err(e)) => {
-                    DevCtx.set_error(e)
+                    Context.set_error(e)
                     emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
                 },
             }
@@ -341,13 +341,13 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
 
         let client_ok = false
         if do_client {
-            let seq = DevCtx.next_seq()
-            DevCtx.set_building(true)
+            let seq = Context.next_seq()
+            Context.set_building(true)
             emit_dev("building", std.json.encode(BuildingEv { target: "client" }))
             match build_wasm(cfg) {
                 .Ok(wms) => {
                     client_ok = true
-                    DevCtx.record_wasm(wms, new_ch)
+                    Context.record_wasm(wms, new_ch)
                     emit_dev("wasm", std.json.encode(WasmEv {
                         url: "/__bw_dev/todo.wasm?v=${seq}",
                         build_id: seq,
@@ -357,7 +357,7 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
                     std.sys.Stdio.eprintln("[web.dev] wasm rebuilt in ${wms} ms (v=${seq})")
                 },
                 .Err(e) => {
-                    DevCtx.set_error(e)
+                    Context.set_error(e)
                     emit_dev("error", std.json.encode(ErrEv { target: "client", message: e.clone() }))
                     std.sys.Stdio.eprintln("[web.dev] wasm build error (old instance kept alive)")
                 },
@@ -367,16 +367,16 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
         // Rebuild server on server edits, OR silently after a client edit so SSR stays fresh on hard reload.
         if do_server || client_ok {
             let silent = !do_server && client_ok
-            let seq = DevCtx.next_seq()
+            let seq = Context.next_seq()
             if !silent {
-                DevCtx.set_building(true)
+                Context.set_building(true)
                 emit_dev("building", std.json.encode(BuildingEv { target: "server" }))
             }
             match build_server(cfg, seq) {
                 .Ok((bin, sms)) => {
                     match spawn_and_wait(cfg, bin, seq) {
                         .Ok((child, port, swap_ms)) => {
-                            DevCtx.record_server(port, sms, swap_ms, new_ch)
+                            Context.record_server(port, sms, swap_ms, new_ch)
                             let old = std.mem.replace(mut active_child, .Some(move child))
                             let old_bin = std.mem.replace(mut active_bin, bin)
                             std.sys.Clock.sleep(std.time.millis(120i64))
@@ -392,13 +392,13 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
                             std.sys.Stdio.eprintln("[web.dev] server swapped -> :${port} (build ${sms} ms, boot ${swap_ms} ms, silent=${silent})")
                         },
                         .Err(e) => {
-                            DevCtx.set_error(e)
+                            Context.set_error(e)
                             emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
                         },
                     }
                 },
                 .Err(e) => {
-                    DevCtx.set_error(e)
+                    Context.set_error(e)
                     emit_dev("error", std.json.encode(ErrEv { target: "server", message: e.clone() }))
                     std.sys.Stdio.eprintln("[web.dev] server build error (old child kept alive)")
                 },
@@ -415,7 +415,7 @@ priv fn supervisor_loop(cfg: DevConfig, signals: std.sys.SignalWatcher)
 }
 
 /// Runs the `web.dev` supervisor on `127.0.0.1:<cfg.port>`.
-pub fn run(cfg: DevConfig)
+pub fn run(config: Config)
     needs {
         std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process,
         std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
@@ -427,7 +427,7 @@ pub fn run(cfg: DevConfig)
     // Open signal watcher before forking worker threads so they inherit the blocked mask.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let ch = compute_contract_hash(cfg.root_dir)
+    let ch = compute_contract_hash(config.root_dir)
     let state = Shared.new_mutex<SharedState>(SharedState.new(ch))
     defer state.release_mutex()
 
@@ -435,14 +435,14 @@ pub fn run(cfg: DevConfig)
         client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
         max_in_flight: 128u64,
     }
-    let port = cfg.port
-    let cfg_sup = cfg.clone()
+    let port = config.port
+    let cfg_sup = config.clone()
 
     provide {
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
         http.SseHub.Memory(http.SseHubConfig {}),
-        DevCtx.Live(cfg, state),
+        Context.Live(config, state),
     } {
         std.sys.Stdio.eprintln("[web.dev] supervisor listening on http://127.0.0.1:${port} (demo_edits=${cfg_sup.demo_edits_enabled})")
         scope {
@@ -463,7 +463,7 @@ pub fn run(cfg: DevConfig)
                         srv.run()?
                     }
                 }
-                DevCtx.request_stop()
+                Context.request_stop()
             }
             supervisor_loop(cfg_sup, signals)
             t_srv.cancel()

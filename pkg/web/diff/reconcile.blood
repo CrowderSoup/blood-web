@@ -3,7 +3,7 @@
 /// `O(M log M)` LIS reordering, `OP_CLONE_SEQ` template cloning, and `View.memo`.
 namespace web
 
-pub struct Reconciler {
+priv struct Reconciler {
     pub current: Tree
     pub spare: Tree
     pub tpls: TplCache
@@ -27,16 +27,73 @@ pub fn Reconciler.new() -> Reconciler {
     }
 }
 
+priv const SPARE_NODE_CAP: u64 = 4096u64
+priv const SPARE_STR_CAP: u64 = 65536u64
+
+priv fn tree_is_oversized(t: Tree, live_nodes: u64, live_strs: u64) -> bool {
+    (t.nodes.cap() > SPARE_NODE_CAP && t.nodes.cap() > live_nodes * 4u64)
+        || (t.strs.cap() > SPARE_STR_CAP && t.strs.cap() > live_strs * 4u64)
+}
+
+priv fn compact_tree(move t: Tree) -> Tree {
+    if !tree_is_oversized(t, t.nodes.len(), t.strs.len()) { return t }
+    let Tree { nodes, strs, attrs, handlers, extras, bound_nodes, first_root, last_root, root_count, has_memo } = t
+    let out_strs = std.bytes.Bytes.with_capacity(strs.len())
+    out_strs.push_bytes(strs.view_of())
+    let out_nodes = Vec.with_capacity<Node>(nodes.len())
+    for n in move nodes { out_nodes.push(n) }
+    let out_attrs = Vec.with_capacity<AttrRec>(attrs.len())
+    for a in move attrs { out_attrs.push(a) }
+    let out_handlers = Vec.with_capacity<HandlerSpec>(handlers.len())
+    for h in move handlers { out_handlers.push(h) }
+    let out_extras = Vec.with_capacity<NodeExtra>(extras.len())
+    for e in move extras { out_extras.push(move e) }
+    let out_bound = Vec.with_capacity<u32>(bound_nodes.len())
+    for b in move bound_nodes { out_bound.push(b) }
+    Tree {
+        nodes: move out_nodes,
+        strs: move out_strs,
+        attrs: move out_attrs,
+        handlers: move out_handlers,
+        extras: move out_extras,
+        bound_nodes: move out_bound,
+        first_root,
+        last_root,
+        root_count,
+        has_memo,
+    }
+}
+
+priv fn swap_current(mut r: Reconciler, move next: Tree) {
+    let live = compact_tree(move next)
+    let live_nodes = live.nodes.len()
+    let live_strs = live.strs.len()
+    let old = std.mem.replace(mut r.current, move live)
+    if tree_is_oversized(old, live_nodes, live_strs) {
+        r.spare = Tree.new()
+    } else {
+        r.spare = move old
+    }
+}
+
 /// Takes the cleared spare `Tree` so the next `draw` reuses its arena capacity.
+/// Caps eager pre-reservation and drops oversized spares so shrinking from a large
+/// tree (e.g. clearing 10k rows) does not retain peak arena buffers.
 pub fn Reconciler.take_spare(mut r: Reconciler) -> Tree {
-    let t = std.mem.replace(mut r.spare, Tree.new())
-    t.clear()
     let nn = r.current.nodes.len()
-    if nn > 0u64 { t.nodes.reserve(nn) }
-    let na = r.current.attrs.len()
-    if na > 0u64 { t.attrs.reserve(na) }
-    let nh = r.current.handlers.len()
-    if nh > 0u64 { t.handlers.reserve(nh) }
+    let t = std.mem.replace(mut r.spare, Tree.new())
+    if tree_is_oversized(t, nn, r.current.strs.len()) {
+        t = Tree.new()
+    } else {
+        Tree.clear(mut t)
+    }
+    if nn > 0u64 && nn <= SPARE_NODE_CAP {
+        t.nodes.reserve(nn)
+        let na = r.current.attrs.len()
+        if na > 0u64 { t.attrs.reserve(na) }
+        let nh = r.current.handlers.len()
+        if nh > 0u64 { t.handlers.reserve(nh) }
+    }
     t
 }
 
@@ -54,10 +111,10 @@ priv fn alloc_id(mut ctx: DiffCtx) -> u32 {
 }
 
 priv fn memo_free_subtree(t: Tree, ni: u64, mut memos: MemoStore) {
-    if memos.is_empty() { return }
+    if MemoStore.is_empty(memos) { return }
     let n = t.nodes[ni]
     if n.kind is .Memo {
-        memos.remove(n.key_id, n.dom_id)
+        MemoStore.remove(mut memos, n.key_id, n.dom_id)
         return
     }
     let ch = n.first_child
@@ -69,7 +126,7 @@ priv fn memo_free_subtree(t: Tree, ni: u64, mut memos: MemoStore) {
 }
 
 priv fn memo_free_siblings(t: Tree, first: u32, mut memos: MemoStore) {
-    if memos.is_empty() { return }
+    if MemoStore.is_empty(memos) { return }
     let ch = first
     while ch != NO_NODE {
         let ci = ch.to_u64()
@@ -78,7 +135,7 @@ priv fn memo_free_siblings(t: Tree, first: u32, mut memos: MemoStore) {
     }
 }
 
-priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuf) -> u32 {
+priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuffer) -> u32 {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
         return memo_create_detached(mut tree, idx, use_tpl, mut ctx, mut ops)
@@ -114,7 +171,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
             if n.handler_len > 0u16 {
                 let ho = n.handler_off.to_u64()
                 let hl = n.handler_len.to_u64()
-                ops.set_handlers(h, tree.handlers.view_of()[ho..(ho + hl)])
+                op_set_handlers(mut ops, h, tree.handlers.view_of()[ho..(ho + hl)])
             }
             if n.first_child != NO_NODE {
                 let child_tpl = n.child_count >= 4u32
@@ -152,7 +209,7 @@ priv fn emit_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     h
 }
 
-priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuf) -> u32 {
+priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: DiffCtx, mut ops: OpBuffer) -> u32 {
     let n = tree.nodes[idx]
     let sub_i = n.attr_off
     if sub_i != MEMO_RETAINED && sub_i.to_u64() < ctx.subs.len() {
@@ -160,7 +217,7 @@ priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
             let MemoSub { key, rev, tree: st, has_subs } = sub
             let root_i = st.first_root.to_u64()
             let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
-            ctx.memos.put(key, rev, move st, did, has_subs)
+            MemoStore.put(mut ctx.memos, key, rev, move st, did, has_subs)
             tree.nodes[idx].dom_id = did
             return did
         }
@@ -182,7 +239,7 @@ priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     h
 }
 
-priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
     let prev_did = old_t.nodes[oi].dom_id
     let nn = new_t.nodes[ni]
     if nn.attr_off == MEMO_RETAINED {
@@ -214,7 +271,7 @@ priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u
             }
             // Restore old entry briefly so MemoStore.put unindexes old handlers cleanly.
             ctx.memos.entries[si] = .Some(move old_e)
-            ctx.memos.put(key, rev, move next_st, did, has_subs)
+            MemoStore.put(mut ctx.memos, key, rev, move next_st, did, has_subs)
             new_t.nodes[ni].dom_id = did
             return
         }
@@ -222,11 +279,11 @@ priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u
     let did = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
     ops.insert_before(parent_dom, did, prev_did)
     ops.remove(prev_did)
-    ctx.memos.put(key, rev, move next_st, did, has_subs)
+    MemoStore.put(mut ctx.memos, key, rev, move next_st, did, has_subs)
     new_t.nodes[ni].dom_id = did
 }
 
-priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u32, before_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
     let use_tpl = ctx.tpls.enabled && count >= 4u32
     let ch = first
     while ch != NO_NODE {
@@ -242,7 +299,7 @@ priv fn emit_create_chain(mut tree: Tree, first: u32, count: u32, parent_dom: u3
     }
 }
 
-priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
     let n = tree.nodes[idx]
     if n.kind is .Memo {
         let sub_i = n.attr_off.to_u64()
@@ -252,7 +309,7 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
                 let ri = st.first_root.to_u64()
                 emit_adopt(mut st, ri, parent_dom, child_idx, mut ctx, mut ops)
                 let did = st.nodes[ri].dom_id
-                ctx.memos.put(key, rev, move st, did, has_subs)
+                MemoStore.put(mut ctx.memos, key, rev, move st, did, has_subs)
                 tree.nodes[idx].dom_id = did
             }
         }
@@ -273,7 +330,7 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
             if n.handler_len > 0u16 {
                 let ho = n.handler_off.to_u64()
                 let hl = n.handler_len.to_u64()
-                ops.set_handlers(h, tree.handlers.view_of()[ho..(ho + hl)])
+                op_set_handlers(mut ops, h, tree.handlers.view_of()[ho..(ho + hl)])
             }
             let ch = n.first_child
             let ci_ord: u32 = 0u32
@@ -299,7 +356,7 @@ priv fn same_shape(ot: Tree, oi: u64, nt: Tree, ni: u64) -> bool {
     }
 }
 
-priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuf) {
+priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u32, mut ctx: DiffCtx, mut ops: OpBuffer) {
     let on = old_t.nodes[oi]
     let nn = new_t.nodes[ni]
     if nn.kind is .Memo {
@@ -373,7 +430,7 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
             let nhl = nn.handler_len.to_u64()
             if ohl != nhl {
                 let nho = nn.handler_off.to_u64()
-                ops.set_handlers(h, new_t.handlers.view_of()[nho..(nho + nhl)])
+                op_set_handlers(mut ops, h, new_t.handlers.view_of()[nho..(nho + nhl)])
             } else if nhl > 0u64 {
                 let oho = on.handler_off.to_u64()
                 let nho = nn.handler_off.to_u64()
@@ -381,7 +438,7 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
                     if old_t.handlers[oho + i] != new_t.handlers[nho + i] { break false }
                 } else { true }
                 if !eq {
-                    ops.set_handlers(h, new_t.handlers.view_of()[nho..(nho + nhl)])
+                    op_set_handlers(mut ops, h, new_t.handlers.view_of()[nho..(nho + nhl)])
                 }
             }
 
@@ -400,7 +457,7 @@ priv fn diff_node(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u3
     }
 }
 
-priv fn diff_extras(old_t: Tree, oei_u: u32, mut new_t: Tree, ni: u64, nei_u: u32, h: u32, mut ops: OpBuf) {
+priv fn diff_extras(old_t: Tree, oei_u: u32, mut new_t: Tree, ni: u64, nei_u: u32, h: u32, mut ops: OpBuffer) {
     if nei_u == NO_NODE {
         new_t.nodes[ni].bindings_dirty = false
         return
@@ -456,7 +513,7 @@ priv fn diff_children(
     nlen: u32,
     parent_dom: u32,
     mut ctx: DiffCtx,
-    mut ops: OpBuf,
+    mut ops: OpBuffer,
 ) {
     if olen == 0u32 {
         if nlen > 0u32 {
@@ -549,7 +606,7 @@ priv fn diff_children(
     let matched = Vec.filled<u64>(ne, pe)
     let matched_count: u64 = 0u64
     let use_map = pe > 8u64
-    let key_map = U64Map.new()
+    let key_map = web.internal.U64Map.new()
     if use_map {
         key_map.reserve(pe)
         for i in 0..pe {
@@ -623,7 +680,7 @@ priv fn diff_children(
         }
     }
 
-    let in_lis = diff_compute_lis(matched, pe)
+    let in_lis = web.internal.compute_lis(matched, pe)
     let anchor = anchor_dom
     let k = ne
     while k > 0u64 {
@@ -636,12 +693,12 @@ priv fn diff_children(
     }
 }
 
-pub fn Reconciler.adopt(mut r: Reconciler, move next: Tree, mut ops: OpBuf) {
+pub fn Reconciler.adopt(mut r: Reconciler, move next: Tree, mut ops: OpBuffer) {
     let subs: Vec<Option<MemoSub>> = []
     r.adopt_with_memos(move next, move subs, mut ops)
 }
 
-pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuf) {
+pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuffer) {
     r.next_dom_id = 1u32
     r.epoch += 1u32
     ops.clear(r.epoch)
@@ -664,24 +721,24 @@ pub fn Reconciler.adopt_with_memos(mut r: Reconciler, move next: Tree, move subs
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos
-    r.spare = std.mem.replace(mut r.current, move next)
+    swap_current(mut r, move next)
     r.mounted = true
     r.force_clear = false
 }
 
-pub fn Reconciler.commit(mut r: Reconciler, move next: Tree, mut ops: OpBuf) {
+pub fn Reconciler.commit(mut r: Reconciler, move next: Tree, mut ops: OpBuffer) {
     let subs: Vec<Option<MemoSub>> = []
     r.commit_with_memos(move next, move subs, mut ops)
 }
 
-pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuf) {
+pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move subs: Vec<Option<MemoSub>>, mut ops: OpBuffer) {
     r.epoch += 1u32
     ops.clear(r.epoch)
     if !r.mounted || r.force_clear {
         if r.force_clear {
             ops.clear_root()
             r.next_dom_id = 1u32
-            r.memos.clear()
+            MemoStore.clear(mut r.memos)
         }
         let ctx = DiffCtx {
             next_id: r.next_dom_id,
@@ -694,7 +751,7 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
         r.next_dom_id = next_id
         r.tpls = move tpls
         r.memos = move memos
-        r.spare = std.mem.replace(mut r.current, move next)
+        swap_current(mut r, move next)
         r.mounted = true
         r.force_clear = false
         return
@@ -714,5 +771,5 @@ pub fn Reconciler.commit_with_memos(mut r: Reconciler, move next: Tree, move sub
     r.next_dom_id = next_id
     r.tpls = move tpls
     r.memos = move memos
-    r.spare = std.mem.replace(mut r.current, move next)
+    swap_current(mut r, move next)
 }

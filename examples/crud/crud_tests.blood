@@ -12,7 +12,7 @@ priv fn skip_sref(mut r: web.WireIn) {
 }
 
 priv fn count_op(patch: [u8], want: u8) -> u32 {
-    if patch.len() < web.BWOP_HEADER_LEN { return 0u32 }
+    if patch.len() < web.internal.BWOP_HEADER_LEN { return 0u32 }
     let r = web.WireIn.new(patch)
     let _magic = r.u32() ?? 0u32
     let _ver = r.u16() ?? 0u16
@@ -25,34 +25,34 @@ priv fn count_op(patch: [u8], want: u8) -> u32 {
     for _i in 0..total.to_u64() {
         let op = r.u8() ?? 255u8
         if op == want { hits += 1u32 }
-        if op == web.OP_CREATE_EL {
+        if op == web.internal.OP_CREATE_EL {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u64() ?? 0u64
-        } else if op == web.OP_CREATE_TEXT || op == web.OP_CREATE_HTML || op == web.OP_SET_TEXT || op == web.OP_DEL_ATTR || op == web.OP_DEF_TEMPLATE {
+        } else if op == web.internal.OP_CREATE_TEXT || op == web.internal.OP_CREATE_HTML || op == web.internal.OP_SET_TEXT || op == web.internal.OP_DEL_ATTR || op == web.internal.OP_DEF_TEMPLATE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r)
-        } else if op == web.OP_CLONE_SEQ {
+        } else if op == web.internal.OP_CLONE_SEQ {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u64() ?? 0u64
-        } else if op == web.OP_APPEND {
+        } else if op == web.internal.OP_APPEND {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
-        } else if op == web.OP_INSERT_BEFORE {
+        } else if op == web.internal.OP_INSERT_BEFORE {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
-        } else if op == web.OP_REMOVE || op == web.OP_CLEAR_CHILDREN {
+        } else if op == web.internal.OP_REMOVE || op == web.internal.OP_CLEAR_CHILDREN {
             let _ = r.u32() ?? 0u32
-        } else if op == web.OP_SET_ATTR || op == web.OP_SET_PROP_STR || op == web.OP_SET_STYLE {
+        } else if op == web.internal.OP_SET_ATTR || op == web.internal.OP_SET_PROP_STR || op == web.internal.OP_SET_STYLE {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); skip_sref(mut r)
-        } else if op == web.OP_SET_PROP_BOOL {
+        } else if op == web.internal.OP_SET_PROP_BOOL {
             let _ = r.u32() ?? 0u32; skip_sref(mut r); let _ = r.u8() ?? 0u8
-        } else if op == web.OP_SET_HANDLERS {
+        } else if op == web.internal.OP_SET_HANDLERS {
             let _ = r.u32() ?? 0u32
             let n = (r.u16() ?? 0u16).to_u64()
             for _j in 0..n { let _ = r.u8() ?? 0u8; let _ = r.u8() ?? 0u8; let _ = r.u64() ?? 0u64 }
-        } else if op == web.OP_ADOPT_EL {
+        } else if op == web.internal.OP_ADOPT_EL {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32
             skip_sref(mut r); let _ = r.u64() ?? 0u64
-        } else if op == web.OP_ADOPT_TEXT {
+        } else if op == web.internal.OP_ADOPT_TEXT {
             let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; let _ = r.u32() ?? 0u32; skip_sref(mut r)
-        } else if op == web.OP_NEED_FRAME || op == web.OP_CMD_ROUTE_SUB {
+        } else if op == web.internal.OP_NEED_FRAME || op == web.internal.OP_CMD_ROUTE_SUB {
             let _ = r.u8() ?? 0u8
-        } else if op == web.OP_CLEAR_ROOT || op == web.OP_NEED_COMMIT {
+        } else if op == web.internal.OP_CLEAR_ROOT || op == web.internal.OP_NEED_COMMIT {
         } else {
             break
         }
@@ -67,21 +67,11 @@ priv fn send(mut s: State, move msg: Msg) -> web.Cmds<Msg> {
 }
 
 priv fn html(s: State) -> str {
-    let v = web.View.from_core<Msg>(web.ViewCore.new_ssr(2048u64))
-    draw(s, mut v)
-    let web.View { core, routed: _ } = v
-    core.into_ssr_html()
+    web.render_view<Msg> { v => draw(s, mut v) }
 }
 
-priv fn render_tree(s: State) -> web.Tree {
-    let v = web.View.from_core<Msg>(web.ViewCore.new_render(web.Store.new(), false))
-    draw(s, mut v)
-    let web.View { core, routed: _ } = v
-    core.tree
-}
-
-priv fn ok_reply(body: str) -> Result<web.Reply, web.FetchErr> {
-    .Ok(web.Reply { status: 200u16, headers: [], body: std.bytes.of_str(body) })
+priv fn ok_reply(body: str) -> Result<web.Response, web.NetError> {
+    .Ok(web.Response { status: 200u16, headers: [], body: std.bytes.of_str(body) })
 }
 
 priv fn repeat_x(count: u64) -> str {
@@ -113,21 +103,18 @@ test "navigation and on_route follow history and skip redundant route echoes" {
     let s = State.open("path=/&seed=3")
     let c1 = send(mut s, .Go(.Detail(2u64)))
     assert s.route == Route.Detail(2u64)
-    assert c1.host.len() == 1u64
-    assert c1.host[0u64].kind == 4u8
-    assert c1.host[0u64].url == "/items/2"
-    assert !c1.host[0u64].flag
+    assert web.internal.host_cmd_count(c1) == 1u64
+    let navs = web.internal.navigations(c1)
+    assert navs.len() == 1u64 && navs[0u64] == ("/items/2", false)
 
     // Echoing the current route (e.g. from c.navigate) skips redraw and keeps notices.
     s.notice = "Keep me"
     let c2 = send(mut s, .Routed(.Detail(2u64)))
-    assert c2.skip
+    assert c2.is_skip_draw()
     assert s.notice == "Keep me"
 
     // Route pass via `v.on_route` decodes `/` back into `Msg.Routed(.List)`.
-    let rv = web.View.from_core<Msg>(web.ViewCore.new_route(web.Store.new(), .Route, std.bytes.of_str("/")))
-    draw(s, mut rv)
-    let web.View { core: _, routed } = rv
+    let routed = web.internal.route_path<Msg>("/") { v => draw(s, mut v) }
     assert routed.len() == 1u64
     for m in move routed { let _ = send(mut s, move m) }
     assert s.route == Route.List
@@ -142,13 +129,14 @@ test "auth gate covers routes and every mutation" {
     assert s.route == Route.Login && !s.errors.user.is_empty()
     let c_in = send(mut s, .SignIn(web.Form.from_urlencoded("user=dax")))
     assert s.route == Route.New && s.user == "dax"
-    assert c_in.host.len() == 1u64 && c_in.host[0u64].flag
+    let in_navs = web.internal.navigations(c_in)
+    assert web.internal.host_cmd_count(c_in) == 1u64 && in_navs.len() == 1u64 && in_navs[0u64].1
 
     let _ = send(mut s, .SignOut)
     assert s.route == Route.Login && s.return_to == Route.New
     let c_gate = send(mut s, .Routed(.New))
     assert s.route == Route.Login
-    assert c_gate.host.len() == 1u64 && c_gate.host[0u64].url == "/login" && c_gate.host[0u64].flag
+    assert web.internal.host_cmd_count(c_gate) == 1u64 && web.internal.navigations(c_gate) == [("/login", true)]
 
     // Messages for buttons a signed-out page never draws still change nothing.
     let anon = State.open("path=/&seed=3")
@@ -178,7 +166,7 @@ test "create form reports errors, keeps input, and opens the new task" {
     assert s.items[3u64].priority == 2u32
     assert s.errors.is_empty() && s.draft.title.is_empty()
     assert s.notice == "Created task 4."
-    assert c.host.len() == 1u64 && c.host[0u64].url == "/items/4"
+    assert web.internal.host_cmd_count(c) == 1u64 && web.internal.navigations(c) == [("/items/4", false)]
 }
 
 test "rejected keystrokes keep the old value and record field errors" {
@@ -220,10 +208,8 @@ test "load shows errors, retries, and ignores replies to older attempts" {
     let s = State.open("path=/&user=dax")
     let mc = web.Cmds.new<Msg>()
     on_mount(mut s, web.Env {}, mut mc)
-    assert mc.host.len() == 1u64
-    assert mc.host[0u64].kind == 1u8
-    assert mc.host[0u64].key == "load-1"
-    assert mc.host[0u64].url == "/api/items"
+    assert web.internal.host_cmd_count(mc) == 1u64
+    assert web.internal.fetches(mc) == [("load-1", "/api/items")]
     assert html(s).contains("Loading tasks...")
 
     // Creating now would be lost when the reply replaces the list, so it is refused.
@@ -236,9 +222,9 @@ test "load shows errors, retries, and ignores replies to older attempts" {
 
     let rc = send(mut s, .Retry)
     assert s.load is .Pending
-    assert rc.host.len() == 1u64 && rc.host[0u64].key == "load-2"
+    assert web.internal.host_cmd_count(rc) == 1u64 && web.internal.fetches(rc) == [("load-2", "/api/items")]
     let stale = send(mut s, .Loaded(1u32, ok_reply("id=1&title=Stale&priority=1&status=open")))
-    assert stale.skip
+    assert stale.is_skip_draw()
     assert s.load is .Pending && s.items.is_empty()
 
     let _ = send(mut s, .Loaded(2u32, .Err(.Status(503u16, "busy"))))
@@ -255,9 +241,7 @@ test "load shows errors, retries, and ignores replies to older attempts" {
     fw.u8(1u8)
     fw.u16(200u16)
     fw.bytes(std.bytes.of_str(body))
-    let fv = web.View.from_core<Msg>(web.ViewCore.new_route(web.Store.new(), .Fetch { key: "load-4" }, fw.into_vec()))
-    draw(s, mut fv)
-    let web.View { core: _, routed } = fv
+    let routed = web.internal.route_fetch<Msg>("load-4", fw.into_vec()) { v => draw(s, mut v) }
     assert routed.len() == 1u64
     for m in move routed { let _ = send(mut s, move m) }
     assert s.load == LoadState.Ready(2u64)
@@ -272,7 +256,7 @@ test "inline edit commits on enter and blur, cancels on escape, and refuses blan
 
     let _ = send(mut s, .EditInput("Renamed"))
     let ck = send(mut s, .EditKey("d"))
-    assert ck.skip
+    assert ck.is_skip_draw()
     assert s.items[1u64].title == "Task 2"
     let _ = send(mut s, .EditKey("Enter"))
     assert s.items[1u64].title == "Renamed" && s.items[1u64].rev == 2u64
@@ -297,45 +281,38 @@ test "inline edit commits on enter and blur, cancels on escape, and refuses blan
 
 test "one thousand rows patch only the rows that changed" {
     let s = State.open("path=/&seed=1000&user=dax")
-    let rec = web.Reconciler.new()
-    let o0 = web.OpBuf.new()
-    rec.commit(render_tree(s), mut o0)
+    let rec = web.internal.DiffHarness.new()
+    let _ = rec.commit<Msg> { v => draw(s, mut v) }
 
     // Prepend: at most one 7-element row (or one cloned template), placed with a single insert.
     let _ = send(mut s, .Create(web.Form.from_urlencoded("title=Newest&priority=1")))
     assert s.items.len() == 1001u64
-    let o1 = web.OpBuf.new()
-    rec.commit(render_tree(s), mut o1)
-    let p1 = o1.encode()
-    let creates = count_op(p1, web.OP_CREATE_EL)
-    let clones = count_op(p1, web.OP_CLONE_SEQ)
+    let p1 = rec.commit<Msg> { v => draw(s, mut v) }
+    let creates = count_op(p1, web.internal.OP_CREATE_EL)
+    let clones = count_op(p1, web.internal.OP_CLONE_SEQ)
     assert creates <= 7u32 && (creates > 0u32 || clones == 1u32)
-    assert count_op(p1, web.OP_INSERT_BEFORE) == 1u32
-    assert count_op(p1, web.OP_REMOVE) == 0u32
+    assert count_op(p1, web.internal.OP_INSERT_BEFORE) == 1u32
+    assert count_op(p1, web.internal.OP_REMOVE) == 0u32
 
     // Delete the first, a middle, and the last row on screen.
     let doomed: [u64; 3] = [1001u64, 500u64, 1u64]
     for k in 0u64..3u64 {
         let _ = send(mut s, .Delete(doomed[k]))
-        let od = web.OpBuf.new()
-        rec.commit(render_tree(s), mut od)
-        let pd = od.encode()
-        assert count_op(pd, web.OP_REMOVE) == 1u32
-        assert count_op(pd, web.OP_CREATE_EL) == 0u32
-        assert count_op(pd, web.OP_CLONE_SEQ) == 0u32
-        assert count_op(pd, web.OP_INSERT_BEFORE) == 0u32
+        let pd = rec.commit<Msg> { v => draw(s, mut v) }
+        assert count_op(pd, web.internal.OP_REMOVE) == 1u32
+        assert count_op(pd, web.internal.OP_CREATE_EL) == 0u32
+        assert count_op(pd, web.internal.OP_CLONE_SEQ) == 0u32
+        assert count_op(pd, web.internal.OP_INSERT_BEFORE) == 0u32
     }
     assert s.items.len() == 998u64
     assert find_item(s, 500u64).is_none()
 
     // Task 2 starts in progress; updating its status creates or removes no elements.
     let _ = send(mut s, .SetStatus(2u64, .Done))
-    let os = web.OpBuf.new()
-    rec.commit(render_tree(s), mut os)
-    let ps = os.encode()
-    assert count_op(ps, web.OP_CREATE_EL) == 0u32
-    assert count_op(ps, web.OP_CLONE_SEQ) == 0u32
-    assert count_op(ps, web.OP_REMOVE) == 0u32
+    let ps = rec.commit<Msg> { v => draw(s, mut v) }
+    assert count_op(ps, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(ps, web.internal.OP_CLONE_SEQ) == 0u32
+    assert count_op(ps, web.internal.OP_REMOVE) == 0u32
     assert s.items[0u64].status == Status.Done
 }
 
@@ -368,21 +345,21 @@ test "wire round-trip and bw_call adopt without creating elements" {
 
     let empty: [u8; 0] = []
     let scratch: [u8; 8192] = [0u8; 8192]
-    let h = bw_call(web.ABI_INIT, 0u64, 0u32, empty, mut scratch)
+    let h = bw_call(web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
 
     let ow = web.WireOut.new()
     ow.str("crud")
     ow.u8(0u8)
     ow.bytes(prop_bytes)
-    let _ = bw_call(web.ABI_OPEN, h, 1u32, ow.into_vec(), mut scratch)
+    let _ = bw_call(web.internal.HOST_OPEN, h, 1u32, ow.into_vec(), mut scratch)
 
-    let n = bw_call(web.ABI_ADOPT, h, 1u32, empty, mut scratch)
+    let n = bw_call(web.internal.HOST_ADOPT, h, 1u32, empty, mut scratch)
     assert n <= scratch.len()
     let adopt = Vec.with_capacity<u8>(n)
     for i in 0..n { adopt.push(scratch[i]) }
-    assert count_op(adopt, web.OP_CREATE_EL) == 0u32
-    assert count_op(adopt, web.OP_CREATE_TEXT) == 0u32
-    assert count_op(adopt, web.OP_ADOPT_EL) > 0u32
+    assert count_op(adopt, web.internal.OP_CREATE_EL) == 0u32
+    assert count_op(adopt, web.internal.OP_CREATE_TEXT) == 0u32
+    assert count_op(adopt, web.internal.OP_ADOPT_EL) > 0u32
 
-    let _ = bw_call(web.ABI_CLOSE, h, 1u32, empty, mut scratch)
+    let _ = bw_call(web.internal.HOST_CLOSE, h, 1u32, empty, mut scratch)
 }

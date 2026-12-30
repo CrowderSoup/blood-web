@@ -1,7 +1,7 @@
 /// Compact open-addressing `u64 -> u64` hash map (splitmix64 + linear probing
 /// with backward-shift deletion). Avoids pulling `std.Map` and BLAKE3 into
 /// freestanding WASM islands while remaining `std.Storable` and `O(1)`.
-namespace web
+namespace web.internal
 
 pub struct U64Map {
     priv keys: Vec<u64>

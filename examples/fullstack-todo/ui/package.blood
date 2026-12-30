@@ -1,4 +1,4 @@
-/// Shared `caps: []` v4 Part: SSR on native, hydrated on zero-import wasm32-unknown-unknown.
+/// Shared `caps: []` v4 App: SSR on native, hydrated on zero-import wasm32-unknown-unknown.
 Package {
     name: "todo.ui"
     src: "."

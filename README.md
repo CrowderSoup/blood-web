@@ -13,15 +13,15 @@ A web framework for [Blood](https://github.com/anomalyco/blood) (`v4`, Blood `0.
 
 | Feature | How |
 | --- | --- |
-| Static sites | `web_build.Site`: hashed assets, Tier 0/1/2 script tags, sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
+| Static sites | `web.build.Site`: hashed assets, Tier 0/1/2 script tags, sitemap, `robots.txt`, `_headers`, `build-manifest.json` |
 | Direct-to-bytes SSR + HTTP | `web.page_bytes` / `web.page` (`SsrSink`), `web.http` (gzip SSR, precompressed `.br`/`.gz` static serving, SSE, CSRF) |
 | Zero-marker hydration | `View.island` renders with the island's own `draw`; the client adopts server DOM nodes in place |
 | Automatic tiers | Tier 0: **0 B JS, 0 B WASM**. Tier 1 (tabs, copy, toggle, theme): `blood-tap.min.js`, **0 B WASM**. Tier 2: `blood-boot.min.js` + lazy `motion`/`net` chunks + WASM |
 | Fast reconciler | 56 B flat-arena `Tree`, boxed live state (`std.hot`), `BWOP` v4 single-decode UTF-16 string arena, prefix/suffix scan, `O(M log M)` LIS, automatic template cloning, and opt-in `View.memo` |
-| VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `TplBuilder`, `SlotTpl`, `SlotList`, `SlotBranch`, and `web.slots.serve` (zero dependency on `View`/`Reconciler`) |
+| VDOM-free escape hatch | `pkg/web/slots` (`web.slots`): `Template.Builder`, `Template`, `List`, `Branch`, and `web.slots.dispatch` (zero dependency on `View`/`Reconciler`) |
 | Motion, net, and SSE | Dirty-spring motion (`View.spring`, `View.follow`, `View.show`, `View.presence`, `Num`), `v.load` / `v.on_fetch` / `c.fetch`, `v.on_route`, `web.net.events` |
 | Dev server + HMR | `pkg/web/dev` + `js/blood-dev.js`: state-preserving WASM, CSS, and server hot reload |
-| Graphics, audio, and edge | `Canvas2d`, `GpuBuf`, `AudioBuf` (`Cmds.{canvas2d,gpu,audio}`), and Cloudflare Worker adapter (`WorkerReq` / `WorkerAction`) |
+| Graphics, audio, and edge | `Canvas2d`, `GpuBuffer`, `AudioBuffer` (`Cmds.{canvas2d,gpu,audio}`), and Cloudflare Worker adapter (`web.worker.Request` / `web.worker.Response`) |
 
 ## Measured sizes
 
@@ -45,12 +45,12 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 
 | Module | Raw | Gzip (-9) | Brotli (-11) | `wasm-opt -Oz` Brotli (-11) |
 | --- | ---: | ---: | ---: | ---: |
-| `counter.wasm` (`web.abi.serve_lite`) | 87,069 B | 36,659 B | **31,593 B** | **30,551 B** |
-| `todo-mini.wasm` (`web.abi.serve_lite`, keyed list + forms) | 116,882 B | 48,634 B | **41,390 B** | **37,880 B** |
-| `crud.wasm` (`web.abi.serve`, routes, auth, forms, 1k rows) | 211,237 B | 84,414 B | **70,555 B** | **68,533 B** |
+| `counter.wasm` (`web.host.dispatch_bare`) | 87,069 B | 36,659 B | **31,593 B** | **30,551 B** |
+| `todo-mini.wasm` (`web.host.dispatch_bare`, keyed list + forms) | 116,882 B | 48,634 B | **41,390 B** | **37,880 B** |
+| `crud.wasm` (`web.host.dispatch`, routes, auth, forms, 1k rows) | 211,237 B | 84,414 B | **70,555 B** | **68,533 B** |
 | `todo.release.wasm` (full-stack To-Do showcase) | 274,069 B | 110,137 B | **90,916 B** | **86,655 B** |
 
-`web.abi.serve_lite` is for single-`Part` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/shortcut effects. For tiny standalone islands (~16 KiB Brotli) or large flat keyed lists, use `pkg/web/slots` (`web.slots.serve`).
+`web.host.dispatch_bare` is for single-`App` production islands that do not need HMR snapshot/restore, springs, or `net`/SSE/timer/shortcut effects. For tiny standalone islands (~16 KiB Brotli) or large flat keyed lists, use `pkg/web/slots` (`web.slots.dispatch`).
 
 `examples/landing` shows all three tiers on one site:
 
@@ -62,11 +62,11 @@ Measured Dec 29, 2026 (`bun scripts/sizes.mjs`, Blood `0.0.26`, `--opt z --lto f
 
 ## Layout
 
-- `pkg/web/` (`caps: []`, no `unsafe`, native and `wasm32`) — `Part`, `View`, `Cmds`, `Wire`, `Store`, `Tree`, `Reconciler`, `View.memo`, `SsrSink`, `OpBuf` (`BWOP` v4), `U64Map`, `abi` (`serve` / `serve_lite`), `safe`, `canvas2d`, `gpu`, `audio`, `worker`
-- `pkg/web/slots/` (`caps: []`, no `unsafe`) — standalone VDOM-free `TplBuilder`, `SlotTpl`, `SlotList`, `SlotBranch`, `web.slots.serve`
+- `pkg/web/` (`caps: []`, no `unsafe`, native and `wasm32`) — `App`, `View`, `Cmds`, `Wire`, `Store`, `Tree`, `Reconciler`, `View.memo`, `SsrSink`, `OpBuffer` (`BWOP` v4), `U64Map`, `host` (`dispatch` / `dispatch_all` / `dispatch_bare`), `safe`, `canvas2d`, `gpu`, `audio`, `worker`
+- `pkg/web/slots/` (`caps: []`, no `unsafe`) — standalone VDOM-free `Template.Builder`, `Template`, `List`, `Branch`, `web.slots.dispatch`
 - `pkg/web/http/` — HTTP server helpers (SSR bytes/gzip, precompressed `.br`/`.gz` static files, SSE, CSRF)
 - `pkg/web/dev/` — dev supervisor with WASM, CSS, and server hot reload
-- `pkg/web_build/` — static site builder (`Site`) and `rewrite_css_urls`
+- `pkg/web/build/` — static site builder (`Site`) and `rewrite_css_urls`
 - `js/` — dependency-free runtime, minified bundles, `test-v4.mjs`, `test-worker.mjs`, `test.mjs`, and `serve.mjs` (legacy v1 `blood-dom.js` remains on disk alongside `examples/blood-lang`)
 - `examples/`
   - `counter/`, `todo/` (package `todo_mini`), `crud/` — standalone islands and SPA examples

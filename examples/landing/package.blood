@@ -1,4 +1,4 @@
-/// Example multi-page Anomaly landing page built with `pkg/web` and `pkg/web_build`.
+/// Example multi-page Anomaly landing page built with `pkg/web` and `pkg/web/build`.
 Package {
     name: "landing"
     src: "."
@@ -8,7 +8,7 @@ Package {
     test_caps: []
     deps: [
         Dep { name: "web" }
-        Dep { name: "web_build", caps: [.Fs, .Stdio] }
+        Dep { name: "web.build", caps: [.Fs, .Stdio] }
         Dep { name: "counter" }
     ]
 }

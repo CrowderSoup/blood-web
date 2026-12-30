@@ -1,5 +1,5 @@
-/// Unit tests for BWC2 (`Canvas2d`), BWGL (`GpuBuf`), BWAU (`AudioBuf` + synth helpers),
-/// and the edge worker wire contract (`WorkerReq` / `WorkerAction`).
+/// Unit tests for BWC2 (`Canvas2d`), BWGL (`GpuBuffer`), BWAU (`AudioBuffer` + synth helpers),
+/// and the edge worker wire contract (`web.worker.Request` / `web.worker.Response`).
 namespace web
 
 test "BWC2, BWGL, and BWAU frame headers and clear" {
@@ -15,7 +15,7 @@ test "BWC2, BWGL, and BWAU frame headers and clear" {
     c.clear()
     assert c.is_empty()
 
-    let g = GpuBuf.new()
+    let g = GpuBuffer.new()
     assert g.is_empty()
     g.resize(320.0, 200.0, 2.0)
     g.create_frag_program(1u32, "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main(){o=vec4(1.0);}")
@@ -32,7 +32,7 @@ test "BWC2, BWGL, and BWAU frame headers and clear" {
 
     let pcm = synth_click(880.0, 0.4)
     assert pcm.len() > 400u64
-    let a = AudioBuf.new()
+    let a = AudioBuffer.new()
     assert a.is_empty()
     a.unlock()
     a.load_pcm_f32(1u32, 48000u32, 1u16, pcm)
@@ -69,46 +69,46 @@ test "synth helpers produce bounded and deterministic PCM" {
     }
 }
 
-test "WorkerReq.parse and WorkerAction.encode round-trip" {
+test "web.worker.Request.parse and web.worker.Response.encode round-trip" {
     let raw = "GET\nhttps://blood-lang.org/api/stars\nblood-lang.org\n/api/stars\n\nblood-lang.org\n0\nUser-Agent: test\n\nhello"
-    let req = WorkerReq.parse(raw)
+    let req = web.worker.Request.parse(raw)
     assert req.method == "GET"
     assert req.path == "/api/stars"
     assert !req.any_host
     assert (req.header("user-agent") ?? "") == "test"
     assert req.body == "hello"
 
-    let redir = WorkerAction.redirect(301u16, "https://blood-lang.org/").encode()
+    let redir = web.worker.Response.redirect(301u16, "https://blood-lang.org/").encode()
     assert redir.starts_with("REDIRECT 301 https://blood-lang.org/\n")
-    let js = WorkerAction.json(200u16, "{\"ok\":true}").encode()
+    let js = web.worker.Response.json(200u16, "{\"ok\":true}").encode()
     assert js.starts_with("REPLY 200\n")
     assert js.contains("{\"ok\":true}")
 }
 
-test "WorkerAction.ReplyBytes and Stream encoding" {
-    let png = WorkerAction.bytes(200u16, "image/png", [0u8, 255u8, 10u8, 128u8]).encode()
+test "web.worker.Response.ReplyBytes and Stream encoding" {
+    let png = web.worker.Response.bytes(200u16, "image/png", [0u8, 255u8, 10u8, 128u8]).encode()
     assert png == "REPLY_B64 200\nH:content-type:image/png\n\nAP8KgA=="
 
-    let sse = WorkerAction.sse(3u32, "data: hi\n\n", 250u32).encode()
+    let sse = web.worker.Response.sse(3u32, "data: hi\n\n", 250u32).encode()
     assert sse.starts_with("STREAM 3 200 250\nH:content-type:text/event-stream\n")
     assert sse.ends_with("\n\ndata: hi\n\n")
 }
 
-test "WorkerAction.encode keeps head and header fields on single lines" {
-    let hs: Vec<Header> = [
-        Header.new("x-ok", "1"),
-        Header.new("x-bad\nname", "2"),
-        Header.new("x:colon", "3"),
-        Header.new("x-val", "a\r\nH:x-extra:1"),
-        Header.new("", "empty"),
+test "web.worker.Response.encode keeps head and header fields on single lines" {
+    let hs: Vec<web.worker.Header> = [
+        web.worker.Header.new("x-ok", "1"),
+        web.worker.Header.new("x-bad\nname", "2"),
+        web.worker.Header.new("x:colon", "3"),
+        web.worker.Header.new("x-val", "a\r\nH:x-extra:1"),
+        web.worker.Header.new("", "empty"),
     ]
-    let rep = WorkerAction.Reply { status: 200u16, headers: move hs, body: "line1\nline2" }.encode()
+    let rep = web.worker.Response.Reply { status: 200u16, headers: move hs, body: "line1\nline2" }.encode()
     assert rep == "REPLY 200\nH:x-ok:1\n\nline1\nline2"
 
-    let redir = WorkerAction.redirect(302u16, "https://example.test/a\r\nH:x:1").encode()
+    let redir = web.worker.Response.redirect(302u16, "https://example.test/a\r\nH:x:1").encode()
     assert redir == "REDIRECT 302 https://example.test/aH:x:1\n\n"
 
-    let f = WorkerAction.Fetch {
+    let f = web.worker.Response.Fetch {
         req_id: 1u32,
         url: "https://example.test/p\nH:x:1",
         method: "GET /x\r\n",
