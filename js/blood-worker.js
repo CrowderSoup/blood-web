@@ -13,6 +13,8 @@ const MAX_CACHE_ENTRIES = 32;
 const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_STALE_MS = 86_400_000;
 const MAX_RETRY_ENTRIES = 128;
+const DEFAULT_MAX_IDLE_INSTANCES = 16;
+const DEFAULT_MAX_IDLE_INSTANCE_BYTES = 16 * 1024 * 1024;
 
 class BodyTooLargeError extends Error {
   constructor(msg = "payload too large") {
@@ -92,8 +94,14 @@ function checkContentLength(msg, maxBytes) {
   }
 }
 
+const NO_BYTES = new Uint8Array(0);
+
 async function readBoundedText(bodyOrMsg, maxBytes) {
-  if (!bodyOrMsg) return "";
+  return td.decode(await readBoundedBytes(bodyOrMsg, maxBytes));
+}
+
+async function readBoundedBytes(bodyOrMsg, maxBytes) {
+  if (!bodyOrMsg) return NO_BYTES;
   checkContentLength(bodyOrMsg, maxBytes);
   const stream = typeof bodyOrMsg.getReader === "function"
     ? bodyOrMsg
@@ -117,22 +125,22 @@ async function readBoundedText(bodyOrMsg, maxBytes) {
     } finally {
       try { reader.releaseLock(); } catch {}
     }
-    if (total === 0) return "";
-    if (chunks.length === 1) return td.decode(chunks[0]);
+    if (total === 0) return NO_BYTES;
+    if (chunks.length === 1) return chunks[0];
     const buf = new Uint8Array(total);
     let off = 0;
     for (const ch of chunks) {
       buf.set(ch, off);
       off += ch.byteLength;
     }
-    return td.decode(buf);
+    return buf;
   }
   if (typeof bodyOrMsg.text === "function") {
-    const text = await bodyOrMsg.text();
-    if (te.encode(text).byteLength > maxBytes) throw new BodyTooLargeError();
-    return text;
+    const bytes = te.encode(await bodyOrMsg.text());
+    if (bytes.byteLength > maxBytes) throw new BodyTooLargeError();
+    return bytes;
   }
-  return "";
+  return NO_BYTES;
 }
 
 export function encodeWorkerReq(method, url, headers, body, env = {}) {
@@ -341,7 +349,7 @@ function setRetryAt(cacheState, key, deadline, now) {
   cacheState.retryAt.set(key, deadline);
 }
 
-async function runFetchAction(action, env, ctx, bodyText, runtime) {
+async function runFetchAction(action, env, ctx, reqBody, runtime) {
   const h = pairsToHeaders(action.headers);
   const bearerEnv = h.get("x-bw-bearer-env");
   const authTtlRaw = h.get("x-bw-auth-ttl");
@@ -385,7 +393,7 @@ async function runFetchAction(action, env, ctx, bodyText, runtime) {
       const res = await fetch(action.url, {
         method: action.method,
         headers: h,
-        body: hasBody ? bodyText : undefined,
+        body: hasBody ? reqBody : undefined,
         redirect: "manual",
         signal: makeSignal(),
       });
@@ -600,13 +608,13 @@ function callOut(ex, fn) {
   }
 }
 
-function callResume(ex, handle, reqId, status, bodyBytes) {
+async function callResume(ex, handle, reqId, status, bodyBytes) {
   const body = alloc(ex, bodyBytes);
   let cap = 8192;
   let ptr = 0;
   try {
     ptr = wasmAlloc(ex, cap);
-    let need = ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap) >>> 0;
+    let need = (await ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap)) >>> 0;
     while (need > cap) {
       ex.blood_free(ptr, cap);
       ptr = 0;
@@ -614,9 +622,13 @@ function callResume(ex, handle, reqId, status, bodyBytes) {
       ptr = wasmAlloc(ex, cap);
       need = ex.bw_http_flush
         ? ex.bw_http_flush(handle, ptr, cap) >>> 0
-        : ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap) >>> 0;
+        : (await ex.bw_http_resume(handle, reqId, status, body.ptr, body.len, ptr, cap)) >>> 0;
     }
     return new Uint8Array(ex.memory.buffer, ptr, need).slice();
+  } catch (e) {
+    // A pooled instance that trapped is dropped as it is.
+    if (ex.pooled) { ex.pooled = false; ptr = 0; body.ptr = 0; }
+    throw e;
   } finally {
     if (ptr) ex.blood_free(ptr, cap);
     free(ex, body);
@@ -624,23 +636,25 @@ function callResume(ex, handle, reqId, status, bodyBytes) {
 }
 
 function closeHandle(ex, handle) {
+  if (ex.pooled === false) return;
   if (typeof ex.bw_http_close === "function") ex.bw_http_close(handle);
+  if (ex.pooled) ex.release();
 }
 
 // Runs FETCH steps until the handler returns an action the caller has to act on.
-async function settle(ex, handle, bytes, env, ctx, bodyText, runtime) {
+async function settle(ex, handle, bytes, env, ctx, reqBody, runtime) {
   for (let step = 0; step < MAX_STEPS; step++) {
     const action = decodeWorkerAction(bytes);
     if (action.kind !== "FETCH") return action;
-    const res = await runFetchAction(action, env, ctx, bodyText, runtime);
-    bytes = callResume(ex, handle, action.reqId, res.status, te.encode(res.body));
+    const res = await runFetchAction(action, env, ctx, reqBody, runtime);
+    bytes = await callResume(ex, handle, action.reqId, res.status, te.encode(res.body));
   }
   throw new Error("blood-worker: too many fetch steps");
 }
 
 // Pulls one chunk per STREAM step. The handle stays open until the handler ends the stream with a
 // REPLY, a step fails, or the client disconnects.
-function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
+function streamBody(ex, handle, first, env, ctx, reqBody, runtime) {
   const none = new Uint8Array(0);
   let action = first;
   let open = true;
@@ -662,7 +676,7 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
         for (;;) {
           await new Promise((resolve) => { wake = resolve; setTimeout(resolve, action.delayMs); });
           if (!open) return;
-          action = await settle(ex, handle, callResume(ex, handle, action.reqId, 200, none), env, ctx, bodyText, runtime);
+          action = await settle(ex, handle, await callResume(ex, handle, action.reqId, 200, none), env, ctx, reqBody, runtime);
           if (!open) return;
           if (action.kind !== "STREAM" && action.kind !== "REPLY") {
             throw new Error(`blood-worker: ${action.kind} cannot follow STREAM`);
@@ -689,7 +703,7 @@ function streamBody(ex, handle, first, env, ctx, bodyText, runtime) {
   }, { highWaterMark: 0 });
 }
 
-async function invoke(ex, inBuf, env, ctx, bodyText, runtime) {
+async function invoke(ex, inBuf, env, ctx, reqBody, runtime) {
   if (typeof ex.bw_http_start === "function" && typeof ex.bw_http_resume === "function") {
     let handle;
     try {
@@ -699,9 +713,9 @@ async function invoke(ex, inBuf, env, ctx, bodyText, runtime) {
     }
     let streaming = false;
     try {
-      const action = await settle(ex, handle, callResume(ex, handle, 0, 0, new Uint8Array(0)), env, ctx, bodyText, runtime);
+      const action = await settle(ex, handle, await callResume(ex, handle, 0, 0, NO_BYTES), env, ctx, reqBody, runtime);
       if (action.kind === "STREAM") {
-        action.stream = streamBody(ex, handle, action, env, ctx, bodyText, runtime);
+        action.stream = streamBody(ex, handle, action, env, ctx, reqBody, runtime);
         streaming = true;
       }
       return action;
@@ -709,7 +723,8 @@ async function invoke(ex, inBuf, env, ctx, bodyText, runtime) {
       if (!streaming) closeHandle(ex, handle);
     }
   }
-  if (typeof ex.bw_http_handle === "function") {
+  // `callOut` calls again when the reply is larger than its buffer, which would repeat host calls.
+  if (typeof ex.bw_http_handle === "function" && ex.pooled === undefined) {
     let out;
     try {
       out = callOut(ex, (ptr, cap) => ex.bw_http_handle(inBuf.ptr, inBuf.len, ptr, cap));
@@ -722,11 +737,12 @@ async function invoke(ex, inBuf, env, ctx, bodyText, runtime) {
   throw new Error("blood-worker: missing bw_http_handle or bw_http_start/bw_http_resume");
 }
 
-async function materialize(action, request, env, bodyText) {
+async function materialize(action, request, env, reqBody) {
   if (action.kind === "REPLY") {
     const h = pairsToHeaders(action.headers);
     const noBody = request.method === "HEAD" || action.status === 204 || action.status === 205 || action.status === 304 || action.status < 200;
-    return new Response(noBody ? null : action.body, { status: action.status, headers: h });
+    // An empty string would still get a content-type of its own.
+    return new Response(noBody || action.body.length === 0 ? null : action.body, { status: action.status, headers: h });
   }
   if (action.kind === "STREAM") {
     if (!action.stream) throw new Error("blood-worker: STREAM needs bw_http_start and bw_http_resume");
@@ -738,14 +754,14 @@ async function materialize(action, request, env, bodyText) {
   if (action.kind === "PROXY") {
     const h = pairsToHeaders(action.headers);
     const hasBody = action.method !== "GET" && action.method !== "HEAD";
-    const up = await fetch(action.url, { method: action.method, headers: h, body: hasBody ? bodyText : undefined });
+    const up = await fetch(action.url, { method: action.method, headers: h, body: hasBody ? reqBody : undefined });
     if (!up.ok) return new Response("bad gateway", { status: 502 });
     return new Response(up.body, { status: up.status, headers: pairsToHeaders(action.respHeaders) });
   }
   if (action.kind === "ASSET") {
     if (!env.ASSETS || typeof env.ASSETS.fetch !== "function") return new Response("not found", { status: 404 });
     const assetReq = request.method !== "GET" && request.method !== "HEAD"
-      ? new Request(request.url, { method: request.method, headers: request.headers, body: bodyText })
+      ? new Request(request.url, { method: request.method, headers: request.headers, body: reqBody })
       : request;
     const res = await env.ASSETS.fetch(assetReq);
     const h = pairsToHeaders(action.headers, new Headers(res.headers), false);
@@ -791,6 +807,30 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   const maxFetchBytes = positiveLimit(options && options.maxFetchBytes, DEFAULT_MAX_FETCH_BYTES);
   const cacheState = { lastGood: new Map(), lastGoodBytes: 0, inflight: new Map(), retryAt: new Map() };
   const runtime = { cacheState, maxFetchBytes };
+  // `imports(slot)` gives a module its own host functions; `slot.request`, `slot.env` and `slot.ctx`
+  // are those of the request the instance is working on. An import wrapped in
+  // `WebAssembly.Suspending` may wait. Suspended stacks can't share one linear memory, so every
+  // request in flight gets an instance to itself, and idle ones are used again.
+  const makeImports = options && typeof options.imports === "function" ? options.imports : null;
+  const maxIdle = nonNegativeLimit(options && options.maxIdleInstances, DEFAULT_MAX_IDLE_INSTANCES);
+  const maxIdleBytes = positiveLimit(options && options.maxIdleInstanceBytes, DEFAULT_MAX_IDLE_INSTANCE_BYTES);
+  const idle = [];
+  let compiled = null;
+  const takeInstance = async () => {
+    if (idle.length > 0) return idle.pop();
+    const mod = await (compiled ??= loadModule(wasmModuleOrBytes));
+    const slot = { exports: null, request: null, env: null, ctx: null };
+    const raw = (await WebAssembly.instantiate(mod, makeImports(slot))).exports;
+    if (raw.__wasm_call_ctors) raw.__wasm_call_ctors();
+    slot.exports = raw;
+    const ex = { ...raw, slot, pooled: true };
+    if (raw.bw_http_resume) ex.bw_http_resume = WebAssembly.promising(raw.bw_http_resume);
+    ex.release = () => {
+      slot.request = slot.env = slot.ctx = null;
+      if (idle.length < maxIdle && raw.memory.buffer.byteLength <= maxIdleBytes) idle.push(ex);
+    };
+    return ex;
+  };
   const ready = () => {
     if (ex) return Promise.resolve(ex);
     if (!booting) {
@@ -809,25 +849,32 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   };
   return {
     async fetch(request, env = {}, ctx) {
-      const e = await ready();
       const maxReqBytes = optMaxReq !== null
         ? optMaxReq
         : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
-      let bodyText = "";
+      let body = NO_BYTES;
       if (request.method !== "GET" && request.method !== "HEAD") {
         try {
-          bodyText = await readBoundedText(request, maxReqBytes);
+          body = await readBoundedBytes(request, maxReqBytes);
         } catch (err) {
           if (err instanceof BodyTooLargeError) return new Response("payload too large", { status: 413 });
           throw err;
         }
       }
-      const reqBytes = te.encode(encodeWorkerReq(request.method, request.url, request.headers, bodyText, env));
+      const head = te.encode(encodeWorkerReq(request.method, request.url, request.headers, "", env));
+      let reqBytes = head;
+      if (body.byteLength > 0) {
+        reqBytes = new Uint8Array(head.byteLength + body.byteLength);
+        reqBytes.set(head);
+        reqBytes.set(body, head.byteLength);
+      }
+      const e = makeImports ? await takeInstance() : await ready();
+      if (makeImports) Object.assign(e.slot, { request, env, ctx });
       let inBuf = null;
       try {
         inBuf = alloc(e, reqBytes);
-        const action = await invoke(e, inBuf, env, ctx, bodyText, runtime);
-        return await materialize(action, request, env, bodyText);
+        const action = await invoke(e, inBuf, env, ctx, body, runtime);
+        return await materialize(action, request, env, body);
       } catch (err) {
         if (err instanceof WasmAllocError) return new Response("service unavailable", { status: 503 });
         throw err;

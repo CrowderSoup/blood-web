@@ -391,6 +391,97 @@ async function runSuite(modPath) {
   }
 }
 
+// Host imports: a real module whose `bw_http_resume` calls `host.wait`, which suspends. It answers
+// with the reply that `host.wait` wrote, so mixed-up instances would show as mixed-up replies.
+//   (import "host" "wait" (func (param i32 i32) (result i32)))   out pointer, capacity -> length
+//   bw_http_start -> 1n, bw_http_resume -> wait(out, cap), blood_alloc: bump, blood_free: nothing
+const HOST_WASM = (() => {
+  const str = (s) => [s.length, ...te.encode(s)];
+  const section = (id, items) => { const b = [items.length, ...items.flat()]; return [id, b.length, ...b]; };
+  const I = 0x7f, L = 0x7e;
+  const fn = (code) => [code.length + 2, 0, ...code, 0x0b];
+  return new Uint8Array([
+    0, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+    ...section(1, [[0x60, 2, I, I, 1, I], [0x60, 2, I, I, 1, L], [0x60, 7, L, I, I, I, I, I, I, 1, I], [0x60, 2, I, I, 0]]),
+    ...section(2, [[...str("host"), ...str("wait"), 0, 0]]),
+    ...section(3, [[1], [2], [0], [3]]),
+    ...section(5, [[0, 2]]),
+    ...section(6, [[I, 1, 0x41, 0x80, 0x08, 0x0b]]),
+    ...section(7, [
+      [...str("memory"), 2, 0], [...str("bw_http_start"), 0, 1], [...str("bw_http_resume"), 0, 2],
+      [...str("blood_alloc"), 0, 3], [...str("blood_free"), 0, 4],
+    ]),
+    ...section(10, [
+      fn([0x42, 1]),
+      fn([0x20, 5, 0x20, 6, 0x10, 0]),
+      // global += (size + 15) & ~15; returns where it was. Starts again past 64 KiB.
+      fn([0x23, 0, 0x41, 0x80, 0x80, 0x04, 0x4a, 0x04, 0x40, 0x41, 0x80, 0x08, 0x24, 0, 0x0b,
+        0x23, 0, 0x23, 0, 0x20, 0, 0x6a, 0x41, 15, 0x6a, 0x41, 0x70, 0x71, 0x24, 0]),
+      fn([]),
+    ]),
+  ]);
+})();
+
+async function runImportSuite(modPath) {
+  if (typeof WebAssembly.Suspending !== "function") {
+    console.log(`skip: host imports on ${modPath} (no JSPI here)`);
+    return;
+  }
+  const { createWorker } = await import(modPath);
+  let instances = 0;
+  const worker = createWorker(HOST_WASM, {
+    maxIdleInstances: 4,
+    imports(slot) {
+      instances++;
+      return { host: { wait: new WebAssembly.Suspending(async (out, cap) => {
+        const path = new URL(slot.request.url).pathname;
+        await new Promise((r) => setTimeout(r, Math.random() * 10));
+        if (path === "/trap") throw new Error("trapped");
+        const bytes = te.encode(`REPLY 200\n\n${path} ${slot.env.name} ${new URL(slot.request.url).pathname}`);
+        new Uint8Array(slot.exports.memory.buffer, out, Math.min(cap, bytes.length)).set(bytes);
+        return bytes.length;
+      }) } };
+    },
+  });
+  const ask = async (path) => (await worker.fetch(new Request(`https://x.test${path}`), { name: "env" })).text();
+  assert.equal(await ask("/a"), "/a env /a");
+  assert.equal(await ask("/b"), "/b env /b");
+  assert.equal(instances, 1, "an idle instance is used again");
+  const paths = Array.from({ length: 30 }, (_, i) => `/p${i}`);
+  assert.deepEqual(await Promise.all(paths.map(ask)), paths.map((p) => `${p} env ${p}`));
+  assert.equal(instances, 30, "each request in flight has its own");
+  await Promise.all(paths.slice(0, 5).map(ask));
+  assert.equal(instances, 31, "four were kept");
+  await assert.rejects(ask("/trap"), /trapped/);
+  assert.equal(await ask("/after"), "/after env /after");
+  await assert.rejects(createWorker(HOST_WASM).fetch(new Request("https://x.test/"), {}), /expected 0 imports, got 1/);
+}
+
+// A body arrives byte for byte, and an empty reply gets no content-type.
+async function runBytesSuite(modPath) {
+  const { createWorker } = await import(modPath);
+  const body = new Uint8Array([0, 255, 10, 128, 13]);
+  let got = null;
+  const orig = WebAssembly.instantiate;
+  WebAssembly.instantiate = async () => {
+    const exports = makeStubExports(() => "REPLY 302\nH:location:/x\n\n");
+    const start = exports.bw_http_start;
+    exports.bw_http_start = (ptr, len) => { got = new Uint8Array(exports.memory.buffer, ptr, len).slice(-body.length); return start(ptr, len); };
+    return { exports };
+  };
+  try {
+    const res = await createWorker(EMPTY_MOD).fetch(new Request("https://x.test/", { method: "POST", body }), {});
+    assert.deepEqual(got, body);
+    assert.equal(res.headers.get("content-type"), null);
+  } finally {
+    WebAssembly.instantiate = orig;
+  }
+}
+
+for (const path of process.argv.includes("--source") ? ["./blood-worker.js"] : ["./blood-worker.js", "./blood-worker.min.js"]) {
+  await runImportSuite(path);
+  await runBytesSuite(path);
+}
 await runSuite("./blood-worker.js");
 await runSuite("./blood-worker.min.js");
 console.log("ok: test-worker.mjs (4/4 groups passed on .js and .min.js)");
