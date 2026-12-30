@@ -1,0 +1,252 @@
+/// Tests for `Request`, `RequestId`, `App.listen`, `Subs<M>`, `Cmds.scope`,
+/// repeating timers, and `HOST_RESTORE` live-`RequestId` reconciliation across HMR.
+namespace web
+
+@derive(Eq, Show, Default, Wire)
+priv struct NetState {
+    pub r1: u64 = 0u64
+    pub r2: u64 = 0u64
+    pub r3: u64 = 0u64
+    pub log: Vec<str> = []
+    pub ticks: u32 = 0u32
+    pub forbid_draw: bool = false
+}
+
+@derive(Eq, Show, Default, Wire)
+priv struct NetStateV2 {
+    pub r1: u64 = 0u64
+    pub log: Vec<str> = []
+    pub extra: u32 = 99u32
+}
+
+priv enum NetMsg {
+    Http(RequestId, Result<Response, NetError>)
+    Tick
+    StartThird
+    Quiet
+}
+
+priv fn net_mount(mut s: NetState, _env: Env, mut c: Cmds<NetMsg>) {
+    s.r1 = c.fetch(Request.get("/one")).raw
+    s.r2 = c.fetch(Request.post("/two")).raw
+}
+
+priv fn net_on(mut s: NetState, move m: NetMsg, mut c: Cmds<NetMsg>) {
+    match move m {
+        .Http(id, .Ok(resp)) => s.log.push("ok:${id.raw}:${resp.text()}"),
+        .Http(id, .Err(.Aborted)) => s.log.push("abort:${id.raw}"),
+        .Http(id, .Err(_)) => s.log.push("err:${id.raw}"),
+        .Tick => { s.ticks += 1u32 },
+        .StartThird => { s.r3 = c.fetch(Request.get("/three")).raw },
+        .Quiet => {
+            s.forbid_draw = true
+            c.skip_draw()
+        },
+    }
+}
+
+priv fn net_listen(_s: NetState, mut sub: Subs<NetMsg>) {
+    sub.responses { id, move res => .Http(id, move res) }
+    sub.every("beat", std.time.millis(250), .Tick)
+    sub.shortcut("3", .StartThird)
+    sub.shortcut("q", .Quiet)
+}
+
+priv fn net_draw(s: NetState, mut v: View<NetMsg>) {
+    assert !s.forbid_draw
+    v.span { v => v.text(std.text.join(s.log, ",")) }
+}
+
+priv fn net_app() -> App<NetState, NetMsg> {
+    App.new("net", net_draw, net_on).on_mount(net_mount).listen(net_listen)
+}
+
+priv fn net_on_v2(mut s: NetStateV2, move m: NetMsg, mut c: Cmds<NetMsg>) {
+    match move m {
+        .Http(id, .Ok(resp)) => s.log.push("v2:${id.raw}:${resp.text()}"),
+        .StartThird => { s.r1 = c.fetch(Request.get("/fresh")).raw },
+        _ => (),
+    }
+}
+
+priv fn net_listen_v2(_s: NetStateV2, mut sub: Subs<NetMsg>) {
+    sub.responses { id, move res => .Http(id, move res) }
+    sub.shortcut("3", .StartThird)
+}
+
+priv fn net_draw_v2(s: NetStateV2, mut v: View<NetMsg>) {
+    v.span { v => v.text("${s.r1}") }
+}
+
+priv fn net_app_v2() -> App<NetStateV2, NetMsg> {
+    App.new("net", net_draw_v2, net_on_v2).listen(net_listen_v2)
+}
+
+priv fn call_net(op: u32, h: u64, input: [u8]) -> Vec<u8> {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n = web.host.dispatch(net_app(), op, h, 1u32, input, mut buf)
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(buf[i]) }
+    out
+}
+
+priv fn call_net_v2(op: u32, h: u64, input: [u8]) -> Vec<u8> {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let n = web.host.dispatch(net_app_v2(), op, h, 1u32, input, mut buf)
+    let out = Vec.with_capacity<u8>(n)
+    for i in 0..n { out.push(buf[i]) }
+    out
+}
+
+priv fn read_snap_state<S: Wire>(snap: [u8]) -> S fails { WireError } {
+    let sr = WireIn.new(snap)
+    let _magic = sr.u32()?
+    let _ver = sr.u32()?
+    let _name = sr.str()?
+    let _aver = sr.u32()?
+    let _schema = sr.u64()?
+    let bytes = sr.bytes()?
+    decode_raw<S>(bytes)?
+}
+
+priv fn fetch_event(id: u64, status: u16, body: str) -> Vec<u8> {
+    let inner = WireOut.new()
+    inner.u8(1u8)
+    inner.u16(status)
+    inner.bytes(std.bytes.of_str(body))
+    let ev = WireOut.new()
+    ev.u8(web.internal.IN_FETCH)
+    ev.u64(id)
+    ev.bytes(inner.into_vec())
+    ev.into_vec()
+}
+
+priv fn shortcut_event(key: str) -> Vec<u8> {
+    let ev = WireOut.new()
+    ev.u8(web.internal.IN_SHORTCUT)
+    ev.str("${key}:48")
+    let empty: [u8; 0] = []
+    ev.bytes(empty)
+    ev.into_vec()
+}
+
+priv fn restore_input(snap: [u8], live: [u64], include_live: bool) -> Vec<u8> {
+    let empty: [u8; 0] = []
+    let rw = WireOut.new()
+    rw.str("net")
+    rw.u8(0u8)
+    rw.bytes(empty)
+    rw.bytes(snap)
+    if include_live {
+        rw.u32(live.len().to_u32())
+        for i in 0..live.len() { rw.u64(live[i]) }
+    }
+    rw.into_vec()
+}
+
+test "Request and RequestId round-trip through Wire and Cmds/Subs.scope compose" {
+    let req = Request.post_json("/api/items", 42u64).with_header("Idempotency-Key", "7-1")
+    let round = decode<Request>(encode(req))?
+    assert round == req
+    assert decode<RequestId>(encode(RequestId { raw: 9u64 }))? == RequestId { raw: 9u64 }
+
+    let c = Cmds.new<str>()
+    let a = c.fetch(Request.get("/a"))
+    let b_raw: u64 = 0u64
+    c.scope<str, u64>({ move n => "child:${n}" }) { cc =>
+        let b = cc.fetch(Request.get("/b"))
+        b_raw = b.raw
+        cc.send(7u64)
+    }
+    let d = c.fetch(Request.get("/d"))
+    assert a.raw == 1u64 && b_raw == 2u64 && d.raw == 3u64
+    assert c.queued == ["child:7"]
+
+    let sub = subs_route<str>(.Timer { key: "poll" }, [])
+    sub.scope<str, u64>({ move n => "t:${n}" }) { cs =>
+        cs.after("poll", std.time.seconds(1), 5u64)
+    }
+    assert sub.routed == ["t:5"]
+}
+
+test "SSR View.mount emits data-bw-feat=net when App.listen declares subscriptions" {
+    let html = render_html { v =>
+        v.mount(net_app(), src: "/assets/net.wasm")
+    }
+    assert html.contains("data-bw-feat=\"net\"")
+}
+
+test "HMR RESTORE reconciles live RequestIds, delivers missing as Aborted, and keeps counter monotonic" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 16] = [0u8; 16]
+    let h1 = web.host.dispatch(net_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str("net"); ow.u8(0u8); ow.bytes(empty)
+    assert call_net(web.internal.HOST_OPEN, h1, ow.into_vec()) == [1u8]
+    let _ = call_net(web.internal.HOST_COMMIT, h1, empty)
+
+    let snap = call_net(web.internal.HOST_SNAPSHOT, h1, empty)
+    let s1 = read_snap_state<NetState>(snap)?
+    assert s1.r1 == 1u64 && s1.r2 == 2u64 && s1.log.is_empty()
+
+    // Swap where req 1 is still live in the JS host and req 2 was lost.
+    let h2 = web.host.dispatch(net_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let rout = call_net(web.internal.HOST_RESTORE, h2, restore_input(snap, [1u64], true))
+    assert rout[0u64] == 0u8 // state preserved
+    let _ = call_net(web.internal.HOST_COMMIT, h2, empty)
+    let s2 = read_snap_state<NetState>(call_net(web.internal.HOST_SNAPSHOT, h2, empty))?
+    assert s2.log == ["abort:2"]
+
+    // Live req 1 resolves into the new instance via App.listen.
+    let _ = call_net(web.internal.HOST_EVENT, h2, fetch_event(1u64, 200u16, "hi"))
+    // Starting a new fetch gets RequestId 3 (never collides with 1 or 2).
+    let _ = call_net(web.internal.HOST_EVENT, h2, shortcut_event("3"))
+    let s3 = read_snap_state<NetState>(call_net(web.internal.HOST_SNAPSHOT, h2, empty))?
+    assert s3.log == ["abort:2", "ok:1:hi"]
+    assert s3.r3 == 3u64
+
+    // Restore without trailing live list (hard reload) aborts all in-flight requests.
+    let h3 = web.host.dispatch(net_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let no_live: [u64; 0] = []
+    let _ = call_net(web.internal.HOST_RESTORE, h3, restore_input(snap, no_live, false))
+    let s4 = read_snap_state<NetState>(call_net(web.internal.HOST_SNAPSHOT, h3, empty))?
+    assert s4.log == ["abort:1", "abort:2"]
+
+    // Schema mismatch resets state, clears in_flight, and keeps next_req monotonic.
+    let h4 = web.host.dispatch(net_app_v2(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let r4 = call_net_v2(web.internal.HOST_RESTORE, h4, restore_input(snap, [1u64], true))
+    assert r4[0u64] == 2u8 // reset
+    let _ = call_net_v2(web.internal.HOST_EVENT, h4, shortcut_event("3"))
+    let s5 = read_snap_state<NetStateV2>(call_net_v2(web.internal.HOST_SNAPSHOT, h4, empty))?
+    assert s5.r1 == 3u64
+
+    let _ = call_net(web.internal.HOST_CLOSE, h1, empty)
+    let _ = call_net(web.internal.HOST_CLOSE, h2, empty)
+    let _ = call_net(web.internal.HOST_CLOSE, h3, empty)
+    let _ = call_net_v2(web.internal.HOST_CLOSE, h4, empty)
+}
+
+test "listen routes IN_SHORTCUT without calling draw and Subs.every re-arms on IN_TIMER" {
+    let empty: [u8; 0] = []
+    let scratch: [u8; 16] = [0u8; 16]
+    let h = web.host.dispatch(net_app(), web.internal.HOST_INIT, 0u64, 0u32, empty, mut scratch)
+    let ow = WireOut.new()
+    ow.str("net"); ow.u8(0u8); ow.bytes(empty)
+    let _ = call_net(web.internal.HOST_OPEN, h, ow.into_vec())
+    let _ = call_net(web.internal.HOST_COMMIT, h, empty)
+
+    // Firing repeating timer "beat" increments ticks and emits OP_CMD_TIMER to re-arm.
+    let tw = WireOut.new()
+    tw.u8(web.internal.IN_TIMER)
+    tw.str("beat")
+    let tpatch = call_net(web.internal.HOST_EVENT, h, tw.into_vec())
+    assert tpatch.len() > web.internal.BWOP_HEADER_LEN
+    assert tpatch[web.internal.BWOP_HEADER_LEN] == web.internal.OP_CMD_TIMER
+    let st = read_snap_state<NetState>(call_net(web.internal.HOST_SNAPSHOT, h, empty))?
+    assert st.ticks == 1u32
+
+    // Quiet sets forbid_draw = true and calls skip_draw(); a second Quiet must also not call draw().
+    assert call_net(web.internal.HOST_EVENT, h, shortcut_event("q")).is_empty()
+    assert call_net(web.internal.HOST_EVENT, h, shortcut_event("q")).is_empty()
+    let _ = call_net(web.internal.HOST_CLOSE, h, empty)
+}

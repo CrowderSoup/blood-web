@@ -2,7 +2,7 @@
 const te = new TextEncoder();
 
 export function createNet(host, emitTrace) {
-  const fetches = new Map(); // `${kind}:${key}` -> Set<AbortController>
+  const fetches = new Map(); // reqId (BigInt) -> AbortController
   const streams = new Map(); // key -> EventSource
   const timers = new Map();  // key -> timeoutId
   let routeOn = false;
@@ -97,23 +97,16 @@ export function createNet(host, emitTrace) {
     }
   }
 
-  async function runFetch(kind, key, method, url, contentType, bodyBytes, extraHeaders, gen) {
-    const mapKey = `${kind}:${key}`;
-    // Reads (v.load and GET/HEAD) are latest-wins; concurrent mutations (POST/PATCH/DELETE)
-    // must not cancel an earlier in-flight write sharing the same handler key.
-    const isRead = kind === 1 || method === "GET" || method === "HEAD";
-    let set = fetches.get(mapKey);
-    if (isRead && set) {
-      for (const prev of set) prev.abort();
-      set.clear();
-    }
-    if (!set) { set = new Set(); fetches.set(mapKey, set); }
+  async function runFetch(reqId, method, url, contentType, bodyBytes, extraHeaders) {
+    const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    const prev = fetches.get(id);
+    if (prev) prev.abort();
     const ac = new AbortController();
-    set.add(ac);
+    fetches.set(id, ac);
     const release = () => {
-      set.delete(ac);
-      if (set.size === 0 && fetches.get(mapKey) === set) fetches.delete(mapKey);
+      if (fetches.get(id) === ac) fetches.delete(id);
     };
+    const isAlive = () => (host.isMounted ? host.isMounted() : true);
     const t0 = performance.now();
     const headers = {};
     if (contentType) headers["Content-Type"] = contentType;
@@ -129,34 +122,34 @@ export function createNet(host, emitTrace) {
       const buf = new Uint8Array(await resp.arrayBuffer());
       const ms = Math.round(performance.now() - t0);
       release();
-      if (!host.isCurrentGen(gen)) return;
+      if (!isAlive()) return;
       emitTrace("http", () => ({
         method, url, status: resp.status, bytes: buf.byteLength, ms,
-        kind: kind === 1 ? "v.load" : "c.fetch",
+        kind: "c.fetch",
         preview: new TextDecoder().decode(buf.subarray(0, 180)),
       }));
-      if (kind === 1) host.sendLoad(key, 1, resp.status, buf);
-      else host.sendFetch(key, 1, resp.status, buf);
+      host.sendFetch(id, 1, resp.status, buf);
     } catch (err) {
       release();
-      if (!host.isCurrentGen(gen)) return;
-      const aborted = err?.name === "AbortError";
-      if (aborted) return;
+      if (!isAlive()) return;
+      if (err?.name === "AbortError") return;
       const ms = Math.round(performance.now() - t0);
       emitTrace("http", { method, url, status: 0, bytes: 0, ms, kind: "error", preview: String(err) });
-      if (kind === 1) host.sendLoad(key, 0, 0, new Uint8Array(0));
-      else host.sendFetch(key, 0, 0, new Uint8Array(0));
+      host.sendFetch(id, 0, 0, new Uint8Array(0));
     }
   }
 
-  function abortFetch(key) {
-    for (const prefix of ["0:", "1:"]) {
-      const set = fetches.get(prefix + key);
-      if (set) {
-        for (const ac of set) ac.abort();
-        fetches.delete(prefix + key);
-      }
+  function abortFetch(reqId) {
+    const id = typeof reqId === "bigint" ? reqId : BigInt(reqId);
+    const ac = fetches.get(id);
+    if (ac) {
+      fetches.delete(id);
+      ac.abort();
     }
+  }
+
+  function liveFetchIds() {
+    return Array.from(fetches.keys());
   }
 
   function openSse(key, url, events, gen) {
@@ -214,11 +207,7 @@ export function createNet(host, emitTrace) {
     host.sendRoute(new URL(url, location.origin).pathname);
   }
 
-  function stopAll() {
-    for (const set of fetches.values()) {
-      for (const ac of set) ac.abort();
-    }
-    fetches.clear();
+  function stopSubs() {
     for (const es of streams.values()) es.close();
     streams.clear();
     for (const id of timers.values()) clearTimeout(id);
@@ -227,5 +216,11 @@ export function createNet(host, emitTrace) {
     setShortcuts([], 0);
   }
 
-  return { runFetch, abortFetch, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setShortcuts, stopAll, te };
+  function stopAll() {
+    for (const ac of fetches.values()) ac.abort();
+    fetches.clear();
+    stopSubs();
+  }
+
+  return { runFetch, abortFetch, liveFetchIds, openSse, closeSse, setTimer, cancelTimer, navigate, setRouteSub, setShortcuts, stopSubs, stopAll, te };
 }

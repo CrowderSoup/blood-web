@@ -392,8 +392,10 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     }
   }
 
+  let mounted = true;
   const host = {
     root,
+    isMounted: () => mounted,
     isCurrentGen: (g) => g === gen,
     nodeByKey: (k) => keys.get(k) || null,
     sendLayout(buf) {
@@ -406,16 +408,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       applyPatch(patch, "frame", true);
       return true;
     },
-    sendFetch(key, ok, status, body) {
+    sendFetch(reqId, ok, status, body) {
       const inner = new Writer(8 + body.byteLength).u8(ok).u16(status).bytes(body).done();
-      const msg = new Writer(16 + key.length + inner.byteLength).u8(2).str(key).bytes(inner).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `FETCH:${key}`);
-      if (patch.byteLength) applyPatch(patch, `fetch:${key}`);
-    },
-    sendLoad(key, ok, status, body) {
-      const msg = new Writer(16 + key.length + body.byteLength).u8(3).str(key).u8(ok).u16(status).bytes(body).done();
-      const patch = rt.call(ABI.EVENT, islandId, msg, `LOAD:${key}`);
-      if (patch.byteLength) applyPatch(patch, `load:${key}`);
+      const msg = new Writer(16 + inner.byteLength).u8(2).u64(reqId).bytes(inner).done();
+      const patch = rt.call(ABI.EVENT, islandId, msg, `FETCH:${reqId}`);
+      if (patch.byteLength) applyPatch(patch, `fetch:${reqId}`);
     },
     sendSse(key, tag, id, name, data, retry = 0) {
       const iw = new Writer(64).u8(tag);
@@ -670,13 +667,13 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           break;
         }
         case 18: { // CMD_FETCH
-          const kind = r.u8(), key = r.str(), method = r.str(), url = r.str(), ct = r.str(), body = r.bytes().slice();
+          const reqId = r.u64(), method = r.str(), url = r.str(), ct = r.str(), body = r.bytes().slice();
           const nh = r.u16(), hdrs = [];
           for (let j = 0; j < nh; j++) hdrs.push([r.str(), r.str()]);
-          pushCmd(() => withNet(curGen, (n) => n.runFetch(kind, key, method, url, ct, body, hdrs, curGen)));
+          pushCmd(() => withNet(curGen, (n) => n.runFetch(reqId, method, url, ct, body, hdrs)));
           break;
         }
-        case 19: { const key = r.str(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.abortFetch(key))); break; }
+        case 19: { const reqId = r.u64(); if (net || netLoading) pushCmd(() => withNet(curGen, (n) => n.abortFetch(reqId))); break; }
         case 20: {
           const key = r.str(), url = r.str(), n = r.u16(), events = [];
           for (let j = 0; j < n; j++) events.push(r.str());
@@ -941,8 +938,11 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const scrollX = window.scrollX, scrollY = window.scrollY;
 
     const snap = rt.call(ABI.SNAPSHOT, islandId, EMPTY, "SNAPSHOT", true);
-    const restoreIn = new Writer(32 + propBytes.byteLength + snap.byteLength)
-      .str(partName).u8(reduced).bytes(propBytes).bytes(snap).done();
+    const liveIds = net ? net.liveFetchIds() : [];
+    const rw = new Writer(36 + propBytes.byteLength + snap.byteLength + liveIds.length * 8)
+      .str(partName).u8(reduced).bytes(propBytes).bytes(snap).u32(liveIds.length);
+    for (const id of liveIds) rw.u64(id);
+    const restoreIn = rw.done();
 
     let restoreOut, commitPatch;
     try {
@@ -962,7 +962,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     motionQ = [];
     netQ = [];
     motion?.stop();
-    net?.stopAll();
+    if (status === 2) net?.stopAll();
+    else net?.stopSubs();
     templates.clear();
     rt = nextRt;
     try { oldRt.call(ABI.CLOSE, islandId, EMPTY, "CLOSE"); } catch {}
@@ -986,12 +987,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     };
   }
 
-  function refreshLoads() {
-    const patch = rt.call(ABI.EVENT, islandId, new Uint8Array([7]), "REFRESH_ALL");
-    if (patch.byteLength) applyPatch(patch, "refresh-all");
-  }
-
   function unmount() {
+    mounted = false;
     gen += 1;
     motionQ = [];
     netQ = [];
@@ -1005,5 +1002,5 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     root.removeAttribute("data-bw-hydrated");
   }
 
-  return { partName, root, swap, refreshLoads, unmount };
+  return { partName, root, swap, unmount };
 }

@@ -335,10 +335,9 @@ pub fn OpBuffer.need_frame(mut b: OpBuffer, active: bool) {
     b.count += 1u32
 }
 
-pub fn OpBuffer.cmd_fetch(mut b: OpBuffer, kind: u8, key: str, method: str, url: str, ct: str, body: [u8], headers: [(str, str)]) {
+pub fn OpBuffer.cmd_fetch(mut b: OpBuffer, req_id: u64, method: str, url: str, ct: str, body: [u8], headers: [(str, str)]) {
     b.body.push_byte(web.internal.OP_CMD_FETCH)
-    b.body.push_byte(kind)
-    b.push_str(key)
+    b.body.push_u64_le(req_id)
     b.push_str(method)
     b.push_str(url)
     b.push_str(ct)
@@ -352,9 +351,9 @@ pub fn OpBuffer.cmd_fetch(mut b: OpBuffer, kind: u8, key: str, method: str, url:
     b.count += 1u32
 }
 
-pub fn OpBuffer.cmd_abort(mut b: OpBuffer, key: str) {
+pub fn OpBuffer.cmd_abort(mut b: OpBuffer, req_id: u64) {
     b.body.push_byte(web.internal.OP_CMD_ABORT)
-    b.push_str(key)
+    b.body.push_u64_le(req_id)
     b.count += 1u32
 }
 

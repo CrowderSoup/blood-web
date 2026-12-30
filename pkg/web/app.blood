@@ -10,6 +10,7 @@ pub struct App<S, M, P = ()> {
     pub default_fn: Option<fn() -> S>
     pub draw: fn(S, mut View<M>) -> ()
     pub on: fn(mut S, move M, mut Cmds<M>) -> ()
+    pub listen_fn: Option<fn(S, mut Subs<M>) -> ()>
     pub mount_fn: Option<fn(mut S, Env, mut Cmds<M>) -> ()>
     pub migrate_fn: Option<fn(u32, move Vec<u8>) -> Option<S>>
 }
@@ -27,6 +28,7 @@ pub fn App.new<S: Default, M>(
         default_fn: .Some({ => Default.default<S>() }),
         draw,
         on,
+        listen_fn: .None,
         mount_fn: .None,
         migrate_fn: .None,
     }
@@ -46,6 +48,7 @@ pub fn App.from<S, M, P>(
         default_fn: .None,
         draw,
         on,
+        listen_fn: .None,
         mount_fn: .None,
         migrate_fn: .None,
     }
@@ -56,6 +59,16 @@ pub fn App.with<S, M, P>(
     move props: P,
 ) -> App<S, M, P> {
     p.props = .Some(move props)
+    p
+}
+
+/// Attaches declarative, non-DOM subscriptions (HTTP responses, SSE streams, timers,
+/// route changes, and global keyboard shortcuts). Routed without re-running `draw`.
+pub fn App.listen<S, M, P>(
+    move p: App<S, M, P>,
+    f: fn(S, mut Subs<M>) -> (),
+) -> App<S, M, P> {
+    p.listen_fn = .Some(f)
     p
 }
 
@@ -78,36 +91,36 @@ pub fn App.migrate<S, M, P>(
 }
 
 priv fn make_initial<S, M, P: Default>(
-    part: App<S, M, P>,
+    app: App<S, M, P>,
     move props: P,
 ) -> Option<S> {
-    if part.init_fn is .Some(init) {
+    if app.init_fn is .Some(init) {
         return .Some(init(move props))
     }
-    if part.default_fn is .Some(def) {
+    if app.default_fn is .Some(def) {
         return .Some(def())
     }
     .None
 }
 
-/// Renders an island's SSR HTML inside a wrapper element with `data-bw-island`, `data-bw-props`,
+/// Renders an app's SSR HTML inside a wrapper element with `data-bw-island`, `data-bw-props`,
 /// and `data-bw-build` (zero `<!--b:N-->` markers inside).
 pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
     mut v: View<M>,
-    move part: App<S, C, P>,
+    move app: App<S, C, P>,
     o: MountOptions = MountOptions {},
 ) {
     v.core.has_island = true
     let tag = if o.tag.is_empty() { "div" } else { o.tag.to_owned() }
     let had_key = ViewCore.open_el(mut v.core, tag, Attrs { key: o.key, class: o.class })
-    let p_opt = part.props
-    part.props = .None
+    let p_opt = app.props
+    app.props = .None
     let props: P = match move p_opt {
         .Some(p) => move p,
         .None => Default.default<P>(),
     }
     let prop_bytes = encode<P>(props)
-    ViewCore.set_attr(mut v.core, "data-bw-island", part.name)
+    ViewCore.set_attr(mut v.core, "data-bw-island", app.name)
     ViewCore.set_attr(mut v.core, "data-bw-props", hex_encode(prop_bytes))
     ViewCore.set_attr(mut v.core, "data-bw-build", if o.build_id.is_empty() { "1" } else { o.build_id.to_owned() })
     if !o.src.is_empty() {
@@ -121,12 +134,17 @@ pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
         .Manual => "manual",
     }
     ViewCore.set_attr(mut v.core, "data-bw-boot", boot_str)
-    if make_initial(part, move props) is .Some(state) {
+    if make_initial(app, move props) is .Some(state) {
         let inner = view_from_core<C>(ViewCore.new_ssr(1024u64))
-        let draw_fn = part.draw
+        let draw_fn = app.draw
         draw_fn(state, mut inner)
         SsrSink.flush_open(mut inner.core.ssr)
         let fm = inner.core.feat_mask
+        if app.listen_fn is .Some(lf) {
+            let sub = subs_collect<C>(true)
+            lf(state, mut sub)
+            if sub.core.wants_net { fm = fm | FEAT_NET }
+        }
         if fm == (FEAT_MOTION | FEAT_NET) {
             ViewCore.set_attr(mut v.core, "data-bw-feat", "motion,net")
         } else if fm == FEAT_MOTION {
@@ -139,7 +157,7 @@ pub fn View.mount<M, S: Wire, C, P: Wire + Default + Storable>(
     ViewCore.close_el(mut v.core, had_key)
 }
 
-/// One live island entry inside `InstanceTable` (strictly `std.Storable`, no `fn` pointers).
+/// One live mounted app inside `InstanceTable` (strictly `std.Storable`, no `fn` pointers).
 priv struct MountEntry {
     pub id: u32
     pub part_name: str
@@ -152,7 +170,7 @@ priv struct MountEntry {
     pub restore_status: Option<(u8, str)>
 }
 
-/// Single `std.hot` box per WASM module holding every island and the last reply for `ABI_READ`.
+/// Single `std.hot` box per Wasm module holding every mounted app and the last reply for `HOST_READ`.
 priv struct InstanceTable {
     pub islands: Vec<MountEntry>
     pub last_out: Vec<u8>
@@ -169,7 +187,7 @@ priv fn find_island(t: InstanceTable, id: u32) -> Option<u64> {
     .None
 }
 
-/// Stack-local dispatcher passed to `site.islands(mut b)`. Never stored in `std.hot`.
+/// Stack-local dispatcher passed to `mounts(mut m)`. Never stored in `std.hot`.
 pub struct Mounts {
     priv op: u32
     priv arg: u32
@@ -179,9 +197,69 @@ pub struct Mounts {
     priv handled: bool
 }
 
+priv fn record_host_cmds(mut store: Store, mut pending: Vec<HostCmd>, move host: Vec<HostCmd>) {
+    for hc in move host {
+        if hc.kind == 1u8 {
+            Store.track_fetch(mut store, hc.id)
+        } else if hc.kind == 2u8 {
+            Store.finish_fetch(mut store, hc.id)
+        }
+        pending.push(move hc)
+    }
+}
+
+priv fn drain_messages<S: Storable, M: Storable, P>(
+    app: App<S, M, P>,
+    mut state: S,
+    mut store: Store,
+    mut pending: Vec<HostCmd>,
+    move initial: Vec<M>,
+    initial_skip: bool,
+) -> bool {
+    let queue = move initial
+    let on_fn = app.on
+    let all_skip = initial_skip
+    let rounds: u32 = 0u32
+    while !queue.is_empty() && rounds < 16u32 {
+        rounds += 1u32
+        let batch = move queue
+        queue = []
+        for msg in move batch {
+            let cmds = cmds_with_next_req<M>(store.next_req)
+            on_fn(mut state, move msg, mut cmds)
+            let Cmds { queued, host, next_req, skip } = cmds
+            store.next_req = next_req
+            if !skip { all_skip = false }
+            record_host_cmds(mut store, mut pending, move host)
+            for qm in move queued { queue.push(move qm) }
+        }
+    }
+    all_skip
+}
+
+priv fn collect_subs<S, M, P>(app: App<S, M, P>, state: S) -> SubCore {
+    if app.listen_fn is .Some(lf) {
+        let sub = subs_collect<M>(false)
+        lf(state, mut sub)
+        let Subs { core, routed: _ } = sub
+        return core
+    }
+    sub_core_collect(false)
+}
+
+priv fn route_subs<S, M: Storable, P>(app: App<S, M, P>, state: S, move target: SubTarget, move payload: Vec<u8>) -> Vec<M> {
+    if app.listen_fn is .Some(lf) {
+        let sub = subs_route<M>(move target, move payload)
+        lf(state, mut sub)
+        let Subs { core: _, routed } = sub
+        return routed
+    }
+    []
+}
+
 priv fn run_commit_with_state<S, M, P>(
     mut entry: MountEntry,
-    part: App<S, M, P>,
+    app: App<S, M, P>,
     state: S,
     adopt: bool,
 ) -> Vec<u8> {
@@ -190,13 +268,10 @@ priv fn run_commit_with_state<S, M, P>(
     let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
     let memo_ok = !adopt && entry.rec.mounted && !entry.rec.force_clear
     let v = view_from_core<M>(ViewCore.new_render_with(move store, move spare, move memos, memo_ok))
-    let draw_fn = part.draw
+    let draw_fn = app.draw
     draw_fn(state, mut v)
     let View { core, routed: _ } = v
-    let ViewCore {
-        tree, store: next_store, memos: next_memos, memo_subs,
-        aims, sse_decls, timer_decls, shortcut_decls, wants_route, ..
-    } = core
+    let ViewCore { tree, store: next_store, memos: next_memos, memo_subs, aims, .. } = core
     entry.rec.memos = move next_memos
     Store.sweep(mut next_store)
     let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
@@ -208,9 +283,10 @@ priv fn run_commit_with_state<S, M, P>(
     if std.mem.replace(mut entry.restore_status, .None) is .Some((st, note)) {
         ops.meta_restore(st, note)
     }
+    let sc = collect_subs(app, state)
     let cmds = std.mem.replace(mut entry.pending_cmds, [])
     emit_bindings(entry.rec.current, mut next_store, mut ops, true)
-    emit_effects(mut next_store, aims, sse_decls, timer_decls, shortcut_decls, wants_route, cmds, mut ops)
+    emit_effects(mut next_store, aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
     next_store.hydrated = true
     entry.store = move next_store
     entry.dirty = false
@@ -221,126 +297,148 @@ priv fn run_commit_with_state<S, M, P>(
 
 priv fn run_commit<S: Storable, M, P>(
     mut entry: MountEntry,
-    part: App<S, M, P>,
+    app: App<S, M, P>,
     adopt: bool,
 ) -> Vec<u8> {
     let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
-    let out = run_commit_with_state(mut entry, part, state, adopt)
+    let out = run_commit_with_state(mut entry, app, state, adopt)
     let _ = std.hot.try_box_put<S>(entry.state_box, move state)
     out
 }
 
 priv fn run_event<S: Wire + Storable, M: Storable, P>(
     mut entry: MountEntry,
-    part: App<S, M, P>,
+    app: App<S, M, P>,
     input: [u8],
 ) -> Vec<u8> {
     let r = WireIn.new(input)
     let kind = r.u8() ?? 0u8
-    if kind == web.internal.IN_LOAD {
-        let key = r.str() ?? ""
-        let ok = (r.u8() ?? 0u8) == 1u8
-        let status = r.u16() ?? 0u16
-        let body = std.text.from_utf8_lossy(r.bytes() ?? [])
-        if Store.finish_load(mut entry.store, key, ok, status, body) {
-            entry.dirty = true
-            return run_commit(mut entry, part, false)
-        }
-        return []
-    }
-    if kind == web.internal.IN_REFRESH_ALL {
-        for i in 0..entry.store.loads.len() {
-            entry.store.loads[i].force_refresh = true
-            entry.store.loads[i].loading = true
-        }
-        entry.dirty = true
-        return run_commit(mut entry, part, false)
-    }
+    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
 
-    let (target, payload): (RouteTarget, Vec<u8>) = if kind == web.internal.IN_DOM {
+    let routed: Vec<M> = []
+    let local_dirty = false
+    let timer_rearm = false
+
+    if kind == web.internal.IN_DOM {
         let _epoch = r.u32() ?? 0u32
         let ev_code = r.u8() ?? 0u8
         let handler_id = r.u64() ?? 0u64
         let pl = r.bytes() ?? []
-        (.Dom { handler_id, ev_code }, pl)
+        let store = std.mem.replace(mut entry.store, Store.new())
+        let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
+        let v = view_from_core<M>(ViewCore.new_route_with(
+            move store, move memos, .Dom { handler_id, ev_code }, move pl,
+        ))
+        let draw_fn = app.draw
+        draw_fn(state, mut v)
+        let View { core, routed: dom_routed } = v
+        let ViewCore { store: r_store, memos: r_memos, local_dirty: ld, .. } = core
+        entry.store = move r_store
+        entry.rec.memos = move r_memos
+        routed = move dom_routed
+        local_dirty = ld
     } else if kind == web.internal.IN_FETCH {
-        let key = r.str() ?? ""
+        let raw_id = r.u64() ?? 0u64
         let pl = r.bytes() ?? []
-        (.Fetch { key }, pl)
+        Store.finish_fetch(mut entry.store, raw_id)
+        routed = route_subs(app, state, .Fetch { id: RequestId { raw: raw_id } }, move pl)
     } else if kind == web.internal.IN_SSE {
         let key = r.str() ?? ""
         let pl = r.bytes() ?? []
-        (.Sse { key }, pl)
+        routed = route_subs(app, state, .Sse { key }, move pl)
     } else if kind == web.internal.IN_TIMER {
         let key = r.str() ?? ""
-        (.Timer { key }, [])
+        let was_repeat = for i in 0..entry.store.active_timers.len() {
+            if entry.store.active_timers[i].key == key && entry.store.active_timers[i].repeat {
+                break true
+            }
+        } else { false }
+        if was_repeat {
+            entry.store.active_timers.retain({ t => !(t.key == key && t.repeat) })
+            timer_rearm = true
+        }
+        routed = route_subs(app, state, .Timer { key }, [])
     } else if kind == web.internal.IN_ROUTE {
         let path = r.str() ?? "/"
-        (.Route, std.bytes.of_str(path))
+        routed = route_subs(app, state, .Route, std.bytes.of_str(path))
     } else if kind == web.internal.IN_SHORTCUT {
         let id = r.str() ?? ""
         let pl = r.bytes() ?? []
-        (.Shortcut { id }, pl)
+        routed = route_subs(app, state, .Shortcut { id }, move pl)
     } else {
-        return []
-    }
-
-    let .Some(state) = std.hot.try_box_take<S>(entry.state_box) else { return [] }
-    let store = std.mem.replace(mut entry.store, Store.new())
-    let memos = std.mem.replace(mut entry.rec.memos, MemoStore.new())
-    let v = view_from_core<M>(ViewCore.new_route_with(move store, move memos, move target, move payload))
-    let draw_fn = part.draw
-    draw_fn(state, mut v)
-    let View { core, routed } = v
-    let ViewCore { store: r_store, memos: r_memos, local_dirty, .. } = core
-    entry.store = move r_store
-    entry.rec.memos = move r_memos
-
-    if routed.is_empty() && !local_dirty {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
     }
 
-    let queue = move routed
-    let on_fn = part.on
-    let all_skip = !local_dirty
-    let rounds: u32 = 0u32
-    while !queue.is_empty() && rounds < 16u32 {
-        rounds += 1u32
-        let batch = move queue
-        queue = []
-        for msg in move batch {
-            let cmds = Cmds.new<M>()
-            on_fn(mut state, move msg, mut cmds)
-            if !cmds.skip { all_skip = false }
-            for i in 0..cmds.refreshes.len() {
-                Store.mark_refresh(mut entry.store, cmds.refreshes[i])
-                all_skip = false
-            }
-            for hc in move cmds.host {
-                entry.pending_cmds.push(move hc)
-            }
-            for qm in move cmds.queued {
-                queue.push(move qm)
-            }
-        }
-    }
-    if all_skip && entry.pending_cmds.is_empty() {
+    if routed.is_empty() && !local_dirty && !timer_rearm {
         let _ = std.hot.try_box_put<S>(entry.state_box, move state)
         return []
+    }
+
+    let all_skip = drain_messages(app, mut state, mut entry.store, mut entry.pending_cmds, move routed, !local_dirty)
+    if all_skip && entry.pending_cmds.is_empty() && !timer_rearm {
+        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+        return []
+    }
+    if all_skip && !local_dirty {
+        // Emit pending commands / re-armed repeating timers without re-running `draw`.
+        let sc = collect_subs(app, state)
+        let cmds = std.mem.replace(mut entry.pending_cmds, [])
+        let ops = std.mem.replace(mut entry.ops, OpBuffer.new())
+        ops.clear(entry.rec.epoch)
+        let no_aims: [AimReq; 0] = []
+        emit_effects(mut entry.store, no_aims, sc.sse_decls, sc.timer_decls, sc.shortcut_decls, sc.wants_route, cmds, mut ops)
+        let encoded = if ops.is_empty() { [] } else { ops.encode() }
+        entry.ops = move ops
+        let _ = std.hot.try_box_put<S>(entry.state_box, move state)
+        return encoded
     }
     entry.dirty = true
-    let out = run_commit_with_state(mut entry, part, state, false)
+    let out = run_commit_with_state(mut entry, app, state, false)
     let _ = std.hot.try_box_put<S>(entry.state_box, move state)
     out
 }
 
+/// Reconciles `store.in_flight` against the host's still-live `RequestId`s after `HOST_RESTORE`.
+/// Any request the host no longer holds receives a synthetic `NetError.Aborted` through `listen`
+/// so no pending request or optimistic state is stranded across a reload or swap.
+priv fn reconcile_in_flight<S: Storable, M: Storable, P>(
+    app: App<S, M, P>,
+    mut state: S,
+    mut store: Store,
+    mut pending: Vec<HostCmd>,
+    live_ids: [u64],
+) {
+    if store.in_flight.is_empty() { return }
+    let prev = std.mem.replace(mut store.in_flight, [])
+    let missing: Vec<u64> = []
+    for i in 0..prev.len() {
+        let id = prev[i]
+        let alive = for j in 0..live_ids.len() {
+            if live_ids[j] == id { break true }
+        } else { false }
+        if alive {
+            store.in_flight.push(id)
+        } else {
+            missing.push(id)
+        }
+    }
+    if missing.is_empty() { return }
+    for i in 0..missing.len() {
+        let abort_pl: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        let msgs = route_subs(app, state, .Fetch { id: RequestId { raw: missing[i] } }, move abort_pl)
+        if !msgs.is_empty() {
+            let _ = drain_messages(app, mut state, mut store, mut pending, move msgs, true)
+        }
+    }
+}
+
 pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storable>(
     mut b: Mounts,
-    part: App<S, M, P>,
+    app: App<S, M, P>,
 ) {
     if b.handled { return }
-    if part.name != b.target_name { return }
+    if app.name != b.target_name { return }
     b.handled = true
 
     if b.op == web.internal.HOST_OPEN {
@@ -353,19 +451,24 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         } else {
             decode<P>(prop_bytes) ?? Default.default<P>()
         }
-        let .Some(state) = make_initial(part, move props) else { return }
+        let .Some(state) = make_initial(app, move props) else { return }
         let store = Store.new()
         store.reduced_motion = reduced
         let pending: Vec<HostCmd> = []
-        if part.mount_fn is .Some(mf) {
-            let cmds = Cmds.new<M>()
+        if app.mount_fn is .Some(mf) {
+            let cmds = cmds_with_next_req<M>(store.next_req)
             let env = Env { motion: if reduced { .Reduced } else { .Full } }
             mf(mut state, env, mut cmds)
-            for hc in move cmds.host { pending.push(move hc) }
+            let Cmds { queued, host, next_req, skip: _ } = cmds
+            store.next_req = next_req
+            record_host_cmds(mut store, mut pending, move host)
+            if !queued.is_empty() {
+                let _ = drain_messages(app, mut state, mut store, mut pending, move queued, true)
+            }
         }
         let entry = MountEntry {
             id: b.arg,
-            part_name: part.name.clone(),
+            part_name: app.name.clone(),
             state_box: std.hot.box_new(move state),
             store: move store,
             rec: Reconciler.new(),
@@ -385,6 +488,14 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         let reduced = (r.u8() ?? 0u8) == 1u8
         let fallback_props = r.bytes() ?? []
         let snap = r.bytes() ?? []
+        let live_ids: Vec<u64> = []
+        if r.remaining() >= 4u64 {
+            let nl = (r.u32() ?? 0u32).to_u64()
+            for _i in 0..nl {
+                if r.remaining() < 8u64 { break }
+                live_ids.push(r.u64() ?? 0u64)
+            }
+        }
         let sr = WireIn.new(snap)
         let magic = sr.u32() ?? 0u32
         let sver = sr.u32() ?? 0u32
@@ -400,7 +511,7 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
             let old_ver = sr.u32() ?? 0u32
             let old_schema = sr.u64() ?? 0u64
             let old_state_bytes = sr.bytes() ?? []
-            if old_ver == part.version && old_schema == Wire.schema<S>() {
+            if old_ver == app.version && old_schema == Wire.schema<S>() {
                 let dec: Result<S, WireError> = try { decode_raw<S>(old_state_bytes)? }
                 match move dec {
                     .Ok(st) => {
@@ -410,13 +521,13 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
                     },
                     .Err(_) => { note = "state decode failed; reset" },
                 }
-            } else if part.migrate_fn is .Some(mig) {
+            } else if app.migrate_fn is .Some(mig) {
                 let migrated = mig(old_ver, move old_state_bytes)
                 match move migrated {
                     .Some(st) => {
                         state_opt = .Some(move st)
                         status = 1u8
-                        note = "state migrated v${old_ver} -> v${part.version}"
+                        note = "state migrated v${old_ver} -> v${app.version}"
                     },
                     .None => { note = "migrate returned none; reset" },
                 }
@@ -440,22 +551,28 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
             }
         }
         store.reduced_motion = reduced
+        let pending: Vec<HostCmd> = []
         let state: S = match move state_opt {
-            .Some(s) => move s,
+            .Some(s) => {
+                reconcile_in_flight(app, mut s, mut store, mut pending, live_ids)
+                s
+            },
             .None => {
+                // Keep `store.next_req` monotonic so stale replies never collide with new requests.
+                store.in_flight.clear()
                 let props: P = if fallback_props.is_empty() { Default.default<P>() } else { decode<P>(fallback_props) ?? Default.default<P>() }
-                let .Some(s) = make_initial(part, move props) else { return }
+                let .Some(s) = make_initial(app, move props) else { return }
                 s
             },
         }
         let entry = MountEntry {
             id: b.arg,
-            part_name: part.name.clone(),
+            part_name: app.name.clone(),
             state_box: std.hot.box_new(move state),
             store: move store,
             rec: move rec,
             ops: OpBuffer.new(),
-            pending_cmds: [],
+            pending_cmds: move pending,
             dirty: true,
             restore_status: .Some((status, note.clone())),
         }
@@ -469,18 +586,18 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
 
     let .Some(idx) = find_island(b.table, b.arg) else { return }
     if b.op == web.internal.HOST_ADOPT {
-        b.table.last_out = run_commit(mut b.table.islands[idx], part, true)
+        b.table.last_out = run_commit(mut b.table.islands[idx], app, true)
     } else if b.op == web.internal.HOST_COMMIT {
         if !b.input.is_empty() && b.input[0u64] == 1u8 {
             b.table.islands[idx].rec.force_clear = true
         }
-        b.table.last_out = run_commit(mut b.table.islands[idx], part, false)
+        b.table.last_out = run_commit(mut b.table.islands[idx], app, false)
     } else if b.op == web.internal.HOST_EVENT {
-        b.table.last_out = run_event(mut b.table.islands[idx], part, b.input)
+        b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
     } else if b.op == web.internal.HOST_CLOSE {
         let sbox = b.table.islands[idx].state_box
         let _ = std.hot.try_box_drop<S>(sbox)
-        let _ = try { b.table.islands.remove(idx)? }
+        let _ = b.table.islands.remove(idx) catch { NotFound => return }
         b.table.last_out = []
     } else if b.op == web.internal.HOST_SNAPSHOT {
         let sbox = b.table.islands[idx].state_box
@@ -495,8 +612,8 @@ pub fn Mounts.mount<S: Wire + Storable, M: Storable, P: Wire + Default + Storabl
         let out = WireOut.with_capacity(1024u64)
         out.u32(SNAP_MAGIC)
         out.u32(SNAP_VERSION)
-        out.str(part.name)
-        out.u32(part.version)
+        out.str(app.name)
+        out.u32(app.version)
         out.u64(Wire.schema<S>())
         out.bytes(sbytes)
         write_store_snap(b.table.islands[idx].store, mut out)

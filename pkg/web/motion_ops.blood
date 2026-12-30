@@ -145,19 +145,6 @@ priv fn emit_effects(
     cmds: [HostCmd],
     mut ops: OpBuffer,
 ) {
-    // 1. v.load fetches
-    for i in 0..store.loads.len() {
-        let need = store.loads[i].force_refresh || (store.loads[i].requested_url != store.loads[i].url)
-        if need {
-            store.loads[i].force_refresh = false
-            store.loads[i].requested_url = store.loads[i].url.clone()
-            store.loads[i].loading = true
-            let empty: [u8; 0] = []
-            let no_hdrs: [(str, str); 0] = []
-            ops.cmd_fetch(1u8, store.loads[i].key, "GET", store.loads[i].url, "", empty, no_hdrs)
-        }
-    }
-
     // 2. SSE streams
     for i in 0..store.active_sse.len() {
         let cur = store.active_sse[i]
@@ -192,7 +179,7 @@ priv fn emit_effects(
             if store.active_timers[i] == d { break true }
         } else { false }
         if !exists { ops.cmd_timer(d.key, d.ms) }
-        next_timers.push(TimerDecl { key: d.key.clone(), ms: d.ms })
+        next_timers.push(TimerDecl { key: d.key.clone(), ms: d.ms, repeat: d.repeat })
     }
     store.active_timers = move next_timers
 
@@ -219,9 +206,9 @@ priv fn emit_effects(
     for i in 0..cmds.len() {
         let c = cmds[i]
         if c.kind == 1u8 {
-            ops.cmd_fetch(0u8, c.key, c.method, c.url, c.content_type, c.body, c.headers)
+            ops.cmd_fetch(c.id, c.method, c.url, c.content_type, c.body, c.headers)
         } else if c.kind == 2u8 {
-            ops.cmd_abort(c.key)
+            ops.cmd_abort(c.id)
         } else if c.kind == 3u8 {
             ops.cmd_focus(c.id)
         } else if c.kind == 4u8 {

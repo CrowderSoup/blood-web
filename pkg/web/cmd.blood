@@ -1,0 +1,153 @@
+/// Pure `RequestId`, `Request`, and `Cmds<M>` effect buffer.
+/// Kept separate from `View<M>` so `web.slots` and pure state helpers can share it
+/// without pulling in `View`, `Tree`, or `Reconciler`.
+namespace web
+
+/// Monotonic, per-app identifier returned by `Cmds.fetch` and delivered to `Subs.responses`.
+/// Persisted across `std.hot` HMR swaps via `Store.next_req`.
+@derive(Copy, Eq, Ord, Hash, Show, Wire)
+pub struct RequestId {
+    pub raw: u64
+}
+
+/// Pure HTTP request description passed to `Cmds.fetch`.
+@derive(Eq, Show, Wire)
+pub struct Request {
+    pub method: Method = .Get
+    pub url: str
+    pub body: Body = .None
+    pub headers: Vec<(str, str)> = []
+}
+
+pub fn Request.get(url: str) -> Request {
+    Request { method: .Get, url: url.clone() }
+}
+
+pub fn Request.post(url: str, move body: Body = .None) -> Request {
+    Request { method: .Post, url: url.clone(), body: move body }
+}
+
+pub fn Request.post_json<T: std.Json>(url: str, value: T) -> Request {
+    Request { method: .Post, url: url.clone(), body: .Json(std.json.encode(value)) }
+}
+
+pub fn Request.put_json<T: std.Json>(url: str, value: T) -> Request {
+    Request { method: .Put, url: url.clone(), body: .Json(std.json.encode(value)) }
+}
+
+pub fn Request.patch_json<T: std.Json>(url: str, value: T) -> Request {
+    Request { method: .Patch, url: url.clone(), body: .Json(std.json.encode(value)) }
+}
+
+pub fn Request.delete(url: str) -> Request {
+    Request { method: .Delete, url: url.clone() }
+}
+
+pub fn Request.with_header(move r: Request, name: str, value: str) -> Request {
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+/// Pure, ordered buffer of follow-up messages and host commands emitted by `on` / `on_mount`.
+pub struct Cmds<M> {
+    priv queued: Vec<M>
+    priv host: Vec<HostCmd>
+    priv next_req: u64
+    priv skip: bool
+}
+
+pub fn Cmds.new<M>() -> Cmds<M> {
+    Cmds { queued: [], host: [], next_req: 1u64, skip: false }
+}
+
+priv fn cmds_with_next_req<M>(next_req: u64) -> Cmds<M> {
+    let seed = if next_req == 0u64 { 1u64 } else { next_req }
+    Cmds { queued: [], host: [], next_req: seed, skip: false }
+}
+
+pub fn Cmds.send<M>(mut c: Cmds<M>, move msg: M) {
+    c.queued.push(move msg)
+}
+
+pub fn Cmds.focus<M>(mut c: Cmds<M>, id: Id) {
+    c.host.push(HostCmd {
+        kind: 3u8, key: "", method: "", url: "", content_type: "", body: [], id: id.raw(), flag: false,
+    })
+}
+
+/// Enqueues an HTTP request and returns its unique `RequestId`.
+/// Receive the reply via `Subs.responses` inside `App.listen`.
+pub fn Cmds.fetch<M>(mut c: Cmds<M>, move req: Request) -> RequestId {
+    let raw = if c.next_req == 0u64 { 1u64 } else { c.next_req }
+    let nxt = raw.wrapping_add(1u64)
+    c.next_req = if nxt == 0u64 { 1u64 } else { nxt }
+    let Request { method, url, body, headers } = req
+    let (ct, bytes): (str, Vec<u8>) = match move body {
+        .None => ("", []),
+        .Text(s) => ("text/plain; charset=utf-8", std.bytes.of_str(s)),
+        .Bytes(b) => ("application/octet-stream", move b),
+        .Json(s) => ("application/json", std.bytes.of_str(s)),
+        .Form(f) => ("application/x-www-form-urlencoded", std.bytes.of_str(f.to_urlencoded())),
+    }
+    c.host.push(HostCmd {
+        kind: 1u8,
+        key: "",
+        method: method.as_str(),
+        url: move url,
+        content_type: ct,
+        body: move bytes,
+        headers: move headers,
+        id: raw,
+        flag: false,
+    })
+    RequestId { raw }
+}
+
+/// Cancels an in-flight HTTP request previously started with `Cmds.fetch`.
+pub fn Cmds.abort<M>(mut c: Cmds<M>, id: RequestId) {
+    c.host.push(HostCmd {
+        kind: 2u8, key: "", method: "", url: "", content_type: "", body: [], id: id.raw, flag: false,
+    })
+}
+
+pub fn Cmds.navigate<M>(mut c: Cmds<M>, url: str, o: NavigateOptions = NavigateOptions {}) {
+    c.host.push(HostCmd {
+        kind: 4u8, key: "", method: "", url: url.clone(), content_type: "", body: [], id: 0u64, flag: o.replace,
+    })
+}
+
+pub fn Cmds.canvas2d<M>(mut c: Cmds<M>, selector: str, move payload: Vec<u8>) {
+    c.host.push(HostCmd {
+        kind: 5u8, key: selector.clone(), method: "", url: "", content_type: "", body: move payload, id: web.internal.CAP_CANVAS2D.to_u64(), flag: false,
+    })
+}
+
+pub fn Cmds.gpu<M>(mut c: Cmds<M>, selector: str, move payload: Vec<u8>) {
+    c.host.push(HostCmd {
+        kind: 5u8, key: selector.clone(), method: "", url: "", content_type: "", body: move payload, id: web.internal.CAP_GPU.to_u64(), flag: false,
+    })
+}
+
+pub fn Cmds.audio<M>(mut c: Cmds<M>, move payload: Vec<u8>) {
+    c.host.push(HostCmd {
+        kind: 5u8, key: "", method: "", url: "", content_type: "", body: move payload, id: web.internal.CAP_AUDIO.to_u64(), flag: false,
+    })
+}
+
+pub fn Cmds.skip_draw<M>(mut c: Cmds<M>) {
+    c.skip = true
+}
+
+pub fn Cmds.is_skip_draw<M>(c: Cmds<M>) -> bool { c.skip }
+
+/// Runs a child reducer's commands, sharing the monotonic `RequestId` counter and lifting
+/// queued child messages into `M`.
+pub fn Cmds.scope<M, C>(mut c: Cmds<M>, lift: (move C) -> M, body: (mut Cmds<C>) -> ()) {
+    let child = cmds_with_next_req<C>(c.next_req)
+    body(mut child)
+    let Cmds { queued, host, next_req, skip } = child
+    c.next_req = next_req
+    if skip { c.skip = true }
+    for hc in move host { c.host.push(move hc) }
+    for cm in move queued { c.queued.push(lift(move cm)) }
+}

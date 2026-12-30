@@ -69,9 +69,7 @@ pub const HOST_READ: u32 = 10u32
 // EVENT input frame kinds (first byte of `input` in `HOST_EVENT`):
 pub const IN_DOM: u8 = 1u8
 pub const IN_FETCH: u8 = 2u8
-pub const IN_LOAD: u8 = 3u8
 pub const IN_SSE: u8 = 4u8
 pub const IN_TIMER: u8 = 5u8
 pub const IN_ROUTE: u8 = 6u8
-pub const IN_REFRESH_ALL: u8 = 7u8
 pub const IN_SHORTCUT: u8 = 8u8

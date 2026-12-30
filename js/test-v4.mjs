@@ -55,32 +55,40 @@ import { emitTrace, isTracing, loadWasmInstance, mountIsland } from "./blood-cor
   });
   const replies = [];
   const net = createNet({
+    isMounted: () => true,
     isCurrentGen: () => true,
-    sendFetch: (key, ok, status) => replies.push({ key, ok, status }),
-    sendLoad: (key, ok, status) => replies.push({ key, ok, status }),
+    sendFetch: (id, ok, status) => replies.push({ id, ok, status }),
     sendSse() {},
     sendTimer() {},
     sendRoute() {},
   }, () => {});
 
-  const p1 = net.runFetch(0, "create", "POST", "/api/todos", "", new Uint8Array(0), [["Content-Type", "application/json"], ["X-Req", "1"]], 1);
-  const p2 = net.runFetch(0, "create", "POST", "/api/todos", "application/json", new Uint8Array([2]), [], 1);
+  const p1 = net.runFetch(1n, "POST", "/api/todos", "", new Uint8Array(0), [["Content-Type", "application/json"], ["X-Req", "1"]]);
+  const p2 = net.runFetch(2n, "POST", "/api/todos", "application/json", new Uint8Array([2]), []);
   assert.equal(calls[0].aborted, false);
   assert.equal(calls[1].aborted, false);
+  assert.deepEqual(net.liveFetchIds(), [1n, 2n]);
   assert.equal(calls[0].headers["Content-Type"], "application/json");
   assert.equal(calls[0].headers["X-Req"], "1");
+  // stopSubs() keeps in-flight fetches alive across HMR swaps.
+  net.stopSubs();
+  assert.deepEqual(net.liveFetchIds(), [1n, 2n]);
   calls[0].resolve({ status: 201, arrayBuffer: async () => new ArrayBuffer(0) });
   calls[1].resolve({ status: 201, arrayBuffer: async () => new ArrayBuffer(0) });
   await Promise.all([p1, p2]);
   assert.equal(replies.length, 2);
+  assert.deepEqual(net.liveFetchIds(), []);
 
-  const g1 = net.runFetch(1, "meta", "GET", "/api/meta", "", new Uint8Array(0), [], 1);
-  const g2 = net.runFetch(1, "meta", "GET", "/api/meta", "", new Uint8Array(0), [], 1);
+  // Explicit abortFetch cancels only the requested RequestId.
+  const g1 = net.runFetch(3n, "GET", "/api/meta", "", new Uint8Array(0), []);
+  const g2 = net.runFetch(4n, "GET", "/api/meta", "", new Uint8Array(0), []);
+  net.abortFetch(3n);
   assert.equal(calls[2].aborted, true);
   assert.equal(calls[3].aborted, false);
   calls[3].resolve({ status: 200, arrayBuffer: async () => new ArrayBuffer(0) });
   await Promise.all([g1, g2]);
   assert.equal(replies.length, 3);
+  assert.equal(replies[2].id, 4n);
 }
 
 // 4. blood-net: openSse subscribes only to requested event names (defaulting to ["message"]).
