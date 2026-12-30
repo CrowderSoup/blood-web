@@ -1,0 +1,127 @@
+/// Step-based Cloudflare Workers binding actions for zero-import `web.worker` modules.
+namespace cf
+
+/// Generic extensible host call (`CALL <req_id> <target> <op>`).
+pub fn call(req_id: u32, target: str, op: str, headers: Vec<web.worker.Header>, body: Vec<u8>) -> web.worker.Response {
+    web.worker.Response.Call { req_id, target: target.clone(), op: op.clone(), headers: headers.clone(), body: body.clone() }
+}
+
+priv fn hdr(name: str, value: str) -> web.worker.Header {
+    web.worker.Header.new(name, value)
+}
+
+/// Encodes `(sql, params)` for D1 `query`/`run` CALL payloads.
+pub fn encode_d1_call(sql: str, params: Vec<Value>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(sql.len().to_u32())
+    out.push_str(sql)
+    out.push_bytes(encode_values(params).view_of())
+    out.view_of().to_vec()
+}
+
+pub fn d1_query(req_id: u32, binding: str, sql: str, params: Vec<Value>) -> web.worker.Response {
+    call(req_id, "d1", "query", [hdr("binding", binding)], encode_d1_call(sql, params))
+}
+
+pub fn d1_run(req_id: u32, binding: str, sql: str, params: Vec<Value>) -> web.worker.Response {
+    call(req_id, "d1", "run", [hdr("binding", binding)], encode_d1_call(sql, params))
+}
+
+pub fn d1_batch(req_id: u32, binding: str, all: Vec<Statement>) -> web.worker.Response {
+    call(req_id, "d1", "batch", [hdr("binding", binding)], encode_statements(all).view_of().to_vec())
+}
+
+pub fn r2_head(req_id: u32, binding: str, key: str) -> web.worker.Response {
+    call(req_id, "r2", "head", [hdr("binding", binding), hdr("key", key)], [])
+}
+
+pub fn r2_get(req_id: u32, binding: str, key: str) -> web.worker.Response {
+    call(req_id, "r2", "get", [hdr("binding", binding), hdr("key", key)], [])
+}
+
+pub fn r2_get_range(req_id: u32, binding: str, key: str, offset: u64, length: u64) -> web.worker.Response {
+    call(req_id, "r2", "range", [hdr("binding", binding), hdr("key", key), hdr("offset", "$offset"), hdr("length", "$length")], [])
+}
+
+pub fn r2_put(req_id: u32, binding: str, key: str, body: [u8], content_type: str) -> web.worker.Response {
+    call(req_id, "r2", "put", [hdr("binding", binding), hdr("key", key), hdr("content-type", content_type)], body.to_vec())
+}
+
+pub fn r2_delete(req_id: u32, binding: str, key: str) -> web.worker.Response {
+    call(req_id, "r2", "delete", [hdr("binding", binding), hdr("key", key)], [])
+}
+
+pub fn r2_delete_many(req_id: u32, binding: str, keys: Vec<str>) -> web.worker.Response {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(keys.len().to_u32())
+    for k in keys {
+        out.push_u32_le(k.len().to_u32())
+        out.push_str(k)
+    }
+    call(req_id, "r2", "delete_many", [hdr("binding", binding)], out.view_of().to_vec())
+}
+
+pub fn r2_list(req_id: u32, binding: str, options: R2List) -> web.worker.Response {
+    let hs: Vec<web.worker.Header> = [hdr("binding", binding)]
+    if options.prefix.len() > 0 { hs.push(hdr("prefix", options.prefix)) }
+    if options.cursor.len() > 0 { hs.push(hdr("cursor", options.cursor)) }
+    if options.delimiter.len() > 0 { hs.push(hdr("delimiter", options.delimiter)) }
+    if options.limit > 0 { hs.push(hdr("limit", "${options.limit}")) }
+    call(req_id, "r2", "list", hs, [])
+}
+
+pub fn crypto_random(req_id: u32, n: u64) -> web.worker.Response {
+    call(req_id, "crypto", "random", [hdr("n", "$n")], [])
+}
+
+pub fn var_get(req_id: u32, name: str) -> web.worker.Response {
+    call(req_id, "var", "get", [hdr("name", name)], [])
+}
+
+pub fn wait_ms(req_id: u32, ms: u64) -> web.worker.Response {
+    call(req_id, "wait", "ms", [hdr("ms", "$ms")], [])
+}
+
+priv fn call_err(binding: str, status: u32, body: [u8]) -> BindingError {
+    let msg = std.text.from_utf8_lossy(body)
+    let reason = if msg.len() > 0 { msg } else { "host call failed with status $status" }
+    BindingError { binding: binding.clone(), reason }
+}
+
+pub fn parse_rows(binding: str, status: u32, body: [u8]) -> Result<Vec<Row>, BindingError> {
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    try { .Ok(decode_rows(body)?) } catch { std.Malformed { .. } => .Err(BindingError { binding: binding.clone(), reason: "malformed D1 rows" }) }
+}
+
+pub fn parse_run(binding: str, status: u32, body: [u8]) -> Result<D1Run, BindingError> {
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    try { .Ok(decode_run(body)?) } catch { std.Malformed { .. } => .Err(BindingError { binding: binding.clone(), reason: "malformed D1 run" }) }
+}
+
+pub fn parse_ok(binding: str, status: u32, body: [u8]) -> Result<(), BindingError> {
+    if status == 200 || status == 204 { return .Ok(()) }
+    .Err(call_err(binding, status, body))
+}
+
+pub fn parse_r2_head(binding: str, status: u32, body: [u8]) -> Result<Option<ObjectInfo>, BindingError> {
+    if status == 404 { return .Ok(.None) }
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    try { .Ok(.Some(decode_object_info(body)?)) } catch { std.Malformed { .. } => .Err(BindingError { binding: binding.clone(), reason: "malformed R2 object info" }) }
+}
+
+pub fn parse_r2_get(binding: str, status: u32, body: [u8]) -> Result<Option<Object>, BindingError> {
+    if status == 404 { return .Ok(.None) }
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    try { .Ok(.Some(decode_object(body)?)) } catch { std.Malformed { .. } => .Err(BindingError { binding: binding.clone(), reason: "malformed R2 object" }) }
+}
+
+pub fn parse_r2_range(binding: str, status: u32, body: [u8]) -> Result<Option<Vec<u8>>, BindingError> {
+    if status == 404 { return .Ok(.None) }
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    .Ok(.Some(body.to_vec()))
+}
+
+pub fn parse_r2_list(binding: str, status: u32, body: [u8]) -> Result<R2Page, BindingError> {
+    if status != 200 { return .Err(call_err(binding, status, body)) }
+    try { .Ok(decode_r2_page(body)?) } catch { std.Malformed { .. } => .Err(BindingError { binding: binding.clone(), reason: "malformed R2 list page" }) }
+}

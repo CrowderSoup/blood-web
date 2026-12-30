@@ -1,0 +1,50 @@
+namespace cf
+
+test "url encode and decode roundtrip" {
+    let raw = "hello world/a?b=c&d=100%+"
+    let enc = url_encode(raw)
+    assert enc == "hello%20world%2Fa%3Fb%3Dc%26d%3D100%25%2B"
+    assert url_decode(enc, false) == raw
+    assert url_decode("a+b%20c", true) == "a b c"
+    assert url_decode("a+b%20c", false) == "a+b c"
+}
+
+test "cookie_value parses quoted and unquoted values" {
+    let h = "a=1; session=\"hello%20world\"; theme=dark"
+    assert cookie_value(h, "a") == .Some("1")
+    assert cookie_value(h, "session") == .Some("hello world")
+    assert cookie_value(h, "theme") == .Some("dark")
+    assert cookie_value(h, "missing") == .None
+}
+
+test "Request path, query, headers, and body" {
+    let raw = "POST\nhttps://example.com/v1/files/abc?disposition=inline&x=1+2\nexample.com\n/v1/files/abc\ndisposition=inline&x=1+2\n\n0\nX-Custom: val1\nContent-Type: application/x-www-form-urlencoded\n\nname=ada&role=admin"
+    let req = Request.read(std.bytes.of_str(raw))
+    assert req.method == "POST"
+    assert req.path() == "/v1/files/abc"
+    assert req.query("disposition") == .Some("inline")
+    assert req.query("x") == .Some("1 2")
+    assert req.header("x-custom") == .Some("val1")
+    assert req.form("name") == .Some("ada")
+    assert req.form("role") == .Some("admin")
+}
+
+test "Headers set replaces case-insensitively and drops CR/LF" {
+    let h = Headers.new()
+    h.add("Content-Type", "text/plain")
+    h.set("content-type", "application/json")
+    h.add("X-Bad", "a\r\nb")
+    assert h.get("CONTENT-TYPE") == .Some("application/json")
+    assert h.get("X-Bad") == .None
+}
+
+test "D1 decode_run and encode_values" {
+    let run_bytes = std.bytes.Bytes.new()
+    run_bytes.push_u64_le(3)
+    run_bytes.push_u64_le(42)
+    let r = try decode_run(run_bytes.view_of())
+    assert r is .Ok(v) && v.changes == 3 && v.last_row_id == 42
+
+    let enc = encode_values([Value.Null, Value.Int { value: -7 }, Value.Text { value: "hi" }])
+    assert enc.len() > 0
+}

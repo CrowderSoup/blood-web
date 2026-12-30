@@ -101,6 +101,9 @@ pub enum Response {
     Proxy { url: str, method: str, headers: Vec<Header>, resp_headers: Vec<Header> }
     Asset { headers: Vec<Header>, cache_immutable_if_v: bool, noindex: bool }
     Fetch { req_id: u32, url: str, method: str, headers: Vec<Header>, cache_ttl_s: u32 }
+    /// Extensible host binding call (e.g. D1, R2, Crypto, Wait) executed by the JS host
+    /// and resumed via `bw_http_resume(handle, req_id, status, body_bytes)`.
+    Call { req_id: u32, target: str, op: str, headers: Vec<Header>, body: Vec<u8> }
     /// Sends `chunk`, waits for the client to want more and then `delay_ms`, and resumes the
     /// handler with `req_id` (nonzero), status 200, and an empty body. The first `Stream` sets the
     /// status and headers. Later steps may return `Stream` or `Fetch`; a `Reply` or `ReplyBytes`
@@ -225,6 +228,20 @@ pub fn Response.encode(a: Response) -> str {
             out.push_byte('\n')
             wrk_push_hdrs(mut out, "H:", headers)
             out.push_byte('\n')
+        }
+        .Call { req_id, target, op, headers, body } => {
+            out.push_str("CALL ")
+            out.push_u64(req_id.to_u64())
+            out.push_byte(' ')
+            wrk_push_single_line(mut out, target, false)
+            out.push_byte(' ')
+            wrk_push_single_line(mut out, op, false)
+            out.push_byte('\n')
+            wrk_push_hdrs(mut out, "H:", headers)
+            out.push_byte('\n')
+            if body.len() > 0 {
+                out.push_str(base64_encode(body))
+            }
         }
         .Stream { req_id, status, headers, chunk, delay_ms } => {
             out.push_str("STREAM ")

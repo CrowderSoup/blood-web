@@ -1,0 +1,7 @@
+/// cf: zero-FFI step-based Cloudflare Workers bindings (D1, R2, Crypto, Vars, Wait) for blood-web.
+Package {
+    name: "cf"
+    caps: []
+    test_caps: []
+    deps: [Dep { name: "web" }]
+}

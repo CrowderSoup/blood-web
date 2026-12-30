@@ -102,6 +102,7 @@ pub struct FieldOptions {
     pub kind: FieldKind = .Text
     pub name: view str = ""
     pub class: view str = ""
+    pub role: view str = ""
     pub placeholder: view str = ""
     pub autocomplete: view str = ""
     pub inputmode: view str = ""
@@ -111,6 +112,8 @@ pub struct FieldOptions {
     pub disabled: bool = false
     pub readonly: bool = false
     pub bare: bool = false
+    /// Extra attributes applied via `View.attr` (e.g. `aria-controls`, `aria-activedescendant`).
+    pub attrs: Vec<(str, str)> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -134,6 +137,7 @@ pub enum Aria {
 }
 
 /// Tier 1 declarative page actions that run with `blood-tap.js` and zero WASM.
+/// `Copy` sets `data-bw-copied="1"` for 1400 ms after a successful clipboard write (useful for styling icon-only buttons).
 @derive(Eq, Show)
 pub enum Tap {
     Copy { text: str, done: str = "Copied" }
@@ -360,6 +364,9 @@ pub fn Response.text(r: Response) -> str {
     std.text.from_utf8_lossy(r.body)
 }
 
+/// Decodes the response body as JSON via `std.json.decode`.
+/// Note: for manual JSON parsing in size-sensitive browser Wasm islands, prefer `std.json.Cursor`
+/// over `std.json.Doc.parse`, which eagerly links `f64` parsing even when no float fields are read.
 pub fn Response.json<T: std.Json>(r: Response) -> Result<T, NetError> {
     let raw = std.text.from_utf8_lossy(r.body)
     match try { std.json.decode<T>(raw)? } {
@@ -411,18 +418,41 @@ pub fn Listen.flags(l: Listen) -> u8 {
 }
 
 @derive(Copy, Eq, Show)
+pub enum PointerKind { Mouse, Touch, Pen, Unknown }
+
+pub fn PointerKind.code(k: PointerKind) -> u8 {
+    match k {
+        .Mouse => 0u8,
+        .Touch => 1u8,
+        .Pen => 2u8,
+        .Unknown => 3u8,
+    }
+}
+
+pub fn PointerKind.from_code(b: u8) -> PointerKind {
+    match b {
+        0u8 => .Mouse,
+        1u8 => .Touch,
+        2u8 => .Pen,
+        _ => .Unknown,
+    }
+}
+
+@derive(Copy, Eq, Show)
 pub struct PointerEvent {
     pub button: u8 = 0u8
     pub x: f32 = 0.0
     pub y: f32 = 0.0
+    pub kind: PointerKind = .Mouse
 }
 
 impl Wire for PointerEvent {
-    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent") }
+    fn schema() -> u64 { wire_hash(FNV_OFFSET, "web.PointerEvent:v2") }
     fn put(x: Self, mut out: WireOut) {
         out.u8(x.button)
         out.f32(x.x)
         out.f32(x.y)
+        out.u8(x.kind.code())
     }
     fn take(mut src: WireIn) -> Self fails { WireError } {
         if src.remaining() == 0u64 { return PointerEvent {} }
@@ -430,7 +460,8 @@ impl Wire for PointerEvent {
         if src.remaining() < 8u64 { return PointerEvent { button } }
         let x = src.f32()?
         let y = src.f32()?
-        PointerEvent { button, x, y }
+        let kind = if src.remaining() > 0u64 { PointerKind.from_code(src.u8()?) } else { PointerKind.Mouse }
+        PointerEvent { button, x, y, kind }
     }
 }
 
@@ -556,6 +587,9 @@ pub const POINTER_UP: On<PointerEvent> = On { code: 4u8 }
 pub const POINTER_CANCEL: On<PointerEvent> = On { code: 5u8 }
 pub const POINTER_ENTER: On<PointerEvent> = On { code: 6u8 }
 pub const POINTER_LEAVE: On<PointerEvent> = On { code: 7u8 }
+/// Element `keydown` event. `Listen { prevent: true }` runs unconditionally in JS before Wasm
+/// sees the key (so it cannot selectively block e.g. arrow keys while keeping typing); use
+/// `Subs.shortcut` with `ignore_inputs: false` to `preventDefault()` specific keys inside inputs.
 pub const KEY_DOWN: On<KeyEvent> = On { code: 10u8 }
 pub const KEY_UP: On<KeyEvent> = On { code: 11u8 }
 pub const INPUT: On<InputEvent> = On { code: 12u8 }

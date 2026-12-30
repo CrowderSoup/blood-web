@@ -199,48 +199,61 @@ export async function loadWasmInstance(url, opts = {}) {
 }
 
 export function createRuntime(ex, wasmBytes = 0) {
+  let retired = false;
   let inCap = 1024;
-  let inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+  let inPtr = 0;
   let outCap = 16384;
-  let outPtr = ex.blood_alloc(outCap, 16) >>> 0;
+  let outPtr = 0;
+
+  function retiredError(label) {
+    return new Error(BW_DEV
+      ? `blood-web: WASM instance retired after trap [${label}]`
+      : "blood-web: WASM instance retired after trap");
+  }
 
   function guard(label, fn) {
-    if (BW_DEV) {
-      try { return fn(); } catch (err) {
-        if (typeof ex.__blood_last_trap_ptr === "function" && ex.memory) {
-          const ptr = ex.__blood_last_trap_ptr() >>> 0;
-          const buf = ex.memory.buffer;
-          if (ptr && ptr + 16 <= buf.byteLength) {
-            const dv = new DataView(buf, ptr, 16);
-            const kind = dv.getUint32(0, true);
-            const exprId = dv.getInt32(4, true);
-            const name = kind === 255 ? "unhandled_fail" : (TRAP_NAMES[kind] || `trap_${kind}`);
-            throw new Error(`WASM trap [${label}] ${name} (expr=${exprId})`, { cause: err });
-          }
+    if (retired) throw retiredError(label);
+    try {
+      return fn();
+    } catch (err) {
+      retired = true;
+      if (BW_DEV && typeof ex.__blood_last_trap_ptr === "function" && ex.memory) {
+        let ptr = 0;
+        try { ptr = ex.__blood_last_trap_ptr() >>> 0; } catch {}
+        const buf = ex.memory.buffer;
+        if (ptr && ptr + 16 <= buf.byteLength) {
+          const dv = new DataView(buf, ptr, 16);
+          const kind = dv.getUint32(0, true);
+          const exprId = dv.getInt32(4, true);
+          const name = kind === 255 ? "unhandled_fail" : (TRAP_NAMES[kind] || `trap_${kind}`);
+          throw new Error(`WASM trap [${label}] ${name} (expr=${exprId})`, { cause: err });
         }
-        throw err;
       }
+      throw err;
     }
-    return fn();
   }
+
+  inPtr = guard("ALLOC", () => ex.blood_alloc(inCap, 16) >>> 0);
+  outPtr = guard("ALLOC", () => ex.blood_alloc(outCap, 16) >>> 0);
 
   function ensureIn(n) {
     if (n <= inCap) return;
-    if (inPtr) ex.blood_free(inPtr, inCap);
+    if (inPtr) { const p = inPtr; inPtr = 0; guard("FREE", () => ex.blood_free(p, inCap)); }
     inCap = Math.max(n, inCap * 2);
-    inPtr = ex.blood_alloc(inCap, 16) >>> 0;
+    inPtr = guard("ALLOC", () => ex.blood_alloc(inCap, 16) >>> 0);
   }
 
   function ensureOut(n) {
     if (n <= outCap) return;
-    if (outPtr) ex.blood_free(outPtr, outCap);
+    if (outPtr) { const p = outPtr; outPtr = 0; guard("FREE", () => ex.blood_free(p, outCap)); }
     outCap = Math.max(n, outCap * 2);
-    outPtr = ex.blood_alloc(outCap, 16) >>> 0;
+    outPtr = guard("ALLOC", () => ex.blood_alloc(outCap, 16) >>> 0);
   }
 
   const h = guard("INIT", () => ex.bw_call(ABI.INIT, 0n, 0, 0, 0, 0, 0));
 
   function call(op, arg, input = EMPTY, label = `op_${op}`, copy = false) {
+    if (retired) throw retiredError(label);
     ensureIn(input.byteLength);
     if (input.byteLength > 0) new Uint8Array(ex.memory.buffer, inPtr, input.byteLength).set(input);
     let need = Number(guard(label, () => ex.bw_call(op, h, arg, inPtr, input.byteLength, outPtr, outCap)));
@@ -253,7 +266,7 @@ export function createRuntime(ex, wasmBytes = 0) {
     return copy ? view.slice() : view;
   }
 
-  return { ex, h, wasmBytes, call };
+  return { ex, h, wasmBytes, call, get retired() { return retired; } };
 }
 
 export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY) {
@@ -312,7 +325,7 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
     const span = el.__bspan;
     if (span !== undefined) {
       const b = el.__bh;
-      if (b !== undefined) {
+      if (b !== undefined && nodes[b] === el) {
         const end = b + span;
         for (let i = b; i <= end; i++) nodes[i] = undefined;
         el.__bh = undefined;
@@ -329,8 +342,8 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
       ch = ch.nextSibling;
     }
     const h = el.__bh;
-    if (h !== undefined) {
-      if (nodes[h] === el) nodes[h] = undefined;
+    if (h !== undefined && nodes[h] === el) {
+      nodes[h] = undefined;
       el.__bh = undefined;
     }
     if (BW_VDOM || BW_EXT) {
@@ -350,7 +363,9 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
 
   function encodeDomPayload(evCode, e, el) {
     if ((evCode >= 1 && evCode <= 7) || evCode === 37) {
-      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).done();
+      const pt = e.pointerType;
+      const pk = pt === "touch" ? 1 : pt === "pen" ? 2 : pt === "mouse" || pt === undefined ? 0 : 3;
+      return new Writer(16).u8(e.button || 0).f32(e.clientX || 0).f32(e.clientY || 0).u8(pk).done();
     }
     if (evCode === 10 || evCode === 11) return encodeKeyPayload(e);
     if (evCode === 12 || evCode === 13) {
@@ -657,12 +672,19 @@ export function mountIsland(root, runtime, islandId, partName, propBytes = EMPTY
           if (el) {
             el.parentNode?.removeChild(el);
             dropSubtree(el);
+            nodes[h] = undefined;
           }
           break;
         }
         case 7: { // SET_TEXT
           const el = nodes[r.u32()], text = r.str();
-          if (el && el.nodeValue !== text) el.nodeValue = text;
+          if (el) {
+            const old = el.nodeValue;
+            if (old !== text) {
+              if (old && el.appendData && text.startsWith(old)) el.appendData(text.slice(old.length));
+              else el.nodeValue = text;
+            }
+          }
           break;
         }
         case 8: { // SET_ATTR
