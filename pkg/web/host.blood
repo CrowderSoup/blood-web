@@ -56,10 +56,12 @@ priv fn dispatch_begin(
             let _ = std.hot.try_box_put<InstanceTable>(h, move table)
             return .Done(0u64)
         }
-        dispatch_frame(mut table, op, arg, input)
-        let n = copy_last_out(table.last_out, mut out)
-        let _ = std.hot.try_box_put<InstanceTable>(h, move table)
-        return .Done(n)
+        if op == web.internal.HOST_LAYOUT || !island_has_tick(table, arg) {
+            dispatch_frame(mut table, op, arg, input)
+            let n = copy_last_out(table.last_out, mut out)
+            let _ = std.hot.try_box_put<InstanceTable>(h, move table)
+            return .Done(n)
+        }
     }
 
     let target_name = if op == web.internal.HOST_OPEN || op == web.internal.HOST_RESTORE {
@@ -132,6 +134,8 @@ priv fn mount_no_hmr<S: Wire + std.Storable, M: std.Storable, P: Wire + Default 
             ops: OpBuffer.new(),
             pending_cmds: move pending,
             dirty: true,
+            has_tick: app.tick_fn is .Some(_),
+            tick_active: app.tick_fn is .Some(_),
             restore_status: .None,
         })
         b.table.last_out = [1u8]
@@ -148,7 +152,19 @@ priv fn mount_no_hmr<S: Wire + std.Storable, M: std.Storable, P: Wire + Default 
         b.table.last_out = run_commit(mut b.table.islands[idx], app, false)
     } else if b.op == web.internal.HOST_EVENT {
         b.table.last_out = run_event(mut b.table.islands[idx], app, b.input)
+    } else if b.op == web.internal.HOST_FRAME {
+        if app.tick_fn is .Some(tf) && app.tick_hooks is .Some(th) {
+            let sbox = b.table.islands[idx].state_box
+            if std.hot.try_box_take<S>(sbox) is .Some(state) {
+                let ff = th.frame
+                let out: Vec<u8> = []
+                ff(mut b.table.islands[idx], mut state, tf, b.input, mut out)
+                b.table.last_out = move out
+                let _ = std.hot.try_box_put<S>(sbox, move state)
+            }
+        }
     } else if b.op == web.internal.HOST_CLOSE {
+        if app.tick_hooks is .Some(th) { let df = th.drop_cells; df(mut b.table.islands[idx].store) }
         let sbox = b.table.islands[idx].state_box
         let _ = std.hot.try_box_drop<S>(sbox)
         let _ = b.table.islands.remove(idx) catch { NotFound => return }
