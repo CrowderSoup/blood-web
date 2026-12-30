@@ -799,11 +799,13 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   let ex = null;
   let booting = null;
   const rawOptMaxReq = options ? options.maxRequestBytes : undefined;
-  const hasOptMaxReq = rawOptMaxReq !== undefined && rawOptMaxReq !== null
+  const optMaxReqFn = typeof rawOptMaxReq === "function" ? rawOptMaxReq : null;
+  const hasOptMaxReq = !optMaxReqFn && rawOptMaxReq !== undefined && rawOptMaxReq !== null
     && !(typeof rawOptMaxReq === "string" && rawOptMaxReq.trim() === "");
   const optMaxReq = hasOptMaxReq
     ? nonNegativeLimit(rawOptMaxReq, DEFAULT_MAX_REQUEST_BYTES)
     : null;
+  const onAction = options && typeof options.onAction === "function" ? options.onAction : null;
   const maxFetchBytes = positiveLimit(options && options.maxFetchBytes, DEFAULT_MAX_FETCH_BYTES);
   const cacheState = { lastGood: new Map(), lastGoodBytes: 0, inflight: new Map(), retryAt: new Map() };
   const runtime = { cacheState, maxFetchBytes };
@@ -825,6 +827,7 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
     slot.exports = raw;
     const ex = { ...raw, slot, pooled: true };
     if (raw.bw_http_resume) ex.bw_http_resume = WebAssembly.promising(raw.bw_http_resume);
+    if (raw.bw_scheduled) ex.bw_scheduled = WebAssembly.promising(raw.bw_scheduled);
     ex.release = () => {
       slot.request = slot.env = slot.ctx = null;
       if (idle.length < maxIdle && raw.memory.buffer.byteLength <= maxIdleBytes) idle.push(ex);
@@ -849,9 +852,11 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
   };
   return {
     async fetch(request, env = {}, ctx) {
-      const maxReqBytes = optMaxReq !== null
-        ? optMaxReq
-        : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
+      const maxReqBytes = optMaxReqFn
+        ? nonNegativeLimit(optMaxReqFn(request, env), DEFAULT_MAX_REQUEST_BYTES)
+        : optMaxReq !== null
+          ? optMaxReq
+          : nonNegativeLimit(env && env.MAX_REQUEST_BYTES, DEFAULT_MAX_REQUEST_BYTES);
       let body = NO_BYTES;
       if (request.method !== "GET" && request.method !== "HEAD") {
         try {
@@ -874,12 +879,34 @@ export function createWorker(wasmModuleOrBytes, options = {}) {
       try {
         inBuf = alloc(e, reqBytes);
         const action = await invoke(e, inBuf, env, ctx, body, runtime);
+        if (onAction) {
+          const handled = await onAction(action, request, env, ctx);
+          if (handled instanceof Response) return handled;
+        }
         return await materialize(action, request, env, body);
       } catch (err) {
         if (err instanceof WasmAllocError) return new Response("service unavailable", { status: 503 });
         throw err;
       } finally {
         free(e, inBuf);
+      }
+    },
+    async scheduled(event, env = {}, ctx) {
+      const e = makeImports ? await takeInstance() : await ready();
+      if (typeof e.bw_scheduled !== "function") {
+        if (e.pooled) e.release();
+        throw new Error("blood-worker: missing bw_scheduled export");
+      }
+      if (makeImports) Object.assign(e.slot, { request: null, env, ctx });
+      const cronBytes = te.encode(String(event && event.cron ? event.cron : ""));
+      const atMs = event && event.scheduledTime ? Number(new Date(event.scheduledTime).getTime()) : Date.now();
+      let cronBuf = null;
+      try {
+        cronBuf = alloc(e, cronBytes);
+        return await e.bw_scheduled(cronBuf.ptr, cronBuf.len, BigInt(Math.floor(atMs)));
+      } finally {
+        free(e, cronBuf);
+        if (e.pooled) e.release();
       }
     },
   };

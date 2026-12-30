@@ -478,9 +478,42 @@ async function runBytesSuite(modPath) {
   }
 }
 
+// Per-request maxRequestBytes, onAction hook, and scheduled() handler.
+async function runHooksSuite(modPath) {
+  const { createWorker } = await import(modPath);
+  const orig = WebAssembly.instantiate;
+  let scheduledSeen = null;
+  WebAssembly.instantiate = async () => {
+    const exports = makeStubExports(() => "REPLY 200\nH:x-stream:obj-1\n\nok");
+    exports.bw_scheduled = (ptr, len, atMs) => {
+      scheduledSeen = { cron: new TextDecoder().decode(new Uint8Array(exports.memory.buffer, ptr, len)), atMs };
+      return 0;
+    };
+    return { exports };
+  };
+  try {
+    const w = createWorker(EMPTY_MOD, {
+      maxRequestBytes: (req) => (new URL(req.url).pathname === "/big" ? 10 : 3),
+      onAction: (action) => {
+        const key = action.headers.find(([k]) => k === "x-stream")?.[1];
+        return key ? new Response(`streamed:${key}`, { status: 200 }) : null;
+      },
+    });
+    assert.equal((await w.fetch(new Request("https://x.test/small", { method: "POST", body: "1234" }), {})).status, 413);
+    const okRes = await w.fetch(new Request("https://x.test/big", { method: "POST", body: "12345" }), {});
+    assert.equal(okRes.status, 200);
+    assert.equal(await okRes.text(), "streamed:obj-1");
+    await w.scheduled({ cron: "* * * * *", scheduledTime: 1700000000000 }, {});
+    assert.deepEqual(scheduledSeen, { cron: "* * * * *", atMs: 1700000000000n });
+  } finally {
+    WebAssembly.instantiate = orig;
+  }
+}
+
 for (const path of process.argv.includes("--source") ? ["./blood-worker.js"] : ["./blood-worker.js", "./blood-worker.min.js"]) {
   await runImportSuite(path);
   await runBytesSuite(path);
+  await runHooksSuite(path);
 }
 await runSuite("./blood-worker.js");
 await runSuite("./blood-worker.min.js");
