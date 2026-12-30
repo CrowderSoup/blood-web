@@ -20,7 +20,7 @@ pub enum Msg {
     SetStatus(u64, Status)
     Delete(u64)
     Retry
-    Loaded(u32, Result<web.Response, web.NetError>)
+    Loaded(web.RequestId, Result<web.Response, web.NetError>)
 }
 
 pub fn init(move p: Props) -> State {
@@ -37,9 +37,14 @@ pub fn on_mount(mut s: State, _env: web.Env, mut c: web.Cmds<Msg>) {
 }
 
 priv fn start_load(mut s: State, mut c: web.Cmds<Msg>) {
+    if s.load_req is .Some(prev) { c.abort(prev) }
     s.load = .Pending
-    s.load_req += 1u32
-    c.fetch(load_key(s.load_req), "/api/items")
+    s.load_req = .Some(c.fetch(web.Request.get("/api/items")))
+}
+
+pub fn listen(_s: State, mut sub: web.Subs<Msg>) {
+    sub.route<Route, Msg> { move r => .Routed(r) }
+    sub.responses { id, move res => .Loaded(id, move res) }
 }
 
 priv fn finish_load(mut s: State, move res: Result<web.Response, web.NetError>) {
@@ -263,7 +268,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             start_load(mut s, mut c)
         },
         .Loaded(req, res) => {
-            if req != s.load_req { c.skip_draw(); return }
+            if s.load_req != .Some(req) { c.skip_draw(); return }
+            s.load_req = .None
             finish_load(mut s, move res)
         },
     }

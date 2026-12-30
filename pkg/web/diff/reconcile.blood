@@ -184,10 +184,10 @@ priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     let sub_i = n.attr_off
     if sub_i != MEMO_RETAINED && sub_i.to_u64() < ctx.subs.len() {
         if std.mem.replace(mut ctx.subs[sub_i.to_u64()], .None) is .Some(sub) {
-            let MemoSub { key, rev, tree: st, has_subs } = sub
+            let MemoSub { key, rev, tree: st } = sub
             let root_i = st.first_root.to_u64()
             let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
-            MemoStore.put(mut ctx.memos, key, rev, move st, did, has_subs)
+            MemoStore.put(mut ctx.memos, key, rev, move st, did)
             tree.nodes[idx].dom_id = did
             return did
         }
@@ -195,10 +195,10 @@ priv fn memo_create_detached(mut tree: Tree, idx: u64, use_tpl: bool, mut ctx: D
     // Retained memo moved to a brand-new parent: rebuild from cached tree if present.
     if ctx.memos.by_key.lookup(n.key_id) is .Some(si) {
         if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old) {
-            let MemoEntry { key, rev, tree: st, has_subs, .. } = old
+            let MemoEntry { key, rev, tree: st, .. } = old
             let root_i = st.first_root.to_u64()
             let did = emit_create_detached(mut st, root_i, use_tpl, mut ctx, mut ops)
-            ctx.memos.entries[si] = .Some(MemoEntry { key, rev, tree: move st, root_did: did, has_subs })
+            ctx.memos.entries[si] = .Some(MemoEntry { key, rev, tree: move st, root_did: did })
             tree.nodes[idx].dom_id = did
             return did
         }
@@ -225,7 +225,7 @@ priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u
         new_t.nodes[ni].dom_id = prev_did
         return
     }
-    let MemoSub { key, rev, tree: next_st, has_subs } = sub
+    let MemoSub { key, rev, tree: next_st } = sub
     let nroot = next_st.first_root.to_u64()
     if ctx.memos.by_key.lookup(key) is .Some(si) {
         if std.mem.replace(mut ctx.memos.entries[si], .None) is .Some(old_e) {
@@ -241,7 +241,7 @@ priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u
             }
             // Restore old entry briefly so MemoStore.put unindexes old handlers cleanly.
             ctx.memos.entries[si] = .Some(move old_e)
-            MemoStore.put(mut ctx.memos, key, rev, move next_st, did, has_subs)
+            MemoStore.put(mut ctx.memos, key, rev, move next_st, did)
             new_t.nodes[ni].dom_id = did
             return
         }
@@ -249,7 +249,7 @@ priv fn memo_patch(old_t: Tree, oi: u64, mut new_t: Tree, ni: u64, parent_dom: u
     let did = emit_create_detached(mut next_st, nroot, false, mut ctx, mut ops)
     ops.insert_before(parent_dom, did, prev_did)
     ops.remove(prev_did)
-    MemoStore.put(mut ctx.memos, key, rev, move next_st, did, has_subs)
+    MemoStore.put(mut ctx.memos, key, rev, move next_st, did)
     new_t.nodes[ni].dom_id = did
 }
 
@@ -275,11 +275,11 @@ priv fn emit_adopt(mut tree: Tree, idx: u64, parent_dom: u32, child_idx: u32, mu
         let sub_i = n.attr_off.to_u64()
         if sub_i < ctx.subs.len() {
             if std.mem.replace(mut ctx.subs[sub_i], .None) is .Some(sub) {
-                let MemoSub { key, rev, tree: st, has_subs } = sub
+                let MemoSub { key, rev, tree: st } = sub
                 let ri = st.first_root.to_u64()
                 emit_adopt(mut st, ri, parent_dom, child_idx, mut ctx, mut ops)
                 let did = st.nodes[ri].dom_id
-                MemoStore.put(mut ctx.memos, key, rev, move st, did, has_subs)
+                MemoStore.put(mut ctx.memos, key, rev, move st, did)
                 tree.nodes[idx].dom_id = did
             }
         }

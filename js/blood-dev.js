@@ -146,7 +146,6 @@ es.addEventListener("wasm", async (e) => {
 es.addEventListener("server", (e) => {
   const d = JSON.parse(e.data);
   hideError();
-  for (const isl of window.__bwIslands || []) isl.refreshLoads();
   refreshSourcePane();
   if (!d.silent) {
     setBadge(`server ${d.elapsed_ms} ms · boot ${d.swap_ms} ms`, "ok");
@@ -160,7 +159,6 @@ es.addEventListener("swap", async (e) => {
   hideError();
   try {
     await swapAllWasm(d.url, { elapsed_ms: d.wasm_ms });
-    for (const isl of window.__bwIslands || []) isl.refreshLoads();
     refreshSourcePane();
     setBadge(`pair ${d.wasm_ms}+${d.server_ms} ms`, "ok");
     trace("hmr", { event: "contract-swap", wasmMs: d.wasm_ms, serverMs: d.server_ms, swapMs: d.swap_ms, contract: d.contract_hash });

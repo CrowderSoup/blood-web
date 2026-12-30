@@ -117,7 +117,7 @@ pub enum Event {
     Cleared
 }
 
-/// Lightweight server metadata returned by `GET /api/meta` (read via `v.load`).
+/// Lightweight server metadata returned by `GET /api/meta` (fetched via `Cmds.fetch`).
 @derive(Eq, Show, Default, std.Json, web.Wire)
 pub struct ServerMeta {
     pub greeting: str = "SQLite WAL · pure Blood"

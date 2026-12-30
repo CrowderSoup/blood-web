@@ -99,7 +99,7 @@ test "routes parse, print back, and reject bad ids" {
     assert html(State.open("path=/items/9&seed=3")).contains("deleted or never existed")
 }
 
-test "navigation and on_route follow history and skip redundant route echoes" {
+test "navigation and Subs.route follow history and skip redundant route echoes" {
     let s = State.open("path=/&seed=3")
     let c1 = send(mut s, .Go(.Detail(2u64)))
     assert s.route == Route.Detail(2u64)
@@ -113,8 +113,8 @@ test "navigation and on_route follow history and skip redundant route echoes" {
     assert c2.is_skip_draw()
     assert s.notice == "Keep me"
 
-    // Route pass via `v.on_route` decodes `/` back into `Msg.Routed(.List)`.
-    let routed = web.internal.route_path<Msg>("/") { v => draw(s, mut v) }
+    // Route pass via `Subs.route` decodes `/` back into `Msg.Routed(.List)`.
+    let routed = web.internal.route_path<Msg>("/") { sub => listen(s, mut sub) }
     assert routed.len() == 1u64
     for m in move routed { let _ = send(mut s, move m) }
     assert s.route == Route.List
@@ -206,42 +206,49 @@ test "server post checks csrf, then the user, then the same validation" {
 
 test "load shows errors, retries, and ignores replies to older attempts" {
     let s = State.open("path=/&user=dax")
-    let mc = web.Cmds.new<Msg>()
+    let r1 = web.internal.request_id(1u64)
+    let r2 = web.internal.request_id(2u64)
+    let r3 = web.internal.request_id(3u64)
+    let r4 = web.internal.request_id(4u64)
+    let mc = web.internal.cmds_from<Msg>(1u64)
     on_mount(mut s, web.Env {}, mut mc)
     assert web.internal.host_cmd_count(mc) == 1u64
-    assert web.internal.fetches(mc) == [("load-1", "/api/items")]
+    assert web.internal.fetches(mc) == [(r1, "/api/items")]
     assert html(s).contains("Loading tasks...")
 
     // Creating now would be lost when the reply replaces the list, so it is refused.
     let _ = send(mut s, .Create(web.Form.from_urlencoded("title=Too+early&priority=1")))
     assert s.items.is_empty() && !s.notice.is_empty()
 
-    let _ = send(mut s, .Loaded(1u32, .Err(.Offline)))
+    let _ = send(mut s, .Loaded(r1, .Err(.Offline)))
     assert s.load is .Failed(_)
     assert html(s).contains("Could not reach the server: offline")
 
-    let rc = send(mut s, .Retry)
+    let rc = web.internal.cmds_from<Msg>(2u64)
+    on(mut s, .Retry, mut rc)
     assert s.load is .Pending
-    assert web.internal.host_cmd_count(rc) == 1u64 && web.internal.fetches(rc) == [("load-2", "/api/items")]
-    let stale = send(mut s, .Loaded(1u32, ok_reply("id=1&title=Stale&priority=1&status=open")))
+    assert web.internal.host_cmd_count(rc) == 1u64 && web.internal.fetches(rc) == [(r2, "/api/items")]
+    let stale = send(mut s, .Loaded(r1, ok_reply("id=1&title=Stale&priority=1&status=open")))
     assert stale.is_skip_draw()
     assert s.load is .Pending && s.items.is_empty()
 
-    let _ = send(mut s, .Loaded(2u32, .Err(.Status(503u16, "busy"))))
+    let _ = send(mut s, .Loaded(r2, .Err(.Status(503u16, "busy"))))
     assert html(s).contains("The server answered 503.")
 
-    let _ = send(mut s, .Retry)
-    let _ = send(mut s, .Loaded(3u32, ok_reply("id=4&title=&priority=1&status=open")))
+    let rc3 = web.internal.cmds_from<Msg>(3u64)
+    on(mut s, .Retry, mut rc3)
+    let _ = send(mut s, .Loaded(r3, ok_reply("id=4&title=&priority=1&status=open")))
     assert s.load is .Failed(_)
 
-    // Deliver the fourth attempt through `v.on_fetch` routing.
-    let _ = send(mut s, .Retry)
+    // Deliver the fourth attempt through `Subs.responses` routing.
+    let rc4 = web.internal.cmds_from<Msg>(4u64)
+    on(mut s, .Retry, mut rc4)
     let body = "id=4&title=Write+docs&priority=2&status=doing\nid=9&title=Ship&priority=1&status=done\n"
     let fw = web.WireOut.new()
     fw.u8(1u8)
     fw.u16(200u16)
     fw.bytes(std.bytes.of_str(body))
-    let routed = web.internal.route_fetch<Msg>("load-4", fw.into_vec()) { v => draw(s, mut v) }
+    let routed = web.internal.route_fetch<Msg>(r4, fw.into_vec()) { sub => listen(s, mut sub) }
     assert routed.len() == 1u64
     for m in move routed { let _ = send(mut s, move m) }
     assert s.load == LoadState.Ready(2u64)

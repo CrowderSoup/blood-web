@@ -6,7 +6,7 @@
 namespace crud
 
 pub fn app() -> web.App<State, Msg, Props> {
-    web.App.from("crud", init, draw, on).on_mount(on_mount)
+    web.App.from("crud", init, draw, on).on_mount(on_mount).listen(listen)
 }
 
 

@@ -447,13 +447,13 @@ test "Num.sub and Num.add preserve 3+ distinct springs and cancel matching terms
     assert Store.spring_value(st, cancelled) == .Some(100.0)
 }
 
-test "web.net.events encodes default and custom SSE event names" {
-    let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
-    web.net.events(mut v, "def", "/e1") { move _ev => () }
-    web.net.events(mut v, "custom", "/e2", events: ["delta", "done"]) { move _ev => () }
-    assert v.core.sse_decls.len() == 2u64
-    assert v.core.sse_decls[0u64].events == ["message"]
-    assert v.core.sse_decls[1u64].events == ["delta", "done"]
+test "Subs.events encodes default and custom SSE event names" {
+    let sub = subs_collect<()>(false)
+    sub.events("def", "/e1") { move _ev => () }
+    sub.events("custom", "/e2", events: ["delta", "done"]) { move _ev => () }
+    assert sub.core.sse_decls.len() == 2u64
+    assert sub.core.sse_decls[0u64].events == ["message"]
+    assert sub.core.sse_decls[1u64].events == ["delta", "done"]
 
     let ops = OpBuffer.new()
     ops.clear(1u32)
@@ -488,13 +488,14 @@ test "pointer event descriptors route PointerEvent coordinates" {
     assert POINTER_CANCEL.code == EV_POINTER_CANCEL
 }
 
-test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: true" {
+test "Cmds.fetch assigns monotonic RequestId, forwards Request.headers, and View.button supports stop: true" {
     let c = Cmds.new<()>()
-    c.fetch("ping", "/api/ping", FetchOptions {
-        method: .Post,
-        body: .None,
-        headers: [("Content-Type", "application/json"), ("X-Req", "1")],
-    })
+    let id1 = c.fetch(
+        Request.post("/api/ping")
+            .with_header("Content-Type", "application/json")
+            .with_header("X-Req", "1"),
+    )
+    assert id1 == RequestId { raw: 1u64 }
     assert c.host.len() == 1u64
     assert c.host[0u64].headers.len() == 2u64
 
@@ -509,10 +510,10 @@ test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: tr
     let raw = ops.encode()
     assert raw.len() > web.internal.BWOP_HEADER_LEN
     assert ops.body.byte(0u64) == web.internal.OP_CMD_FETCH
-    assert ops.body.byte(1u64) == 0u8
+    assert ops.body.byte(1u64) == 1u8
     assert ops.bins.is_empty()
     let arena = std.text.from_utf8_lossy(ops.strs.view_of())
-    assert arena == "pingPOST/api/pingContent-Typeapplication/jsonX-Req1"
+    assert arena == "POST/api/pingContent-Typeapplication/jsonX-Req1"
 
     let v = view_from_core<()>(ViewCore.new_render(Store.new(), false))
     v.button("b1", "Normal", ())
@@ -523,19 +524,21 @@ test "Cmds.fetch forwards FetchOptions.headers and View.button supports stop: tr
     assert v.core.tree.handlers[h2].flags == 2u8
 }
 
-test "global shortcuts encode, diff, skip SSR, and route KeyEvent" {
-    let ssr = view_from_core<str>(ViewCore.new_render(Store.new(), true))
-    ssr.on_shortcut("find", "/") { move _ev => "find" }
+test "global shortcuts encode, diff, skip SSR, and route through Subs" {
+    let ssr = subs_collect<str>(true)
+    ssr.shortcut("/", "find")
     assert ssr.core.shortcut_decls.is_empty()
+    assert ssr.core.wants_net
 
-    let v = view_from_core<str>(ViewCore.new_render(Store.new(), false))
-    v.on_shortcut("find", "/") { move _ev => "find" }
-    v.on_shortcut("pal", "k", meta: true, shift: true, ignore_inputs: false) { move _ev => "pal" }
-    assert v.core.shortcut_decls.len() == 2u64
+    let sub = subs_collect<str>(false)
+    sub.shortcut("/", "find")
+    sub.shortcut("k", "pal", meta: true, shift: true, ignore_inputs: false)
+    assert sub.core.shortcut_decls.len() == 2u64
     // Default: prevent (16) | ignore_inputs (32) = 48
-    assert v.core.shortcut_decls[0u64].flags == 48u8
+    assert sub.core.shortcut_decls[0u64].flags == 48u8
     // shift (1) | meta (8) | prevent (16) = 25
-    assert v.core.shortcut_decls[1u64].flags == 25u8
+    assert sub.core.shortcut_decls[1u64].flags == 25u8
+    let pal_id = sub.core.shortcut_decls[1u64].id.clone()
 
     let st = Store.new()
     let no_aims: [AimReq; 0] = []
@@ -544,13 +547,13 @@ test "global shortcuts encode, diff, skip SSR, and route KeyEvent" {
     let no_cmd: [HostCmd; 0] = []
     let o1 = OpBuffer.new()
     o1.clear(1u32)
-    emit_effects(mut st, no_aims, no_sse, no_tm, v.core.shortcut_decls, false, no_cmd, mut o1)
+    emit_effects(mut st, no_aims, no_sse, no_tm, sub.core.shortcut_decls, false, no_cmd, mut o1)
     assert o1.count == 1u32
 
     // Unchanged list emits nothing on the next commit.
     let o2 = OpBuffer.new()
     o2.clear(2u32)
-    emit_effects(mut st, no_aims, no_sse, no_tm, v.core.shortcut_decls, false, no_cmd, mut o2)
+    emit_effects(mut st, no_aims, no_sse, no_tm, sub.core.shortcut_decls, false, no_cmd, mut o2)
     assert o2.count == 0u32
 
     // Clearing shortcuts emits OP_CMD_SHORTCUTS with count 0.
@@ -560,14 +563,11 @@ test "global shortcuts encode, diff, skip SSR, and route KeyEvent" {
     emit_effects(mut st, no_aims, no_sse, no_tm, no_sc, false, no_cmd, mut o3)
     assert o3.count == 1u32
 
-    // Routing IN_SHORTCUT delivers KeyEvent.
-    let kw = WireOut.new()
-    Wire.put(KeyEvent { key: "k", meta: true, shift: true }, mut kw)
-    let rv = view_from_core<str>(ViewCore.new_route(Store.new(), .Shortcut { id: "pal" }, kw.into_vec()))
-    rv.on_shortcut("find", "/") { move _ev => "find" }
-    rv.on_shortcut("pal", "k", meta: true, shift: true) { move ev => if ev.meta { "pal-ok" } else { "bad" } }
-    assert rv.routed == ["pal-ok"]
-    assert rv.route_done()
+    // Routing IN_SHORTCUT matches by derived key+flags id.
+    let rs = subs_route<str>(.Shortcut { id: pal_id }, [])
+    rs.shortcut("/", "find")
+    rs.shortcut("k", "pal-ok", meta: true, shift: true, ignore_inputs: false)
+    assert rs.routed == ["pal-ok"]
 }
 
 test "KeyEvent and InputEvent preserve IME composing and View.field ignores composing input" {
@@ -778,7 +778,8 @@ test "dispatch and dispatch_bare forward Cmds.focus after DOM ops, even with ski
             ew.bytes(empty)
             let n = focus_call(bare, web.internal.HOST_EVENT, h, 1u32, ew.into_vec(), mut buf)
             assert n > web.internal.BWOP_HEADER_LEN
-            assert count_op(buf[0u64..n], web.internal.OP_SET_TEXT) == 1u32
+            let want_text = if !bare && key == "quiet" { 0u32 } else { 1u32 }
+            assert count_op(buf[0u64..n], web.internal.OP_SET_TEXT) == want_text
             // The focus op (u8 opcode + u64 key id) is the last one in the body.
             let head = WireIn.new(buf[16u64..20u64])
             let ops_len = (head.u32() ?? 0u32).to_u64()

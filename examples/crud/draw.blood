@@ -2,13 +2,6 @@
 namespace crud
 
 pub fn draw(s: State, mut v: web.View<Msg>) {
-    v.on_route<Route, Msg> { move r => .Routed(r) }
-    if s.load is .Pending && s.load_req > 0u32 {
-        let req = s.load_req
-        let key = load_key(req)
-        v.on_fetch(key) { move res => .Loaded(req, move res) }
-    }
-
     draw_header(s, mut v)
     v.p(class: "notice", role: "status") { v =>
         v.text(s.notice)

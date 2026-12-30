@@ -109,7 +109,7 @@ pub struct State {
     /// Row count of the last successful load.
     pub load: LoadState = .Pending
     /// Latest load attempt. Replies to older ones are ignored.
-    pub load_req: u32 = 0u32
+    pub load_req: Option<web.RequestId> = .None
     /// Oldest first, so creating a task is a push.
     pub items: Vec<Item> = []
     pub next_id: u64 = 1u64
@@ -168,7 +168,6 @@ pub fn Sort.parse(raw: str) -> Sort {
     .Newest
 }
 
-pub fn load_key(req: u32) -> str { "load-${req}" }
 
 /// Builds the initial state from typed island `Props`.
 /// Without `seed`, `on_mount` loads the tasks over HTTP.
@@ -182,7 +181,7 @@ pub fn State.from_props(move p: Props) -> State {
         user: move p.user,
         return_to: if route == Route.Login && wanted != Route.Login { wanted } else { Route.List },
         load: move load,
-        load_req: 0u32,
+        load_req: .None,
         items: seed_items(seed),
         next_id: seed + 1u64,
         query: "",

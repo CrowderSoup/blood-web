@@ -3,7 +3,7 @@ namespace web
 
 priv const TREE_WIRE_VERSION: u32 = 2u32
 priv const SNAP_MAGIC: u32 = 0x4e53_5742u32 // "BWSN" LE
-priv const SNAP_VERSION: u32 = 1u32
+priv const SNAP_VERSION: u32 = 2u32
 priv const FEAT_MOTION: u8 = 1u8
 priv const FEAT_NET: u8 = 2u8
 
@@ -17,11 +17,6 @@ priv enum PassMode {
 priv enum RouteTarget {
     None
     Dom { handler_id: u64, ev_code: u8 }
-    Fetch { key: str }
-    Sse { key: str }
-    Timer { key: str }
-    Shortcut { id: str }
-    Route
 }
 
 @derive(Copy)
@@ -43,10 +38,6 @@ priv struct ViewCore {
     pub memo_enabled: bool
     pub route_memo_owner: u64
     pub aims: Vec<AimReq>
-    pub sse_decls: Vec<SseDecl>
-    pub timer_decls: Vec<TimerDecl>
-    pub shortcut_decls: Vec<ShortcutDecl>
-    pub wants_route: bool
     pub faults: Vec<Fault>
     pub target: RouteTarget
     pub payload: Vec<u8>
@@ -71,10 +62,6 @@ pub fn ViewCore.new_render_with(move store: Store, move tree: Tree, move memos: 
         memo_enabled,
         route_memo_owner: 0u64,
         aims: [],
-        sse_decls: [],
-        timer_decls: [],
-        shortcut_decls: [],
-        wants_route: false,
         faults: [],
         target: .None,
         payload: [],
@@ -100,10 +87,6 @@ pub fn ViewCore.new_render(move store: Store, is_ssr: bool) -> ViewCore {
             memo_enabled: false,
             route_memo_owner: 0u64,
             aims: [],
-            sse_decls: [],
-            timer_decls: [],
-            shortcut_decls: [],
-            wants_route: false,
             faults: [],
             target: .None,
             payload: [],
@@ -130,10 +113,6 @@ pub fn ViewCore.new_ssr(cap: u64 = 4096u64) -> ViewCore {
         memo_enabled: false,
         route_memo_owner: 0u64,
         aims: [],
-        sse_decls: [],
-        timer_decls: [],
-        shortcut_decls: [],
-        wants_route: false,
         faults: [],
         target: .None,
         payload: [],
@@ -176,10 +155,6 @@ pub fn ViewCore.new_route_with(move store: Store, move memos: MemoStore, move ta
         memo_enabled: false,
         route_memo_owner: owner,
         aims: [],
-        sse_decls: [],
-        timer_decls: [],
-        shortcut_decls: [],
-        wants_route: false,
         faults: [],
         target: move target,
         payload: move payload,
@@ -368,28 +343,4 @@ pub fn ViewCore.add_binding(mut c: ViewCore, move prop: Prop, num: Num) {
     if c.is_route() || c.is_ssr() || c.open_stack.is_empty() { return }
     let idx_u32 = c.open_stack[c.open_stack.len() - 1u64]
     Tree.add_binding(mut c.tree, idx_u32, move prop, num)
-}
-
-pub fn ViewCore.matches_fetch(c: ViewCore, key: str) -> bool {
-    if !c.is_route() { return false }
-    match c.target { .Fetch { key: k } => k == key, _ => false }
-}
-
-pub fn ViewCore.matches_sse(c: ViewCore, key: str) -> bool {
-    if !c.is_route() { return false }
-    match c.target { .Sse { key: k } => k == key, _ => false }
-}
-
-pub fn ViewCore.matches_timer(c: ViewCore, key: str) -> bool {
-    if !c.is_route() { return false }
-    match c.target { .Timer { key: k } => k == key, _ => false }
-}
-
-pub fn ViewCore.matches_shortcut(c: ViewCore, id: str) -> bool {
-    if !c.is_route() { return false }
-    match c.target { .Shortcut { id: k } => k == id, _ => false }
-}
-
-pub fn ViewCore.matches_route(c: ViewCore) -> bool {
-    c.is_route() && (c.target is .Route)
 }

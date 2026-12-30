@@ -321,3 +321,16 @@ impl<T: Wire> Wire for Option<T> {
         else { fail .BadTag }
     }
 }
+
+impl<A: Wire, B: Wire> Wire for (A, B) {
+    fn schema() -> u64 { wire_mix(wire_mix(wire_hash(FNV_OFFSET, "Tuple2"), A.schema()), B.schema()) }
+    fn put(x: Self, mut out: WireOut) {
+        A.put(x.0, mut out)
+        B.put(x.1, mut out)
+    }
+    fn take(mut src: WireIn) -> Self fails { WireError } {
+        let a = A.take(mut src)?
+        let b = B.take(mut src)?
+        (move a, move b)
+    }
+}

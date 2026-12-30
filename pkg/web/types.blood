@@ -222,7 +222,7 @@ pub struct Head {
 }
 
 /// Submitted form values (name -> value pairs, preserving duplicates and order).
-@derive(Eq, Show)
+@derive(Eq, Show, Wire)
 pub struct Form {
     priv items: Vec<(str, str)>
 }
@@ -303,7 +303,7 @@ pub struct NavigateOptions {
     pub replace: bool = false
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, Wire)
 pub enum Method { Get, Head, Post, Put, Patch, Delete, Options }
 
 pub fn Method.as_str(m: Method) -> str {
@@ -318,24 +318,13 @@ pub fn Method.as_str(m: Method) -> str {
     }
 }
 
+@derive(Eq, Show, Wire)
 pub enum Body {
     None
     Text(str)
     Bytes(Vec<u8>)
     Json(str)
     Form(Form)
-}
-
-@derive(Copy)
-pub struct ReadOptions {
-    pub fresh: bool = false
-    pub seeded: bool = false
-}
-
-pub struct FetchOptions {
-    pub method: Method = .Get
-    pub body: Body = .None
-    pub headers: Vec<(str, str)> = []
 }
 
 @derive(Eq, Show)
@@ -373,12 +362,6 @@ pub fn NetError.is_ambiguous(e: NetError) -> bool {
         .Offline | .Timeout => true,
         _ => false,
     }
-}
-
-pub struct Loaded<T> {
-    pub value: Option<T> = .None
-    pub error: Option<NetError> = .None
-    pub loading: bool = false
 }
 
 pub struct Local<T> {
@@ -429,7 +412,7 @@ impl Wire for PointerEvent {
     }
 }
 
-/// Options for a declarative global `window` keyboard shortcut (`View.on_shortcut`).
+/// Options for a declarative global `window` keyboard shortcut (`Subs.shortcut`).
 /// Filtering and `preventDefault()` run synchronously in JS before crossing into WASM;
 /// IME composition events (`isComposing` / `keyCode === 229`) are always ignored.
 @derive(Copy)

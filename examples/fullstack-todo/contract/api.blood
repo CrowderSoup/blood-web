@@ -16,20 +16,24 @@ pub fn url_clear_done() -> str { API_CLEAR_PATH }
 pub fn url_meta() -> str { API_META_PATH }
 pub fn url_events() -> str { API_EVENTS_PATH }
 
-pub fn req_create(input: NewTodo) -> web.FetchOptions {
-    .{ method: .Post, body: .Json(std.json.encode(input)) }
+pub fn req_create(input: NewTodo) -> web.Request {
+    web.Request.post_json(url_list(), input)
 }
 
-pub fn req_patch(input: PatchTodo) -> web.FetchOptions {
-    .{ method: .Patch, body: .Json(std.json.encode(input)) }
+pub fn req_patch(id: TodoId, input: PatchTodo) -> web.Request {
+    web.Request.patch_json(url_item(id), input)
 }
 
-pub fn req_delete() -> web.FetchOptions {
-    .{ method: .Delete }
+pub fn req_delete(id: TodoId) -> web.Request {
+    web.Request.delete(url_item(id))
 }
 
-pub fn req_clear_done() -> web.FetchOptions {
-    .{ method: .Post, body: .None }
+pub fn req_clear_done() -> web.Request {
+    web.Request.post(url_clear_done())
+}
+
+pub fn req_meta() -> web.Request {
+    web.Request.get(url_meta())
 }
 
 pub fn decode_json<T: std.Json>(res: Result<web.Response, web.NetError>) -> Result<T, str> {
